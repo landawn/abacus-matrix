@@ -339,8 +339,7 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
         if (threads != null) {
             manyZeroByThree.toArray(new Matrix[0]); // warm up
             final long refs = allocatedBytes(threads, () -> manyZeroByThree.toArray(new Matrix[0]));
-            final long zipBytes = allocatedBytes(threads,
-                    () -> Matrices.zip(manyZeroByThree, arr -> arr.length, false, String.class, Integer.class));
+            final long zipBytes = allocatedBytes(threads, () -> Matrices.zip(manyZeroByThree, arr -> arr.length, false, String.class, Integer.class));
             assertTrue(zipBytes < refs + refs / 2,
                     "empty 5-arg zip allocated " + zipBytes + " bytes; the snapshot alone is " + refs + ", so a second reference array was allocated");
         }
@@ -1088,9 +1087,9 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
         }
 
         // ByteMatrix.matrixMultiplyExact: columnCount==1 fast path & bounded memory on 1 x 50_000 result.
-        assertEquals(ByteMatrix.wrap(new byte[][] { { 12 } }), ByteMatrix.wrap(new byte[][] { { 3 } }).matrixMultiplyExact(ByteMatrix.wrap(new byte[][] { { 4 } })));
-        assertThrows(ArithmeticException.class,
-                () -> ByteMatrix.wrap(new byte[][] { { -128 } }).matrixMultiplyExact(ByteMatrix.wrap(new byte[][] { { -1 } })));
+        assertEquals(ByteMatrix.wrap(new byte[][] { { 12 } }),
+                ByteMatrix.wrap(new byte[][] { { 3 } }).matrixMultiplyExact(ByteMatrix.wrap(new byte[][] { { 4 } })));
+        assertThrows(ArithmeticException.class, () -> ByteMatrix.wrap(new byte[][] { { -128 } }).matrixMultiplyExact(ByteMatrix.wrap(new byte[][] { { -1 } })));
         final ByteMatrix bWideL = ByteMatrix.wrap(new byte[][] { { 1, 1 } });
         final ByteMatrix bWideR = ByteMatrix.empty().resize(2, 50_000, (byte) 1);
         final ByteMatrix bWideProd = bWideL.matrixMultiplyExact(bWideR);
@@ -2046,9 +2045,9 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
             Arrays.fill(row, "");
         }
 
-        for (final AbstractMatrix<?, ?, ?, ?, ?> m : new AbstractMatrix<?, ?, ?, ?, ?>[] { IntMatrix.wrap(new int[1][100_000]), IntMatrix.wrap(new int[1000][0]),
-                LongMatrix.wrap(new long[20][5]), CharMatrix.wrap(new char[1000][0]), Matrix.wrap(String.class, new String[1000][0]),
-                Matrix.wrap(String.class, wideEmpty), Matrix.wrap(String.class, tallEmpty) }) {
+        for (final AbstractMatrix<?, ?, ?, ?, ?> m : new AbstractMatrix<?, ?, ?, ?, ?>[] { IntMatrix.wrap(new int[1][100_000]),
+                IntMatrix.wrap(new int[1000][0]), LongMatrix.wrap(new long[20][5]), CharMatrix.wrap(new char[1000][0]),
+                Matrix.wrap(String.class, new String[1000][0]), Matrix.wrap(String.class, wideEmpty), Matrix.wrap(String.class, tallEmpty) }) {
             final StringBuilder sb = new StringBuilder();
             m.appendTo(sb);
             assertTrue(sb.length() > 34, "case too small to pin the bound");
@@ -2088,14 +2087,14 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
                     }, false).iterator()).toList()));
             assertTrue(bytes < 4_000_000, "toList reserved " + bytes + " bytes before the first mapper call");
 
-            final long intBytes = allocatedBytes(threads, () -> assertThrows(IllegalStateException.class,
-                    () -> ((IntIteratorEx) Matrices.mapIndicesToInt(1, 30_000_000, (i, j) -> {
+            final long intBytes = allocatedBytes(threads,
+                    () -> assertThrows(IllegalStateException.class, () -> ((IntIteratorEx) Matrices.mapIndicesToInt(1, 30_000_000, (i, j) -> {
                         throw new IllegalStateException("x");
                     }, false).iterator()).toArray()));
             assertTrue(intBytes < 4_000_000, "int toArray reserved " + intBytes + " bytes before the first mapper call");
 
-            final long arrayBytes = allocatedBytes(threads, () -> assertThrows(IllegalStateException.class,
-                    () -> ((ObjIteratorEx<Object>) Matrices.mapIndices(1, 30_000_000, (i, j) -> {
+            final long arrayBytes = allocatedBytes(threads,
+                    () -> assertThrows(IllegalStateException.class, () -> ((ObjIteratorEx<Object>) Matrices.mapIndices(1, 30_000_000, (i, j) -> {
                         throw new IllegalStateException("x");
                     }, false).iterator()).toArray(new Object[0])));
             assertTrue(arrayBytes < 4_000_000, "toArray(A[]) reserved " + arrayBytes + " bytes before the first mapper call");
@@ -2119,7 +2118,8 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
 
         // A successful call still allocates the result at its exact size (no growth from a smaller initial capacity).
         assertEquals(List.of(0, 1, 2, 10, 11, 12), ((ObjIteratorEx<Integer>) Matrices.mapIndices(2, 3, (i, j) -> i * 10 + j, false).iterator()).toList());
-        assertArrayEquals(new int[] { 0, 1, 2, 10, 11, 12 }, ((IntIteratorEx) Matrices.mapIndicesToInt(2, 3, (i, j) -> i * 10 + j, false).iterator()).toArray());
+        assertArrayEquals(new int[] { 0, 1, 2, 10, 11, 12 },
+                ((IntIteratorEx) Matrices.mapIndicesToInt(2, 3, (i, j) -> i * 10 + j, false).iterator()).toArray());
         assertArrayEquals(new int[0], ((IntIteratorEx) Matrices.mapIndicesToInt(0, 3, (i, j) -> i, false).iterator()).toArray());
     }
 

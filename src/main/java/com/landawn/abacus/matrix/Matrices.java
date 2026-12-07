@@ -929,8 +929,8 @@ public final class Matrices {
         // Checked before anything is allocated: the row-by-row path below would otherwise try to allocate a first row
         // (possibly huge) before the outer array's dimension check, and report OutOfMemoryError instead.
         if (elementDimensions + 2 > 255) {
-            throw new IllegalArgumentException(AbstractMatrix.formatMsg(
-                    "Element type {} has too many array dimensions for a matrix array (the JVM limit is 255)", eleType.getName()));
+            throw new IllegalArgumentException(
+                    AbstractMatrix.formatMsg("Element type {} has too many array dimensions for a matrix array (the JVM limit is 255)", eleType.getName()));
         }
 
         if (rowCount < columnCount || rowCount == 0) {
@@ -7037,8 +7037,7 @@ public final class Matrices {
             } catch (final IllegalArgumentException e) {
                 // The JVM's own exception has no message.
                 throw new IllegalArgumentException(AbstractMatrix.formatMsg(
-                        "Input element type {} has too many array dimensions for a callback array (the JVM limit is 255)", normalizedInputType.getName()),
-                        e);
+                        "Input element type {} has too many array dimensions for a callback array (the JVM limit is 255)", normalizedInputType.getName()), e);
             }
         }
         N.checkArgNotNull(targetElementType, cs.targetElementType);

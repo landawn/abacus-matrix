@@ -252,7 +252,6 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      */
     static final int TRANSPOSE_TILE_MIN_SIDE = 4;
 
-
     /**
      * Returns whether a transpose-like copy of a {@code rowCount x columnCount} source should use cache-blocked tiles:
      * when both axes have at least {@link #TRANSPOSE_TILE_MIN_SIDE} elements and at least one reaches
@@ -3414,7 +3413,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
 
         // "[" + "]" per row, plus for c >= 1 columns: c elements of at least minElementChars and c - 1 separators of 2.
         final long minRowChars = columnCount == 0 ? 2 : (minElementChars + 2L) * columnCount;
-        final long needed = (long) sb.length() + minRowChars * rowCount + rowCount - 1;
+        final long needed = sb.length() + minRowChars * rowCount + rowCount - 1;
 
         if (needed <= Integer.MAX_VALUE) {
             sb.ensureCapacity((int) needed);

@@ -3915,9 +3915,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
         if (Matrices.shouldRunMatrixMultiplyInParallel(this, newColumnCount)) {
             final int commonCount = columnCount;
 
-            Matrices.matrixMultiplyInParallel(rowCount, newColumnCount, Long.BYTES,
-                    (fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex) -> multiplyWidenedBlock(a, otherArray, result, commonCount, fromRowIndex,
-                            toRowIndex, fromColumnIndex, toColumnIndex));
+            Matrices.matrixMultiplyInParallel(rowCount, newColumnCount, Long.BYTES, (fromRowIndex, toRowIndex, fromColumnIndex,
+                    toColumnIndex) -> multiplyWidenedBlock(a, otherArray, result, commonCount, fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex));
         } else {
             multiplyWidenedBlock(a, otherArray, result, columnCount, 0, rowCount, 0, newColumnCount);
         }
