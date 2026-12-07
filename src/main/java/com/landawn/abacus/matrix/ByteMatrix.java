@@ -181,7 +181,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
     /**
      * Wraps the supplied two-dimensional byte array as {@code ByteMatrix}.
      *
-     * <p><b>&#9888;&#65039; Shared rows:</b> For a non-empty input, the outer array is copied while its
+     * <p><b>&#9888;&#65039; Shared rows:</b> When {@code a} has at least one row, the outer array is copied while its
      * row arrays remain shared. Cell changes are visible in both directions, but later row replacement
      * in the caller's outer array is not. A zero-row input is canonicalized to the shared empty matrix.</p>
      *
@@ -199,8 +199,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * ByteMatrix.wrap(new byte[][] {{1, 2}, {3}});         // throws IllegalArgumentException (not rectangular)
      * }</pre>
      *
-     * @param a the two-dimensional byte array to wrap, or empty for an empty matrix; must not be {@code null}
-     * @return a new matrix sharing {@code a}'s rows, or the shared empty matrix if {@code a} is empty
+     * @param a the two-dimensional byte array to wrap, or a zero-row array for an empty matrix; must not be {@code null}
+     * @return a new matrix sharing {@code a}'s rows, or the shared empty matrix if {@code a} has no rows
      * @throws IllegalArgumentException if {@code a} is {@code null}, if any row of {@code a} is {@code null}, or if the rows have
      *         different lengths (i.e. the array is not rectangular), or if two positions reference the same row array
      */
@@ -212,7 +212,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
     /**
      * Creates a {@code ByteMatrix} that owns a defensive deep copy of the supplied two-dimensional array.
      *
-     * <p>For a non-empty input, unlike {@link #wrap(byte[]...)}, which copies the outer array but shares the caller's rows,
+     * <p>When {@code a} has at least one row, unlike {@link #wrap(byte[]...)}, which copies the outer array but shares the caller's rows,
      * this factory allocates a new outer array and clones every row. Subsequent modifications to {@code a}
      * (or its rows) are therefore <b>not</b> visible through the returned matrix, and vice versa. A zero-row
      * input is canonicalized to the shared empty matrix, so its outer-array identity is not retained.</p>
@@ -231,8 +231,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * <p>Because every row is cloned, an input that repeats the same row array is accepted here,
      * while {@code wrap(...)} would reject it.</p>
      *
-     * @param a the two-dimensional byte array to copy, or empty for an empty matrix; must not be {@code null}
-     * @return a new {@code ByteMatrix} backed by a deep copy of {@code a}, or the shared empty matrix if {@code a} is empty
+     * @param a the two-dimensional byte array to copy, or a zero-row array for an empty matrix; must not be {@code null}
+     * @return a new {@code ByteMatrix} backed by a deep copy of {@code a}, or the shared empty matrix if {@code a} has no rows
      * @throws IllegalArgumentException if {@code a} is {@code null}, if any row of {@code a} is {@code null}, or if the rows have
      *         different lengths (i.e. the array is not rectangular)
      * @see #wrap(byte[]...)
@@ -248,13 +248,31 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
         // Snapshot the outer array so concurrent writes to `a` cannot swap in a null or ragged row after validation.
         final byte[][] rows = a.clone();
         final byte[] firstRow = rows[0];
-        N.checkArgument(firstRow != null, "Row 0 cannot be null");
+
+        if (firstRow == null) {
+            throw new IllegalArgumentException("Row 0 cannot be null");
+        }
+
         final int columnCount = firstRow.length;
 
         for (int i = 1; i < rows.length; i++) {
             final byte[] row = rows[i];
-            N.checkArgument(row != null, "Row {} cannot be null", i);
-            N.checkArgument(row.length == columnCount, MSG_NOT_RECTANGULAR, columnCount, i, row.length);
+
+            if (row == null) {
+                throw new IllegalArgumentException(formatMsg("Row {} cannot be null", i));
+            }
+
+            if (row.length != columnCount) {
+                throw new IllegalArgumentException(formatMsg(MSG_NOT_RECTANGULAR, columnCount, i, row.length));
+            }
+        }
+
+        if (columnCount == 0) {
+            for (int i = 0, len = rows.length; i < len; i++) {
+                rows[i] = new byte[0];
+            }
+
+            return wrapResult(rows, 0);
         }
 
         for (int i = 0, len = rows.length; i < len; i++) {
@@ -370,8 +388,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * @param rowCount the number of rows; must be non-negative
      * @param columnCount the number of columns; must be non-negative
      * @param randomGenerator the random source; must not be {@code null}
-     * @return a matrix with the requested shape, including a shape-preserving {@code 0 x N} result,
-     *         or the shared {@link #empty()} instance when both dimensions are zero
+     * @return a matrix with the requested shape, including shape-preserving {@code 0 x N} and
+     *         {@code N x 0} results, or the shared {@link #empty()} instance when both dimensions are zero
      * @throws IllegalArgumentException if {@code rowCount} or {@code columnCount} is negative, or if {@code randomGenerator} is {@code null}
      * @throws RuntimeException if {@code randomGenerator.nextBytes(byte[])} fails while generating matrix elements
      * @see #random(int, int)
@@ -669,28 +687,72 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * from object-based {@code Byte} values to primitive {@code byte} values. This conversion
      * improves memory efficiency and performance when working with large matrices.</p>
      *
+     * <p>The operation may be performed in parallel for large matrices.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Matrix<Byte> boxed = Matrix.wrap(new Byte[][] {{1, 2}, {null, 4}});
+     * Matrix<Byte> boxed = Matrix.wrap(Byte.class, new Byte[][] {{1, 2}, {null, 4}});
      * ByteMatrix primitive = ByteMatrix.unbox(boxed);
      * primitive.get(0, 1);                               // returns (byte) 2
      * primitive.get(1, 0);                               // returns (byte) 0 (null becomes 0)
      *
-     * Matrix<Byte> emptyBoxed = Matrix.wrap(new Byte[0][0]);
+     * Matrix<Byte> emptyBoxed = Matrix.empty(Byte.class);
      * ByteMatrix.unbox(emptyBoxed).isEmpty();            // returns true
      *
      * ByteMatrix.unbox((Matrix<Byte>) null);             // throws IllegalArgumentException
      * }</pre>
      *
      * @param x the boxed {@code Matrix<Byte>} to convert; must not be {@code null}
-     * @return a new {@code ByteMatrix} with primitive byte values
+     * @return a new {@code ByteMatrix} with primitive byte values, preserving degenerate
+     *         {@code 0 x N} and {@code N x 0} shapes, or the shared {@link #empty()} instance
+     *         when {@code x} is {@code 0 x 0}
      * @throws IllegalArgumentException if {@code x} is {@code null}
      * @see #boxed()
      */
     public static ByteMatrix unbox(final Matrix<Byte> x) throws IllegalArgumentException {
         N.checkArgNotNull(x, cs.x);
 
-        return x.mapToByte(value -> value == null ? BYTE_0 : value);
+        final int rowCount = x.rowCount;
+        final int columnCount = x.columnCount;
+
+        if (rowCount == 0 && columnCount == 0) {
+            return EMPTY_BYTE_MATRIX;
+        }
+
+        final byte[][] result = new byte[rowCount][columnCount];
+
+        if (x.isEmpty()) {
+            return wrapResult(result, columnCount);
+        }
+
+        // Read through Object[][] so heap-polluted matrices still validate per element instead of failing on the outer cast.
+        final Object[][] src = x.a;
+
+        if (Matrices.shouldRunInParallel(x)) {
+            Matrices.forEachBlockInParallel(rowCount, columnCount, Byte.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+                for (int i = fromRow; i < toRow; i++) {
+                    final Object[] srcRow = src[i];
+                    final byte[] resultRow = result[i];
+
+                    for (int j = fromCol; j < toCol; j++) {
+                        final Byte value = (Byte) srcRow[j];
+                        resultRow[j] = value == null ? BYTE_0 : value.byteValue();
+                    }
+                }
+            });
+        } else {
+            for (int i = 0; i < rowCount; i++) {
+                final Object[] srcRow = src[i];
+                final byte[] resultRow = result[i];
+
+                for (int j = 0; j < columnCount; j++) {
+                    final Byte value = (Byte) srcRow[j];
+                    resultRow[j] = value == null ? BYTE_0 : value.byteValue();
+                }
+            }
+        }
+
+        return wrapResult(result, columnCount);
     }
 
     /**
@@ -1057,9 +1119,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * <p>The values from the source array are copied into the matrix column.
      * The source array must have exactly the same length as the number of rows in the matrix.</p>
      *
-     * <p>If the supplied array is one of this matrix's live backing rows (for example a value returned
-     * by {@code rowView(int)}), it is snapshotted first, so the values read are the ones in place when
-     * this method was called.</p>
+     * <p>The supplied array may be one of this matrix's live backing rows (for example a value returned
+     * by {@link #rowView(int)}); the values read are still the ones in place when this method was called.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1083,10 +1144,22 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
         checkColumnIndex(columnIndex);
         N.checkArgNotNull(column, cs.column);
         N.checkArgument(column.length == rowCount, MSG_COLUMN_LENGTH_MISMATCH, rowCount, column.length);
-        final byte[] values = snapshotIfBackingRow(column);
 
-        for (int i = 0; i < rowCount; i++) {
-            a[i][columnIndex] = values[i];
+        if (rowCount == columnCount) {
+            // Aliasing is only possible when square (column == a[k] for some k). The loop modifies column
+            // only at i == k by writing column[columnIndex]; when k < columnIndex that overwrites the value
+            // read at i == columnIndex. Saving and restoring that single cell preserves snapshot semantics in O(1).
+            final byte saved = column[columnIndex];
+
+            for (int i = 0; i < rowCount; i++) {
+                a[i][columnIndex] = column[i];
+            }
+
+            a[columnIndex][columnIndex] = saved;
+        } else {
+            for (int i = 0; i < rowCount; i++) {
+                a[i][columnIndex] = column[i];
+            }
         }
     }
 
@@ -1215,7 +1288,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      *
      * <p>This method sets the main diagonal elements at positions (0,0), (1,1), (2,2), etc.</p>
      *
-     * <p>The supplied array may be one of this matrix's live backing rows (for example {@code rowView(k)})
+     * <p>The supplied array may be one of this matrix's live backing rows (for example {@link #rowView(int) rowView(k)})
      * without snapshotting: {@code mainDiagonal[i]} is written to {@code a[i][i]}, so at {@code i == k}
      * it writes {@code a[k][k]} to itself without clobbering any unread element.</p>
      *
@@ -1324,7 +1397,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * top-right toward the lower-left, beginning at {@code (0,columnCount-1)}.</p>
      *
      * <p>The supplied array may be one of this matrix's live backing rows (for example a value returned
-     * by {@code rowView(int)}); the values read are still the ones in place when this method was called.</p>
+     * by {@link #rowView(int)}); the values read are still the ones in place when this method was called.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1347,10 +1420,27 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
         N.checkArgNotNull(antiDiagonal, cs.antiDiagonal);
         final int diagonalLength = diagonalLength();
         N.checkArgument(antiDiagonal.length == diagonalLength, MSG_DIAGONAL_LENGTH_MISMATCH, diagonalLength, antiDiagonal.length);
-        final byte[] values = snapshotIfBackingRow(antiDiagonal, diagonalLength);
 
-        for (int i = 0; i < diagonalLength; i++) {
-            a[i][columnCount - i - 1] = values[i];
+        if (columnCount == diagonalLength) {
+            // Aliasing is only possible when columnCount == diagonalLength (antiDiagonal == a[k] for k < diagonalLength).
+            // Writing row k modifies column j = diagonalLength - 1 - k, which is only ever read when writing row j.
+            // Reading each symmetric pair (i, j) before writing both cells preserves snapshot semantics in O(1) space.
+            final int half = diagonalLength >>> 1;
+
+            for (int i = 0, j = diagonalLength - 1; i < half; i++, j--) {
+                final byte v1 = antiDiagonal[i];
+                final byte v2 = antiDiagonal[j];
+                a[i][j] = v1;
+                a[j][i] = v2;
+            }
+
+            if ((diagonalLength & 1) != 0) {
+                a[half][half] = antiDiagonal[half];
+            }
+        } else {
+            for (int i = 0; i < diagonalLength; i++) {
+                a[i][columnCount - i - 1] = antiDiagonal[i];
+            }
         }
     }
 
@@ -1656,7 +1746,10 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * The original matrix is not modified; a new matrix with transformed values is returned.
      *
      * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
-     * This is the non-mutating counterpart to {@link #updateAll(Throwables.ByteUnaryOperator)}.</p>
+     * When executed sequentially, elements are processed in row-major order; when parallelized, the
+     * encounter order is unspecified. If {@code mapper} throws, sequential traversal stops at the
+     * failing call, whereas during parallel execution other callbacks may already be running when a
+     * failure occurs. This is the non-mutating counterpart to {@link #updateAll(Throwables.ByteUnaryOperator)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1676,7 +1769,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * @param <E> the type of exception that the function may throw
      * @param mapper the function to apply to each element; receives the current element value
      *             and returns the transformed value
-     * @return a new ByteMatrix with transformed values
+     * @return a new {@code ByteMatrix} with transformed values, or the shared {@link #empty()}
+     *         instance if this matrix is {@code 0 x 0}
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @throws E if {@code mapper} throws while mapping a matrix element
      * @see #updateAll(Throwables.ByteUnaryOperator)
@@ -1721,7 +1815,12 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
     /**
      * Creates a new Matrix by applying a function that converts byte values to objects of type R.
-     * This operation may be executed in parallel for better performance on large matrices. If parallelized, the supplied function must be thread-safe.
+     *
+     * <p>This operation may be executed in parallel for better performance on large matrices. If parallelized, the supplied function must be thread-safe.
+     * When executed sequentially, elements are processed in row-major order; when parallelized, the
+     * encounter order is unspecified. If {@code mapper} throws, sequential traversal stops at the
+     * failing call, whereas during parallel execution other callbacks may already be running when a
+     * failure occurs.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1741,7 +1840,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * @param <E> the type of exception that the function may throw
      * @param mapper the function to convert byte values to type {@code R}
      * @param targetElementType the {@code Class} object for type {@code R} (used to allocate the
-     *        {@code R[][]} backing array); must not be {@code null} or {@code void.class}
+     *        {@code R[][]} backing array); primitive scalar classes (such as {@code int.class}) are
+     *        normalized to their wrapper classes; must not be {@code null} or {@code void.class}
      * @return a new {@link Matrix Matrix&lt;R&gt;} containing the mapped values
      * @throws IllegalArgumentException if {@code mapper} or {@code targetElementType} is {@code null},
      *         or if {@code targetElementType} is {@code void.class} or an array type with 254 or more dimensions
@@ -1823,7 +1923,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * If the source array is larger, only the portion that fits is copied. {@code null} rows in
      * {@code source} are skipped (the corresponding row of this matrix is left unchanged).
      * The matrix is modified in-place.
-     * Source rows may be this matrix's own backing rows (for example arrays returned by {@code rowView(int)});
+     * Source rows may be this matrix's own backing rows (for example arrays returned by {@link #rowView(int)});
      * overlapping copies still read every source value as it was when this method was called.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1855,7 +1955,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * The source array can extend beyond this matrix's bounds; only the overlapping region is copied.
      * The matrix is modified in-place. {@code null} rows in {@code source} are skipped (the
      * corresponding destination row is left unchanged). Elements outside the matrix bounds are ignored.
-     * Source rows may be this matrix's own backing rows (for example arrays returned by {@code rowView(int)});
+     * Source rows may be this matrix's own backing rows (for example arrays returned by {@link #rowView(int)});
      * overlapping copies still read every source value as it was when this method was called.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1899,7 +1999,12 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             final byte[] srcRow = sourceSnapshot[i];
 
             if (srcRow != null) {
-                N.copy(srcRow, 0, a[i + destRowIndex], destColumnIndex, N.min(srcRow.length, maxCopyCols));
+                final int copyLen = N.min(srcRow.length, maxCopyCols);
+                final byte[] dstRow = a[i + destRowIndex];
+
+                if (copyLen > 0 && !(srcRow == dstRow && destColumnIndex == 0)) {
+                    System.arraycopy(srcRow, 0, dstRow, destColumnIndex, copyLen);
+                }
             }
         }
     }
@@ -2091,7 +2196,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      *
      * @param newRowCount the row count of the returned matrix; must be {@code >= 0}
      * @param newColumnCount the column count of the returned matrix; must be {@code >= 0}
-     * @return a new ByteMatrix with the specified dimensions
+     * @return a new {@code ByteMatrix} with the specified dimensions, or the shared {@link #empty()}
+     *         instance when both {@code newRowCount} and {@code newColumnCount} are zero
      * @throws IllegalArgumentException if {@code newRowCount} or {@code newColumnCount} is negative
      * @see #resize(int, int, byte)
      * @see #pad(int, int, int, int)
@@ -2141,7 +2247,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * @param newColumnCount the column count of the returned matrix; must be {@code >= 0}
      * @param defaultValue the value used to fill cells that are added when a dimension grows;
      *        ignored when neither dimension grows
-     * @return a new ByteMatrix with the specified dimensions
+     * @return a new {@code ByteMatrix} with the specified dimensions, or the shared {@link #empty()}
+     *         instance when both {@code newRowCount} and {@code newColumnCount} are zero
      * @throws IllegalArgumentException if {@code newRowCount} or {@code newColumnCount} is negative
      * @see #resize(int, int)
      * @see #pad(int, int, int, int, byte)
@@ -2297,8 +2404,13 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
         } else {
             final int newRowCount = padTop + rowCount + padBottom;
             final int newColumnCount = padLeft + columnCount + padRight;
-            final boolean fillDefaultValue = defaultValue != BYTE_0 && newColumnCount > 0;
             final byte[][] b = new byte[newRowCount][newColumnCount];
+
+            if (newRowCount == 0 || newColumnCount == 0) {
+                return wrapResult(b, newColumnCount);
+            }
+
+            final boolean fillDefaultValue = defaultValue != BYTE_0;
 
             if (fillDefaultValue) {
                 for (int i = 0; i < padTop; i++) {
@@ -2377,6 +2489,11 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      *
      * <p>This is an in-place operation that modifies the current matrix.
      * For a non-destructive version that returns a new matrix, use {@link #flipVertically()}.</p>
+     *
+     * <p>Row reversal swaps internal row references rather than copying elements between rows.
+     * Any live row array obtained earlier (for example via {@link #rowView(int)} or
+     * {@link #unsafeBackingArray()}) therefore moves to the reflected row index
+     * ({@code rowCount - 1 - rowIndex}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2502,8 +2619,9 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * ByteMatrix.empty().rotate90().isEmpty(); // returns true
      * }</pre>
      *
-     * @return a new matrix rotated 90 degrees clockwise (dimensions {@code columnCount × rowCount}),
-     *         an {@code N x 0} matrix becomes {@code 0 x N}, retaining {@code N} as the result's column count
+     * @return a new matrix rotated 90 degrees clockwise (dimensions {@code columnCount × rowCount});
+     *         an {@code N x 0} matrix becomes {@code 0 x N} and a {@code 0 x N} matrix becomes
+     *         {@code N x 0} (or the shared {@link #empty()} instance for {@code 0 x 0})
      * @see #rotate180()
      * @see #rotate270()
      * @see #transpose()
@@ -2520,7 +2638,9 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             return wrapResult(c, rowCount);
         }
 
-        if (rowCount >= TRANSPOSE_TILE_THRESHOLD && columnCount >= TRANSPOSE_TILE_THRESHOLD) {
+        // Tile whenever both axes have >= TRANSPOSE_TILE_MIN_SIDE elements and either reaches TRANSPOSE_TILE_THRESHOLD (covers tall/wide strips).
+        // For untiled shapes, iterate the larger axis outer so the strided inner loop spans only min(rowCount, columnCount) rows.
+        if (shouldTileTranspose(rowCount, columnCount)) {
             for (int jj = 0; jj < rowCount;) {
                 final int jEnd = rowCount - jj > TRANSPOSE_TILE_SIZE ? jj + TRANSPOSE_TILE_SIZE : rowCount;
 
@@ -2540,7 +2660,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
                 jj = jEnd;
             }
-        } else if (rowCount <= columnCount) {
+        } else if (rowCount > columnCount) {
             for (int j = 0; j < rowCount; j++) {
                 final byte[] srcRow = a[rowCount - j - 1];
 
@@ -2634,8 +2754,9 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * ByteMatrix.empty().rotate270().isEmpty(); // returns true
      * }</pre>
      *
-     * @return a new matrix rotated 270 degrees clockwise (dimensions {@code columnCount × rowCount}),
-     *         an {@code N x 0} matrix becomes {@code 0 x N}, retaining {@code N} as the result's column count
+     * @return a new matrix rotated 270 degrees clockwise (dimensions {@code columnCount × rowCount});
+     *         an {@code N x 0} matrix becomes {@code 0 x N} and a {@code 0 x N} matrix becomes
+     *         {@code N x 0} (or the shared {@link #empty()} instance for {@code 0 x 0})
      * @see #rotate90()
      * @see #rotate180()
      * @see #transpose()
@@ -2652,7 +2773,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             return wrapResult(c, rowCount);
         }
 
-        if (rowCount >= TRANSPOSE_TILE_THRESHOLD && columnCount >= TRANSPOSE_TILE_THRESHOLD) {
+        // Tile whenever both axes have >= TRANSPOSE_TILE_MIN_SIDE elements and either reaches TRANSPOSE_TILE_THRESHOLD; untiled keeps the smaller axis inner.
+        if (shouldTileTranspose(rowCount, columnCount)) {
             for (int jj = 0; jj < rowCount;) {
                 final int jEnd = rowCount - jj > TRANSPOSE_TILE_SIZE ? jj + TRANSPOSE_TILE_SIZE : rowCount;
 
@@ -2672,7 +2794,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
                 jj = jEnd;
             }
-        } else if (rowCount <= columnCount) {
+        } else if (rowCount > columnCount) {
             for (int j = 0; j < rowCount; j++) {
                 final byte[] srcRow = a[j];
 
@@ -2712,7 +2834,9 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * ByteMatrix.empty().transpose().isEmpty();      // returns true
      * }</pre>
      *
-     * @return a new matrix with dimensions {@code columnCount x rowCount}; an {@code N x 0} matrix becomes {@code 0 x N}
+     * @return a new matrix with dimensions {@code columnCount x rowCount}; an {@code N x 0} matrix
+     *         becomes {@code 0 x N} and a {@code 0 x N} matrix becomes {@code N x 0} (or the shared
+     *         {@link #empty()} instance for {@code 0 x 0})
      */
     @Override
     public ByteMatrix transpose() {
@@ -2726,7 +2850,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             return wrapResult(c, rowCount);
         }
 
-        if (rowCount >= TRANSPOSE_TILE_THRESHOLD && columnCount >= TRANSPOSE_TILE_THRESHOLD) {
+        // Tile whenever both axes have >= TRANSPOSE_TILE_MIN_SIDE elements and either reaches TRANSPOSE_TILE_THRESHOLD; untiled keeps the smaller axis inner.
+        if (shouldTileTranspose(rowCount, columnCount)) {
             for (int jj = 0; jj < rowCount;) {
                 final int jEnd = rowCount - jj > TRANSPOSE_TILE_SIZE ? jj + TRANSPOSE_TILE_SIZE : rowCount;
 
@@ -2746,7 +2871,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
                 jj = jEnd;
             }
-        } else if (rowCount <= columnCount) {
+        } else if (rowCount > columnCount) {
             for (int j = 0; j < rowCount; j++) {
                 final byte[] srcRow = a[j];
 
@@ -2791,7 +2916,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      *
      * @param newRowCount the number of rows in the reshaped matrix; must be {@code >= 0}
      * @param newColumnCount the number of columns in the reshaped matrix; must be {@code >= 0}
-     * @return a new {@code ByteMatrix} with the specified dimensions
+     * @return a new {@code ByteMatrix} with the specified dimensions, or the shared {@link #empty()}
+     *         instance when both {@code newRowCount} and {@code newColumnCount} are zero
      * @throws IllegalArgumentException if {@code newRowCount} or {@code newColumnCount} is negative, or if the new shape is too small
      *         to hold every existing element
      */
@@ -2807,6 +2933,10 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             return EMPTY_BYTE_MATRIX;
         }
 
+        if (newRowCount == rowCount && newColumnCount == columnCount) {
+            return copy();
+        }
+
         final byte[][] c = new byte[newRowCount][newColumnCount];
 
         if (newRowCount == 0 || newColumnCount == 0 || isEmpty()) {
@@ -2816,8 +2946,10 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
         final int rowLen = (int) N.min(newRowCount, ceilDiv(elementCount, newColumnCount));
 
         if (a.length == 1) {
+            final byte[] firstRow = a[0];
+
             for (int i = 0; i < rowLen; i++) {
-                N.copy(a[0], i * newColumnCount, c[i], 0, (int) N.min(newColumnCount, elementCount - (long) i * newColumnCount));
+                System.arraycopy(firstRow, i * newColumnCount, c[i], 0, (int) N.min(newColumnCount, elementCount - (long) i * newColumnCount));
             }
         } else {
             // Both sides advance in row-major order, so the relayout is a sequence of
@@ -2826,12 +2958,13 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             int srcColumn = 0;
 
             for (int i = 0; i < rowLen; i++) {
+                final byte[] destRow = c[i];
                 final int rowLength = (int) N.min(newColumnCount, elementCount - (long) i * newColumnCount);
                 int copied = 0;
 
                 while (copied < rowLength) {
                     final int chunk = N.min(columnCount - srcColumn, rowLength - copied);
-                    N.copy(a[srcRow], srcColumn, c[i], copied, chunk);
+                    System.arraycopy(a[srcRow], srcColumn, destRow, copied, chunk);
                     copied += chunk;
                     srcColumn += chunk;
 
@@ -2894,28 +3027,42 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             return EMPTY_BYTE_MATRIX;
         }
 
-        final byte[][] c = new byte[newRowCount][newColumnCount];
-
         if (isEmpty()) {
-            return wrapResult(c, newColumnCount);
+            return wrapResult(new byte[newRowCount][newColumnCount], newColumnCount);
         }
+
+        final byte[][] c = new byte[newRowCount][];
 
         for (int i = 0; i < rowCount; i++) {
             final byte[] aa = a[i];
             final int baseRow = i * rowRepeats;
-            final byte[] fr = c[baseRow];
+            final byte[] fr;
 
             if (columnRepeats == 1) {
-                // Repeating whole rows: one bulk copy instead of a one-cell fill per element.
-                System.arraycopy(aa, 0, fr, 0, columnCount);
+                fr = aa.clone();
             } else {
-                for (int j = 0, offset = 0; j < columnCount; j++, offset += columnRepeats) {
-                    java.util.Arrays.fill(fr, offset, offset + columnRepeats, aa[j]);
+                fr = new byte[newColumnCount];
+
+                if (columnRepeats <= 8) {
+                    // Small repeat counts avoid Arrays.fill call/range-check overhead per element.
+                    for (int j = 0, offset = 0; j < columnCount; j++) {
+                        final byte val = aa[j];
+
+                        for (int r = 0; r < columnRepeats; r++) {
+                            fr[offset++] = val;
+                        }
+                    }
+                } else {
+                    for (int j = 0, offset = 0; j < columnCount; j++, offset += columnRepeats) {
+                        java.util.Arrays.fill(fr, offset, offset + columnRepeats, aa[j]);
+                    }
                 }
             }
 
+            c[baseRow] = fr;
+
             for (int k = 1; k < rowRepeats; k++) {
-                System.arraycopy(fr, 0, c[baseRow + k], 0, newColumnCount);
+                c[baseRow + k] = fr.clone();
             }
         }
 
@@ -2972,19 +3119,27 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             return EMPTY_BYTE_MATRIX;
         }
 
-        final byte[][] c = new byte[newRowCount][newColumnCount];
-
         if (isEmpty()) {
-            return wrapResult(c, newColumnCount);
+            return wrapResult(new byte[newRowCount][newColumnCount], newColumnCount);
         }
 
-        for (int i = 0; i < rowCount; i++) {
-            tileRow(a[i], c[i], columnCount, columnRepeats);
-        }
+        final byte[][] c = new byte[newRowCount][];
 
-        for (int i = 1; i < rowRepeats; i++) {
-            for (int j = 0; j < rowCount; j++) {
-                System.arraycopy(c[j], 0, c[i * rowCount + j], 0, newColumnCount);
+        // Outer-j keeps each tiled row hot in cache while cloning its vertical repeats and avoids zero-filling rows before overwriting.
+        for (int j = 0; j < rowCount; j++) {
+            final byte[] tiledRow;
+
+            if (columnRepeats == 1) {
+                tiledRow = a[j].clone();
+            } else {
+                tiledRow = new byte[newColumnCount];
+                tileRow(a[j], tiledRow, columnCount, columnRepeats);
+            }
+
+            c[j] = tiledRow;
+
+            for (int i = 1; i < rowRepeats; i++) {
+                c[i * rowCount + j] = tiledRow.clone();
             }
         }
 
@@ -3169,18 +3324,21 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             return EMPTY_BYTE_MATRIX;
         }
 
-        final byte[][] c = new byte[rowCount][newColumnCount];
+        if (columnCount == 0) {
+            return other.copy();
+        }
 
-        if (newColumnCount > 0) {
-            for (int i = 0; i < rowCount; i++) {
-                if (columnCount > 0) {
-                    System.arraycopy(a[i], 0, c[i], 0, columnCount);
-                }
+        if (other.columnCount == 0) {
+            return copy();
+        }
 
-                if (other.columnCount > 0) {
-                    System.arraycopy(other.a[i], 0, c[i], columnCount, other.columnCount);
-                }
-            }
+        final byte[][] c = new byte[rowCount][];
+
+        for (int i = 0; i < rowCount; i++) {
+            final byte[] row = new byte[newColumnCount];
+            System.arraycopy(a[i], 0, row, 0, columnCount);
+            System.arraycopy(other.a[i], 0, row, columnCount, other.columnCount);
+            c[i] = row;
         }
 
         return wrapResult(c, newColumnCount);
@@ -3196,6 +3354,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * {@code (byte) ((byte) 127 + (byte) 1) == (byte) -128}.
      * Use {@link #addWidened(ByteMatrix)} for an exact {@code int} result or
      * {@link #addExact(ByteMatrix)} to reject values outside the byte range.</p>
+     *
+     * <p>The operation may be performed in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3396,6 +3556,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * {@code (byte) ((byte) -128 - (byte) 1) == (byte) 127}. Use
      * {@link #subtractWidened(ByteMatrix)} or {@link #subtractExact(ByteMatrix)} to avoid silent wraparound.</p>
      *
+     * <p>The operation may be performed in parallel for large matrices.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ByteMatrix a = ByteMatrix.wrap(new byte[][] {{5, 6}, {7, 8}});
@@ -3432,7 +3594,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
         final byte[][] result = new byte[rowCount][columnCount];
 
-        if (isEmpty()) {
+        if (isEmpty() || other == this) {
             return wrapResult(result, columnCount);
         }
 
@@ -3500,7 +3662,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
         final int[][] result = new int[rowCount][columnCount];
 
-        if (isEmpty()) {
+        if (isEmpty() || other == this) {
             return IntMatrix.wrapResult(result, columnCount);
         }
 
@@ -3566,7 +3728,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
         final byte[][] result = new byte[rowCount][columnCount];
 
-        if (isEmpty()) {
+        if (isEmpty() || other == this) {
             return wrapResult(result, columnCount);
         }
 
@@ -3598,6 +3760,13 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * result cell with implicit narrowing, so intermediate sums wrap modulo 256 and the final result
      * is always in the byte range {@code [-128, 127]}. Use {@link #matrixMultiplyWidened(ByteMatrix)}
      * for a {@code long} result or {@link #matrixMultiplyExact(ByteMatrix)} to reject an out-of-range byte result.</p>
+     *
+     * <p>Degenerate shapes follow standard matrix-product dimensions: multiplying an {@code M x 0} matrix
+     * by a {@code 0 x N} matrix produces an {@code M x N} zero matrix, multiplying a {@code 0 x K} matrix
+     * by a {@code K x N} matrix produces a {@code 0 x N} matrix, and a {@code 0 x 0} result returns
+     * the shared {@link #empty()} instance.</p>
+     *
+     * <p>The operation may be performed in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3740,54 +3909,58 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
         final byte[][] otherArray = other.a;
 
-        // i-k-j loop order, as in ShortMatrix and IntMatrix, so the right-hand rows are read sequentially;
-        // the rows are additionally hoisted out of the inner loops here. The largest possible byte dot
-        // product still fits in long for any Java-array length.
+        // i-k-j loop order, as in ShortMatrix and IntMatrix, so the right-hand rows are read sequentially; the rows are
+        // additionally hoisted out of the inner loops. The largest possible byte dot product still fits in long for any
+        // Java-array length.
         if (Matrices.shouldRunMatrixMultiplyInParallel(this, newColumnCount)) {
             final int commonCount = columnCount;
 
-            Matrices.matrixMultiplyInParallel(rowCount, newColumnCount, Long.BYTES, (fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex) -> {
-                for (int i = fromRowIndex; i < toRowIndex; i++) {
-                    final byte[] leftRow = a[i];
-                    final long[] resultRow = result[i];
-
-                    for (int k = 0; k < commonCount; k++) {
-                        final long left = leftRow[k];
-
-                        if (left == 0) {
-                            continue;
-                        }
-
-                        final byte[] rightRow = otherArray[k];
-
-                        for (int j = fromColumnIndex; j < toColumnIndex; j++) {
-                            resultRow[j] += left * rightRow[j];
-                        }
-                    }
-                }
-            });
+            Matrices.matrixMultiplyInParallel(rowCount, newColumnCount, Long.BYTES,
+                    (fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex) -> multiplyWidenedBlock(a, otherArray, result, commonCount, fromRowIndex,
+                            toRowIndex, fromColumnIndex, toColumnIndex));
         } else {
-            for (int i = 0; i < rowCount; i++) {
-                final byte[] leftRow = a[i];
-                final long[] resultRow = result[i];
-
-                for (int k = 0; k < columnCount; k++) {
-                    final long left = leftRow[k];
-
-                    if (left == 0) {
-                        continue;
-                    }
-
-                    final byte[] rightRow = otherArray[k];
-
-                    for (int j = 0; j < newColumnCount; j++) {
-                        resultRow[j] += left * rightRow[j];
-                    }
-                }
-            }
+            multiplyWidenedBlock(a, otherArray, result, columnCount, 0, rowCount, 0, newColumnCount);
         }
 
         return LongMatrix.wrapResult(result, newColumnCount);
+    }
+
+    /**
+     * Computes one row/column block of {@link #matrixMultiplyWidened(ByteMatrix)} with the i-k-j loop order.
+     *
+     * <p>{@code left} is a {@code long}, so each product is a 64-bit multiply added straight into the {@code long}
+     * result row. Narrower variants measured slower: {@code int} products widened into {@code long} ran about 3x
+     * slower, and an {@code int} accumulator strip at a column offset 3-5x slower, as C2 vectorized neither.</p>
+     *
+     * @param leftArray the left operand backing rows
+     * @param rightArray the right operand backing rows
+     * @param result the destination {@code long[][]} rows
+     * @param commonCount the shared inner dimension ({@code this.columnCount})
+     * @param fromRowIndex starting result row index (inclusive)
+     * @param toRowIndex ending result row index (exclusive)
+     * @param fromColumnIndex starting result column index (inclusive)
+     * @param toColumnIndex ending result column index (exclusive)
+     */
+    private static void multiplyWidenedBlock(final byte[][] leftArray, final byte[][] rightArray, final long[][] result, final int commonCount,
+            final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex) {
+        for (int i = fromRowIndex; i < toRowIndex; i++) {
+            final byte[] leftRow = leftArray[i];
+            final long[] resultRow = result[i];
+
+            for (int k = 0; k < commonCount; k++) {
+                final long left = leftRow[k];
+
+                if (left == 0) {
+                    continue;
+                }
+
+                final byte[] rightRow = rightArray[k];
+
+                for (int j = fromColumnIndex; j < toColumnIndex; j++) {
+                    resultRow[j] += left * rightRow[j];
+                }
+            }
+        }
     }
 
     /**
@@ -3843,9 +4016,27 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
         final byte[][] otherArray = other.a;
 
-        if (columnCount <= MAX_EXACT_INT_DOT_LENGTH) {
+        if (columnCount == 1) {
+            final byte[] rightRow = otherArray[0];
+
+            for (int i = 0; i < rowCount; i++) {
+                final int left = a[i][0];
+
+                if (left == 0) {
+                    continue;
+                }
+
+                final byte[] resultRow = result[i];
+
+                for (int j = 0; j < newColumnCount; j++) {
+                    resultRow[j] = toByteExact(left * rightRow[j]);
+                }
+            }
+        } else if (columnCount <= MAX_EXACT_INT_DOT_LENGTH) {
             // Each byte product has magnitude at most (-128) * (-128) = 16,384, so at most 131,071 terms
             // cannot overflow signed 32-bit int; reusing an int[] row halves temporary memory and cache footprint.
+            // Full-width rows, not column strips: the j loops then index every array from 0, which C2 vectorizes;
+            // strips at a column offset measured several times slower.
             final int[] sums = new int[newColumnCount];
 
             for (int i = 0; i < rowCount; i++) {
@@ -3955,6 +4146,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * object types rather than primitives, or when you need {@code null} values in the matrix.
      * Note that boxing incurs memory overhead and may impact performance.</p>
      *
+     * <p>The operation may be performed in parallel for large matrices.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ByteMatrix primitive = ByteMatrix.wrap(new byte[][] {{1, 2}, {3, 4}});
@@ -3973,13 +4166,26 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
     public Matrix<Byte> boxed() {
         final Byte[][] c = new Byte[rowCount][columnCount];
 
-        if (columnCount > 0) {
-            for (int i = 0; i < rowCount; i++) {
-                final byte[] aa = a[i];
-                final Byte[] cc = c[i];
+        if (!isEmpty()) {
+            if (Matrices.shouldRunInParallel(this)) {
+                Matrices.forEachBlockInParallel(rowCount, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+                    for (int i = fromRow; i < toRow; i++) {
+                        final byte[] aa = a[i];
+                        final Byte[] cc = c[i];
 
-                for (int j = 0; j < columnCount; j++) {
-                    cc[j] = aa[j]; // NOSONAR
+                        for (int j = fromCol; j < toCol; j++) {
+                            cc[j] = aa[j]; // NOSONAR
+                        }
+                    }
+                });
+            } else {
+                for (int i = 0; i < rowCount; i++) {
+                    final byte[] aa = a[i];
+                    final Byte[] cc = c[i];
+
+                    for (int j = 0; j < columnCount; j++) {
+                        cc[j] = aa[j]; // NOSONAR
+                    }
                 }
             }
         }
@@ -3991,6 +4197,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * Converts this ByteMatrix to an IntMatrix by widening each byte value to int.
      * Each byte value is promoted to a 32-bit integer with sign extension.
      * This is a lossless conversion that preserves all values and their signs.
+     *
+     * <p>The operation may be performed in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4016,13 +4224,26 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
         final int[][] c = new int[rowCount][columnCount];
 
-        if (columnCount > 0) {
-            for (int i = 0; i < rowCount; i++) {
-                final byte[] aa = a[i];
-                final int[] cc = c[i];
+        if (!isEmpty()) {
+            if (Matrices.shouldRunInParallel(this)) {
+                Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+                    for (int i = fromRow; i < toRow; i++) {
+                        final byte[] aa = a[i];
+                        final int[] cc = c[i];
 
-                for (int j = 0; j < columnCount; j++) {
-                    cc[j] = aa[j]; // NOSONAR
+                        for (int j = fromCol; j < toCol; j++) {
+                            cc[j] = aa[j]; // NOSONAR
+                        }
+                    }
+                });
+            } else {
+                for (int i = 0; i < rowCount; i++) {
+                    final byte[] aa = a[i];
+                    final int[] cc = c[i];
+
+                    for (int j = 0; j < columnCount; j++) {
+                        cc[j] = aa[j]; // NOSONAR
+                    }
                 }
             }
         }
@@ -4034,6 +4255,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * Converts this ByteMatrix to a LongMatrix by widening each byte value to long.
      * Each byte value is promoted to a 64-bit long integer with sign extension.
      * This is a lossless conversion that preserves all values and their signs.
+     *
+     * <p>The operation may be performed in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4058,13 +4281,26 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
         final long[][] c = new long[rowCount][columnCount];
 
-        if (columnCount > 0) {
-            for (int i = 0; i < rowCount; i++) {
-                final byte[] aa = a[i];
-                final long[] cc = c[i];
+        if (!isEmpty()) {
+            if (Matrices.shouldRunInParallel(this)) {
+                Matrices.forEachBlockInParallel(rowCount, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+                    for (int i = fromRow; i < toRow; i++) {
+                        final byte[] aa = a[i];
+                        final long[] cc = c[i];
 
-                for (int j = 0; j < columnCount; j++) {
-                    cc[j] = aa[j]; // NOSONAR
+                        for (int j = fromCol; j < toCol; j++) {
+                            cc[j] = aa[j]; // NOSONAR
+                        }
+                    }
+                });
+            } else {
+                for (int i = 0; i < rowCount; i++) {
+                    final byte[] aa = a[i];
+                    final long[] cc = c[i];
+
+                    for (int j = 0; j < columnCount; j++) {
+                        cc[j] = aa[j]; // NOSONAR
+                    }
                 }
             }
         }
@@ -4076,6 +4312,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * Converts this ByteMatrix to a FloatMatrix by converting each byte value to float.
      * Each byte value is converted to a 32-bit floating-point number.
      * This is a lossless conversion since all byte values can be exactly represented as floats.
+     *
+     * <p>The operation may be performed in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4100,13 +4338,26 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
         final float[][] c = new float[rowCount][columnCount];
 
-        if (columnCount > 0) {
-            for (int i = 0; i < rowCount; i++) {
-                final byte[] aa = a[i];
-                final float[] cc = c[i];
+        if (!isEmpty()) {
+            if (Matrices.shouldRunInParallel(this)) {
+                Matrices.forEachBlockInParallel(rowCount, columnCount, Float.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+                    for (int i = fromRow; i < toRow; i++) {
+                        final byte[] aa = a[i];
+                        final float[] cc = c[i];
 
-                for (int j = 0; j < columnCount; j++) {
-                    cc[j] = aa[j]; // NOSONAR
+                        for (int j = fromCol; j < toCol; j++) {
+                            cc[j] = aa[j]; // NOSONAR
+                        }
+                    }
+                });
+            } else {
+                for (int i = 0; i < rowCount; i++) {
+                    final byte[] aa = a[i];
+                    final float[] cc = c[i];
+
+                    for (int j = 0; j < columnCount; j++) {
+                        cc[j] = aa[j]; // NOSONAR
+                    }
                 }
             }
         }
@@ -4118,6 +4369,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * Converts this ByteMatrix to a DoubleMatrix by converting each byte value to double.
      * Each byte value is converted to a 64-bit double-precision floating-point number.
      * This is a lossless conversion since all byte values can be exactly represented as doubles.
+     *
+     * <p>The operation may be performed in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4142,13 +4395,26 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
         final double[][] c = new double[rowCount][columnCount];
 
-        if (columnCount > 0) {
-            for (int i = 0; i < rowCount; i++) {
-                final byte[] aa = a[i];
-                final double[] cc = c[i];
+        if (!isEmpty()) {
+            if (Matrices.shouldRunInParallel(this)) {
+                Matrices.forEachBlockInParallel(rowCount, columnCount, Double.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+                    for (int i = fromRow; i < toRow; i++) {
+                        final byte[] aa = a[i];
+                        final double[] cc = c[i];
 
-                for (int j = 0; j < columnCount; j++) {
-                    cc[j] = aa[j]; // NOSONAR
+                        for (int j = fromCol; j < toCol; j++) {
+                            cc[j] = aa[j]; // NOSONAR
+                        }
+                    }
+                });
+            } else {
+                for (int i = 0; i < rowCount; i++) {
+                    final byte[] aa = a[i];
+                    final double[] cc = c[i];
+
+                    for (int j = 0; j < columnCount; j++) {
+                        cc[j] = aa[j]; // NOSONAR
+                    }
                 }
             }
         }
@@ -4166,7 +4432,10 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * for the linear-algebra matrix product (which is not an element-wise operation), use {@link #matrixMultiply(ByteMatrix)}.</p>
      *
      * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
-     * Creates a new matrix; the original matrices are not modified.</p>
+     * When executed sequentially, elements are processed in row-major order; when parallelized, the
+     * encounter order is unspecified. If {@code zipFunction} throws, sequential traversal stops at the
+     * failing call, whereas during parallel execution other callbacks may already be running when a
+     * failure occurs. Creates a new matrix; the original matrices are not modified.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4189,7 +4458,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * @param zipFunction the binary operator to apply to corresponding elements; receives the
      *                    element from this matrix as first argument and the element from
      *                    {@code other} as second argument
-     * @return a new {@code ByteMatrix} with the results of the element-wise operation
+     * @return a new {@code ByteMatrix} with the results of the element-wise operation, or the shared
+     *         {@link #empty()} instance if the matrices are {@code 0 x 0}
      * @throws IllegalArgumentException if {@code other} is {@code null}, if the matrices have different shapes,
      *         or if {@code zipFunction} is {@code null}
      * @throws E if {@code zipFunction} throws while combining corresponding matrix elements
@@ -4250,7 +4520,10 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * conditional selection, or mathematical formulas involving three variables.</p>
      *
      * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
-     * Creates a new matrix; the original matrices are not modified.</p>
+     * When executed sequentially, elements are processed in row-major order; when parallelized, the
+     * encounter order is unspecified. If {@code zipFunction} throws, sequential traversal stops at the
+     * failing call, whereas during parallel execution other callbacks may already be running when a
+     * failure occurs. Creates a new matrix; the original matrices are not modified.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4276,7 +4549,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      *                    element from this matrix as first argument, the element from
      *                    {@code other} as second argument, and the element from {@code third}
      *                    as third argument
-     * @return a new {@code ByteMatrix} with the results of the element-wise operation
+     * @return a new {@code ByteMatrix} with the results of the element-wise operation, or the shared
+     *         {@link #empty()} instance if the matrices are {@code 0 x 0}
      * @throws IllegalArgumentException if {@code other} is {@code null} or its shape differs from this matrix's shape,
      *         if {@code third} is {@code null} or its shape differs from this matrix's shape,
      *         or if {@code zipFunction} is {@code null}
@@ -4363,7 +4637,18 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             return ByteStream.empty();
         }
 
-        return ByteStream.of(new ByteIteratorEx() {
+        return mainDiagonalStream(a, diagonalLength);
+    }
+
+    /**
+     * Creates a live {@link ByteStream} over the main diagonal without capturing the enclosing matrix instance.
+     *
+     * @param backingRows the matrix backing rows
+     * @param diagonalLength the positive diagonal length
+     * @return a stream traversing {@code backingRows[i][i]} for {@code 0 <= i < diagonalLength}
+     */
+    private static ByteStream mainDiagonalStream(final byte[][] backingRows, final int diagonalLength) {
+        return ByteStream.of(new RowsBackedByteIterator(backingRows) {
             private final int toIndex = diagonalLength;
             private int cursor = 0;
 
@@ -4383,7 +4668,14 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return a[cursor][cursor++];
+                final byte result = rows[cursor][cursor];
+                cursor++;
+
+                if (cursor >= toIndex) {
+                    rows = null;
+                }
+
+                return result;
             }
 
             @Override
@@ -4392,13 +4684,19 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                     return;
                 }
 
-                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
+                if (n < toIndex - cursor) {
+                    cursor += (int) n;
+                } else {
+                    cursor = toIndex;
+                    rows = null;
+                }
             }
 
             @Override
             public long count() {
                 final long remaining = toIndex - cursor;
                 cursor = toIndex;
+                rows = null;
                 return remaining;
             }
 
@@ -4407,10 +4705,11 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                 final byte[] result = new byte[toIndex - cursor];
 
                 for (int i = 0; i < result.length; i++) {
-                    result[i] = a[cursor][cursor];
+                    result[i] = rows[cursor][cursor];
                     cursor++;
                 }
 
+                rows = null;
                 return result;
             }
 
@@ -4449,7 +4748,19 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             return ByteStream.empty();
         }
 
-        return ByteStream.of(new ByteIteratorEx() {
+        return antiDiagonalStream(a, columnCount, diagonalLength);
+    }
+
+    /**
+     * Creates a live {@link ByteStream} over the anti-diagonal without capturing the enclosing matrix instance.
+     *
+     * @param backingRows the matrix backing rows
+     * @param columnCount the matrix column count
+     * @param diagonalLength the positive diagonal length
+     * @return a stream traversing {@code backingRows[i][columnCount - i - 1]} for {@code 0 <= i < diagonalLength}
+     */
+    private static ByteStream antiDiagonalStream(final byte[][] backingRows, final int columnCount, final int diagonalLength) {
+        return ByteStream.of(new RowsBackedByteIterator(backingRows) {
             private final int toIndex = diagonalLength;
             private int cursor = 0;
 
@@ -4469,8 +4780,13 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final byte result = a[cursor][columnCount - cursor - 1];
+                final byte result = rows[cursor][columnCount - cursor - 1];
                 cursor++;
+
+                if (cursor >= toIndex) {
+                    rows = null;
+                }
+
                 return result;
             }
 
@@ -4480,13 +4796,19 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                     return;
                 }
 
-                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
+                if (n < toIndex - cursor) {
+                    cursor += (int) n;
+                } else {
+                    cursor = toIndex;
+                    rows = null;
+                }
             }
 
             @Override
             public long count() {
                 final long remaining = toIndex - cursor;
                 cursor = toIndex;
+                rows = null;
                 return remaining;
             }
 
@@ -4495,10 +4817,11 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                 final byte[] result = new byte[toIndex - cursor];
 
                 for (int i = 0; i < result.length; i++) {
-                    result[i] = a[cursor][columnCount - cursor - 1];
+                    result[i] = rows[cursor][columnCount - cursor - 1];
                     cursor++;
                 }
 
+                rows = null;
                 return result;
             }
 
@@ -4572,7 +4895,20 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             return ByteStream.empty();
         }
 
-        return ByteStream.of(new ByteIteratorEx() {
+        return rowMajorStream(a, columnCount, fromRowIndex, toRowIndex);
+    }
+
+    /**
+     * Creates a live row-major {@link ByteStream} without capturing the enclosing matrix instance.
+     *
+     * @param backingRows the matrix backing rows
+     * @param columnCount the positive column count
+     * @param fromRowIndex the validated inclusive starting row index
+     * @param toRowIndex the validated exclusive ending row index
+     * @return a row-major stream over {@code backingRows[fromRowIndex..toRowIndex)}
+     */
+    private static ByteStream rowMajorStream(final byte[][] backingRows, final int columnCount, final int fromRowIndex, final int toRowIndex) {
+        return ByteStream.of(new RowsBackedByteIterator(backingRows) {
             private int i = fromRowIndex;
             private int j = 0;
 
@@ -4592,11 +4928,15 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final byte result = a[i][j++];
+                final byte result = rows[i][j++];
 
                 if (j >= columnCount) {
                     i++;
                     j = 0;
+
+                    if (i >= toRowIndex) {
+                        rows = null;
+                    }
                 }
 
                 return result;
@@ -4611,6 +4951,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                 if (n >= (long) (toRowIndex - i) * columnCount - j) {
                     i = toRowIndex;
                     j = 0;
+                    rows = null;
                 } else {
                     i += (int) ((n + j) / columnCount);
                     j = (int) ((n + j) % columnCount);
@@ -4622,6 +4963,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                 final long remaining = (long) (toRowIndex - i) * columnCount - j;
                 i = toRowIndex;
                 j = 0;
+                rows = null;
                 return remaining;
             }
 
@@ -4647,7 +4989,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
                 while (k < len) {
                     final int chunk = N.min(columnCount - col, len - k);
-                    System.arraycopy(a[row], col, c, k, chunk);
+                    System.arraycopy(rows[row], col, c, k, chunk);
                     k += chunk;
                     col += chunk;
 
@@ -4659,6 +5001,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
                 i = row;
                 j = col;
+                rows = null;
                 return c;
             }
 
@@ -4732,7 +5075,20 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             return ByteStream.empty();
         }
 
-        return ByteStream.of(new ByteIteratorEx() {
+        return columnMajorStream(a, rowCount, fromColumnIndex, toColumnIndex);
+    }
+
+    /**
+     * Creates a live column-major {@link ByteStream} without capturing the enclosing matrix instance.
+     *
+     * @param backingRows the matrix backing rows
+     * @param rowCount the positive row count
+     * @param fromColumnIndex the validated inclusive starting column index
+     * @param toColumnIndex the validated exclusive ending column index
+     * @return a column-major stream over columns {@code [fromColumnIndex, toColumnIndex)}
+     */
+    private static ByteStream columnMajorStream(final byte[][] backingRows, final int rowCount, final int fromColumnIndex, final int toColumnIndex) {
+        return ByteStream.of(new RowsBackedByteIterator(backingRows) {
             private int i = 0;
             private int j = fromColumnIndex;
 
@@ -4752,11 +5108,15 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final byte result = a[i++][j];
+                final byte result = rows[i++][j];
 
                 if (i >= rowCount) {
                     i = 0;
                     j++;
+
+                    if (j >= toColumnIndex) {
+                        rows = null;
+                    }
                 }
 
                 return result;
@@ -4768,13 +5128,14 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                     return;
                 }
 
-                if (n >= (long) (toColumnIndex - j) * ByteMatrix.this.rowCount - i) {
+                if (n >= (long) (toColumnIndex - j) * rowCount - i) {
                     i = 0;
                     j = toColumnIndex;
+                    rows = null;
                 } else {
                     final long offset = n + i;
-                    i = (int) (offset % ByteMatrix.this.rowCount);
-                    j += (int) (offset / ByteMatrix.this.rowCount);
+                    i = (int) (offset % rowCount);
+                    j += (int) (offset / rowCount);
                 }
             }
 
@@ -4783,6 +5144,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                 final long remaining = (long) (toColumnIndex - j) * rowCount - i;
                 i = 0;
                 j = toColumnIndex;
+                rows = null;
                 return remaining;
             }
 
@@ -4803,18 +5165,51 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                 }
 
                 int k = 0;
-                int startRow = i;
+                int colStart = j;
 
-                for (int col = j; col < toColumnIndex; col++) {
-                    for (int row = startRow; row < rowCount; row++) {
-                        c[k++] = a[row][col];
+                if (i > 0) {
+                    for (int row = i; row < rowCount; row++) {
+                        c[k++] = rows[row][colStart];
                     }
 
-                    startRow = 0;
+                    colStart++;
+                }
+
+                final int fullCols = toColumnIndex - colStart;
+
+                if (shouldTileTranspose(rowCount, fullCols)) {
+                    // Tile full columns so each source row is read sequentially within a cache-resident block.
+                    for (int r0 = 0; r0 < rowCount;) {
+                        final int rEnd = rowCount - r0 > TRANSPOSE_TILE_SIZE ? r0 + TRANSPOSE_TILE_SIZE : rowCount;
+
+                        for (int c0 = colStart; c0 < toColumnIndex;) {
+                            final int cEnd = toColumnIndex - c0 > TRANSPOSE_TILE_SIZE ? c0 + TRANSPOSE_TILE_SIZE : toColumnIndex;
+
+                            for (int r = r0; r < rEnd; r++) {
+                                final byte[] srcRow = rows[r];
+                                int dest = k + (c0 - colStart) * rowCount + r;
+
+                                for (int col = c0; col < cEnd; col++, dest += rowCount) {
+                                    c[dest] = srcRow[col];
+                                }
+                            }
+
+                            c0 = cEnd;
+                        }
+
+                        r0 = rEnd;
+                    }
+                } else {
+                    for (int col = colStart; col < toColumnIndex; col++) {
+                        for (int row = 0; row < rowCount; row++) {
+                            c[k++] = rows[row][col];
+                        }
+                    }
                 }
 
                 i = 0;
                 j = toColumnIndex;
+                rows = null;
                 return c;
             }
 
@@ -4887,7 +5282,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      *
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
-     * @return a Stream of ByteStream objects for the specified row range
+     * @return a Stream of ByteStream objects for the specified row range,
+     *         with empty inner streams when the matrix has no columns (an {@code N x 0} matrix)
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
      *         or {@code fromRowIndex > toRowIndex}
      */
@@ -4899,7 +5295,23 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             return Stream.empty();
         }
 
-        return Stream.of(new ObjIteratorEx<>() {
+        if (columnCount == 0) {
+            return emptyByteStreams(toRowIndex - fromRowIndex);
+        }
+
+        return rowStreams(a, fromRowIndex, toRowIndex);
+    }
+
+    /**
+     * Creates a stream of live row {@link ByteStream}s without capturing the enclosing matrix instance.
+     *
+     * @param backingRows the matrix backing rows
+     * @param fromRowIndex the validated inclusive starting row index
+     * @param toRowIndex the validated exclusive ending row index
+     * @return a stream yielding one {@link ByteStream} per row in {@code [fromRowIndex, toRowIndex)}
+     */
+    private static Stream<ByteStream> rowStreams(final byte[][] backingRows, final int fromRowIndex, final int toRowIndex) {
+        return Stream.of(new RowsBackedObjIterator<>(backingRows) {
             private final int toIndex = toRowIndex;
             private int cursor = fromRowIndex;
 
@@ -4919,7 +5331,13 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return ByteStream.of(a[cursor++]);
+                final ByteStream result = ByteStream.of(rows[cursor++]);
+
+                if (cursor >= toIndex) {
+                    rows = null;
+                }
+
+                return result;
             }
 
             @Override
@@ -4928,13 +5346,19 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                     return;
                 }
 
-                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
+                if (n < toIndex - cursor) {
+                    cursor += (int) n;
+                } else {
+                    cursor = toIndex;
+                    rows = null;
+                }
             }
 
             @Override
             public long count() {
                 final long remaining = toIndex - cursor;
                 cursor = toIndex;
+                rows = null;
                 return remaining;
             }
 
@@ -4943,9 +5367,10 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                 final List<ByteStream> result = new ArrayList<>(toIndex - cursor);
 
                 while (cursor < toIndex) {
-                    result.add(ByteStream.of(a[cursor++]));
+                    result.add(ByteStream.of(rows[cursor++]));
                 }
 
+                rows = null;
                 return result;
             }
 
@@ -4953,15 +5378,14 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             @Override
             public <A> A[] toArray(A[] c) throws NullPointerException, ArrayStoreException {
                 final int len = toIndex - cursor;
-
-                if (c.length < len) {
-                    c = newDestinationArray(c, len);
-                }
+                c = prepareStreamArray(c, len, ByteStream.class, () -> ByteStream.of(rows[cursor]));
 
                 for (int k = 0; k < len; k++) {
-                    c[k] = (A) ByteStream.of(a[cursor]);
+                    c[k] = (A) ByteStream.of(rows[cursor]);
                     cursor++;
                 }
+
+                rows = null;
 
                 if (c.length > len) {
                     c[len] = null;
@@ -5045,7 +5469,24 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             return Stream.empty();
         }
 
-        return Stream.of(new ObjIteratorEx<>() {
+        if (rowCount == 0) {
+            return emptyByteStreams(toColumnIndex - fromColumnIndex);
+        }
+
+        return columnStreams(a, rowCount, fromColumnIndex, toColumnIndex);
+    }
+
+    /**
+     * Creates a stream of live column {@link ByteStream}s without capturing the enclosing matrix instance.
+     *
+     * @param backingRows the matrix backing rows
+     * @param rowCount the positive row count
+     * @param fromColumnIndex the validated inclusive starting column index
+     * @param toColumnIndex the validated exclusive ending column index
+     * @return a stream yielding one {@link ByteStream} per column in {@code [fromColumnIndex, toColumnIndex)}
+     */
+    private static Stream<ByteStream> columnStreams(final byte[][] backingRows, final int rowCount, final int fromColumnIndex, final int toColumnIndex) {
+        return Stream.of(new RowsBackedObjIterator<>(backingRows) {
             private final int toIndex = toColumnIndex;
             private int cursor = fromColumnIndex;
 
@@ -5065,7 +5506,13 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return columnStream(cursor++);
+                final ByteStream result = columnStream(rows, rowCount, cursor++);
+
+                if (cursor >= toIndex) {
+                    rows = null;
+                }
+
+                return result;
             }
 
             @Override
@@ -5074,13 +5521,19 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                     return;
                 }
 
-                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
+                if (n < toIndex - cursor) {
+                    cursor += (int) n;
+                } else {
+                    cursor = toIndex;
+                    rows = null;
+                }
             }
 
             @Override
             public long count() {
                 final long remaining = toIndex - cursor;
                 cursor = toIndex;
+                rows = null;
                 return remaining;
             }
 
@@ -5089,9 +5542,10 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                 final List<ByteStream> result = new ArrayList<>(toIndex - cursor);
 
                 while (cursor < toIndex) {
-                    result.add(columnStream(cursor++));
+                    result.add(columnStream(rows, rowCount, cursor++));
                 }
 
+                rows = null;
                 return result;
             }
 
@@ -5099,13 +5553,91 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             @Override
             public <A> A[] toArray(A[] c) throws NullPointerException, ArrayStoreException {
                 final int len = toIndex - cursor;
-
-                if (c.length < len) {
-                    c = newDestinationArray(c, len);
-                }
+                c = prepareStreamArray(c, len, ByteStream.class, () -> columnStream(rows, rowCount, cursor));
 
                 for (int k = 0; k < len; k++) {
-                    c[k] = (A) columnStream(cursor);
+                    c[k] = (A) columnStream(rows, rowCount, cursor);
+                    cursor++;
+                }
+
+                rows = null;
+
+                if (c.length > len) {
+                    c[len] = null;
+                }
+
+                return c;
+            }
+        });
+    }
+
+    /**
+     * Returns a stream yielding {@code streamCount} empty {@link ByteStream}s without retaining any matrix storage.
+     *
+     * @param streamCount the positive number of empty inner streams to yield
+     * @return a stream of {@code streamCount} empty {@link ByteStream} instances
+     */
+    private static Stream<ByteStream> emptyByteStreams(final int streamCount) {
+        return Stream.of(new ObjIteratorEx<>() {
+            private int cursor = 0;
+
+            @Override
+            public boolean hasNext() {
+                return cursor < streamCount;
+            }
+
+            /**
+             * {@inheritDoc}
+             *
+             * @throws NoSuchElementException if no elements remain in this iterator
+             */
+            @Override
+            public ByteStream next() throws NoSuchElementException {
+                if (cursor >= streamCount) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                cursor++;
+                return ByteStream.empty();
+            }
+
+            @Override
+            public void advance(final long n) {
+                if (n <= 0) {
+                    return;
+                }
+
+                cursor = n < streamCount - cursor ? cursor + (int) n : streamCount;
+            }
+
+            @Override
+            public long count() {
+                final long remaining = streamCount - cursor;
+                cursor = streamCount;
+                return remaining;
+            }
+
+            @Override
+            public List<ByteStream> toList() {
+                final int len = streamCount - cursor;
+                final List<ByteStream> result = new ArrayList<>(len);
+
+                for (int k = 0; k < len; k++) {
+                    result.add(ByteStream.empty());
+                }
+
+                cursor = streamCount;
+                return result;
+            }
+
+            @SuppressWarnings("unchecked")
+            @Override
+            public <A> A[] toArray(A[] c) throws NullPointerException, ArrayStoreException {
+                final int len = streamCount - cursor;
+                c = prepareStreamArray(c, len, ByteStream.class, ByteStream::empty);
+
+                for (int k = 0; k < len; k++) {
+                    c[k] = (A) ByteStream.empty();
                     cursor++;
                 }
 
@@ -5119,17 +5651,19 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
     }
 
     /**
-     * Returns a live {@link ByteStream} over the elements in {@code columnIndex}.
+     * Returns a live {@link ByteStream} over the elements in {@code columnIndex} without capturing the enclosing matrix instance.
      *
+     * @param backingRows the matrix backing rows
+     * @param rowCount the row count
      * @param columnIndex the validated column index
      * @return a stream traversing rows {@code 0..rowCount - 1} at {@code columnIndex}, or an empty stream when {@code rowCount == 0}
      */
-    private ByteStream columnStream(final int columnIndex) {
+    private static ByteStream columnStream(final byte[][] backingRows, final int rowCount, final int columnIndex) {
         if (rowCount == 0) {
             return ByteStream.empty();
         }
 
-        return ByteStream.of(new ByteIteratorEx() {
+        return ByteStream.of(new RowsBackedByteIterator(backingRows) {
             private final int toIndex2 = rowCount;
             private int cursor2 = 0;
 
@@ -5149,7 +5683,13 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return a[cursor2++][columnIndex];
+                final byte result = rows[cursor2++][columnIndex];
+
+                if (cursor2 >= toIndex2) {
+                    rows = null;
+                }
+
+                return result;
             }
 
             @Override
@@ -5158,13 +5698,19 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                     return;
                 }
 
-                cursor2 = n < toIndex2 - cursor2 ? cursor2 + (int) n : toIndex2;
+                if (n < toIndex2 - cursor2) {
+                    cursor2 += (int) n;
+                } else {
+                    cursor2 = toIndex2;
+                    rows = null;
+                }
             }
 
             @Override
             public long count() {
                 final long remaining = toIndex2 - cursor2;
                 cursor2 = toIndex2;
+                rows = null;
                 return remaining;
             }
 
@@ -5174,10 +5720,11 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                 final byte[] result = new byte[len];
 
                 for (int i = 0; i < len; i++) {
-                    result[i] = a[cursor2 + i][columnIndex];
+                    result[i] = rows[cursor2 + i][columnIndex];
                 }
 
                 cursor2 = toIndex2;
+                rows = null;
                 return result;
             }
 
@@ -5387,6 +5934,10 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             return 961 + columnCount;
         }
 
+        if (columnCount == 0 && rowCount > 0) {
+            return emptyRowsHashCode(rowCount);
+        }
+
         int result = 1;
 
         for (final byte[] row : a) {
@@ -5501,6 +6052,38 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             return sb.toString();
         } finally {
             Objectory.recycle(sb);
+        }
+    }
+
+    /**
+     * Base class for this class's stream iterators. The backing rows are passed to the constructor rather than captured by
+     * an anonymous subclass: javac keeps every captured local in a hidden final field, so an iterator that read
+     * {@code backingRows} directly (even only to initialize {@code rows}) kept the whole backing array reachable after it
+     * cleared {@code rows} on exhaustion. A superclass constructor argument is not captured.
+     */
+    private abstract static class RowsBackedByteIterator extends ByteIteratorEx {
+        /** The backing rows, or {@code null} once the iterator no longer needs them. */
+        byte[][] rows;
+
+        RowsBackedByteIterator(final byte[][] rows) {
+            this.rows = rows;
+        }
+    }
+
+    /**
+     * Base class for this class's stream iterators. The backing rows are passed to the constructor rather than captured by
+     * an anonymous subclass: javac keeps every captured local in a hidden final field, so an iterator that read
+     * {@code backingRows} directly (even only to initialize {@code rows}) kept the whole backing array reachable after it
+     * cleared {@code rows} on exhaustion. A superclass constructor argument is not captured.
+     *
+     * @param <T> the element type
+     */
+    private abstract static class RowsBackedObjIterator<T> extends ObjIteratorEx<T> {
+        /** The backing rows, or {@code null} once the iterator no longer needs them. */
+        byte[][] rows;
+
+        RowsBackedObjIterator(final byte[][] rows) {
+            this.rows = rows;
         }
     }
 }

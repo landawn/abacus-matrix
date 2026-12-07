@@ -810,10 +810,14 @@ class MatricesTest extends MatrixTestSupport {
                     assertEquals(List.of(0, 1, 2, 10, 11, 12), streamType.getMethod("toList").invoke(stream));
                     assertArrayEquals(new int[] { 0, 1, 2, 10, 11, 12 }, (int[]) intStreamType.getMethod("toArray").invoke(ints));
                 }
-                assertEquals(debugLogging ? 1 : 0, records.size());
+                // Count only the probe-failure record: since abacus-common 8.3.5, the first logger created in a fresh class loader
+                // (here Matrices') also receives an INFO "Initialized with JDK Logger" record, which the FINE level lets through.
+                final var probeRecords = records.stream()
+                        .filter(r -> r.getMessage() != null && r.getMessage().contains("fall back to sequential execution"))
+                        .toList();
+                assertEquals(debugLogging ? 1 : 0, probeRecords.size(), () -> "records: " + records.stream().map(r -> r.getMessage()).toList());
                 if (debugLogging) {
-                    assertTrue(records.get(0).getMessage().contains("fall back to sequential execution"));
-                    assertInstanceOf(LinkageError.class, records.get(0).getThrown());
+                    assertInstanceOf(LinkageError.class, probeRecords.get(0).getThrown());
                 }
             } finally {
                 log.removeHandler(handler);

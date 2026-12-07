@@ -674,12 +674,17 @@ class DeepReviewFixesRegressionTest extends MatrixTestSupport {
     }
 
     /**
-     * Pins the memory bound itself, which the equivalence test above cannot see (20,000 inputs fit with or without it): above
-     * {@code MAX_HOISTED_FOLD_INPUTS} inputs a parallel fold task must not allocate a buffer of one row reference per input.
-     * Under FORCE_ON a {@code 1 x 1} fold is a single block, which runs on the calling thread, so that thread's allocation
-     * counter sees every per-task buffer. The measure is relative, so validation, type resolution and callback boxing cancel
-     * out: the sequential (FORCE_OFF) path does the same work and still hoists exactly one such buffer for the whole call, so
-     * the parallel path must allocate at least half a {@code count}-reference array less. Without the limit, the two match.
+     * Pins the memory rule of the collection folds, which the equivalence test above cannot see (20,000 inputs fit with or
+     * without it). Above {@code MAX_HOISTED_FOLD_INPUTS} inputs a parallel fold task must not allocate a buffer of one row
+     * reference per input (one per task ran a 16-thread fold out of a 64 MB heap), while the sequential path hoists exactly
+     * one such buffer per call (it is no larger than the input snapshot, and reading {@code matrices[k].a[i][j]} per cell
+     * instead made it 2-3x slower).
+     *
+     * <p>The inputs are {@code 1 x (2 * MATRIX_MULTIPLY_TARGET_TASK_COUNT)}, so a forced-parallel fold runs that many tasks on
+     * bands two columns wide: wide enough that a task would hoist if the limit were missing. (A {@code 1 x 1} input never
+     * hoists at all, whatever the limit.) The tasks run on pool threads, so the parallel side sums the allocation of every
+     * thread. Both sides allocate the same input snapshot and per-cell callback arrays; the sequential side adds its one
+     * buffer, and a per-task buffer would add one per task.</p>
      */
     @Test
     void parallelCollectionFoldsAllocateNoPerInputRowBufferAboveTheHoistLimit() {
@@ -689,47 +694,71 @@ class DeepReviewFixesRegressionTest extends MatrixTestSupport {
                         && ((com.sun.management.ThreadMXBean) bean).isThreadAllocatedMemoryEnabled(), "needs per-thread allocation counters");
         final com.sun.management.ThreadMXBean threads = (com.sun.management.ThreadMXBean) bean;
 
-        final int count = 200_000;
+        final int count = 10_000;
         assertTrue(count > Matrices.MAX_HOISTED_FOLD_INPUTS);
+        final int taskCount = Matrices.MATRIX_MULTIPLY_TARGET_TASK_COUNT;
+        final int width = 2 * taskCount;
         final Random random = new Random(7);
-        final List<ByteMatrix> bytes = Collections.nCopies(count, ByteMatrix.random(1, 1, random));
-        final List<IntMatrix> ints = Collections.nCopies(count, IntMatrix.random(1, 1, random));
-        final List<LongMatrix> longs = Collections.nCopies(count, LongMatrix.random(1, 1, random));
-        final List<DoubleMatrix> doubles = Collections.nCopies(count, DoubleMatrix.random(1, 1, random));
-        final List<Matrix<Integer>> boxed = Collections.nCopies(count, IntMatrix.random(1, 1, random).boxed());
+        final List<ByteMatrix> bytes = Collections.nCopies(count, ByteMatrix.random(1, width, random));
+        final List<IntMatrix> ints = Collections.nCopies(count, IntMatrix.random(1, width, random).map(v -> v & 0x3f));
+        final List<LongMatrix> longs = Collections.nCopies(count, LongMatrix.random(1, width, random));
+        final List<DoubleMatrix> doubles = Collections.nCopies(count, DoubleMatrix.random(1, width, random));
+        // Small values keep (x, y) -> x ^ y inside the Integer cache, so boxing allocates nothing.
+        final List<Matrix<Integer>> boxed = Collections.nCopies(count, ints.get(0).boxed());
 
-        // One array of count references: the snapshot every fold takes, and the unit of the per-input buffer under test.
+        // One array of count references: the snapshot every fold takes, and the unit of the row buffer under test.
         bytes.toArray(new ByteMatrix[0]); // warm up
         final long refs = allocatedBy(threads, () -> bytes.toArray(new ByteMatrix[0]));
         assertTrue(refs >= 4L * count, "reference array smaller than expected: " + refs);
+        final long byteArr = allocatedBy(threads, () -> new byte[count].hashCode());
+        final long intArr = allocatedBy(threads, () -> new int[count].hashCode());
+        final long longArr = allocatedBy(threads, () -> new long[count].hashCode());
+        final long doubleArr = allocatedBy(threads, () -> new double[count].hashCode());
+        // Measured on its own: Collection.toArray (the refs measurement) allocates a few bytes more than a bare array.
+        final long integerArr = allocatedBy(threads, () -> new Integer[count].hashCode());
 
-        // { label, fold }
-        final Object[][] cases = { { "byte zip", (Runnable) () -> Matrices.zip(bytes, (x, y) -> (byte) (x ^ y)) },
-                { "int zip", (Runnable) () -> Matrices.zip(ints, (x, y) -> x ^ y) }, { "long zip", (Runnable) () -> Matrices.zip(longs, (x, y) -> x ^ y) },
-                { "double zip", (Runnable) () -> Matrices.zip(doubles, (x, y) -> x + y) },
-                { "Integer zip", (Runnable) () -> Matrices.zip(boxed, (x, y) -> x ^ y) },
-                { "byte zipToInt", (Runnable) () -> Matrices.zipToInt(bytes, v -> v.length, false) },
-                { "byte zipToObj", (Runnable) () -> Matrices.zipToObj(bytes, v -> v.length, false, Integer.class) },
-                { "int zipToLong", (Runnable) () -> Matrices.zipToLong(ints, v -> (long) v.length, false) },
-                { "int zipToDouble", (Runnable) () -> Matrices.zipToDouble(ints, v -> (double) v.length, false) },
-                { "int zipToObj", (Runnable) () -> Matrices.zipToObj(ints, v -> v.length, false, Integer.class) },
-                { "long zipToDouble", (Runnable) () -> Matrices.zipToDouble(longs, v -> (double) v.length, false) },
-                { "long zipToObj", (Runnable) () -> Matrices.zipToObj(longs, v -> v.length, false, Integer.class) },
-                { "double zipToObj", (Runnable) () -> Matrices.zipToObj(doubles, v -> v.length, false, Integer.class) },
-                { "Integer[] zip", (Runnable) () -> Matrices.zip(boxed, v -> v.length, false, Integer.class, Integer.class) } };
+        // Every callback returns a cached or constant box, so the only per-cell costs are the callback arrays and the result
+        // row, both budgeted exactly below. The tolerance then stays at half a reference array whatever the processor count
+        // (and so the width): a flat per-cell allowance grew past one whole array at 128 processors.
+        final Double constant = 1.0;
+
+        // { label, fold, callback arrays a sequential call allocates (none for binary folds; one per cell for an unshared
+        //   N-function fold, plus the typed template the Integer[] zip clones), bytes per result element }
+        final Object[][] cases = { { "byte zip", (Runnable) () -> Matrices.zip(bytes, (x, y) -> (byte) (x ^ y)), 0L, 1 },
+                { "int zip", (Runnable) () -> Matrices.zip(ints, (x, y) -> x ^ y), 0L, 4 },
+                { "long zip", (Runnable) () -> Matrices.zip(longs, (x, y) -> x ^ y), 0L, 8 },
+                { "double zip", (Runnable) () -> Matrices.zip(doubles, (x, y) -> x + y), 0L, 8 },
+                { "Integer zip", (Runnable) () -> Matrices.zip(boxed, (x, y) -> x ^ y), 0L, 4 },
+                { "byte zipToInt", (Runnable) () -> Matrices.zipToInt(bytes, v -> v[0] & 0x3f, false), width * byteArr, 4 },
+                { "byte zipToObj", (Runnable) () -> Matrices.zipToObj(bytes, v -> v[0], false, Byte.class), width * byteArr, 4 },
+                { "int zipToLong", (Runnable) () -> Matrices.zipToLong(ints, v -> (long) v[0], false), width * intArr, 8 },
+                { "int zipToDouble", (Runnable) () -> Matrices.zipToDouble(ints, v -> constant, false), width * intArr, 8 },
+                { "int zipToObj", (Runnable) () -> Matrices.zipToObj(ints, v -> v[0], false, Integer.class), width * intArr, 4 },
+                { "long zipToDouble", (Runnable) () -> Matrices.zipToDouble(longs, v -> constant, false), width * longArr, 8 },
+                { "long zipToObj", (Runnable) () -> Matrices.zipToObj(longs, v -> (int) (v[0] & 0x3f), false, Integer.class), width * longArr, 4 },
+                { "double zipToObj", (Runnable) () -> Matrices.zipToObj(doubles, v -> v.length & 0x3f, false, Integer.class), width * doubleArr, 4 },
+                { "Integer[] zip", (Runnable) () -> Matrices.zip(boxed, v -> v[0], false, Integer.class, Integer.class), (width + 1) * integerArr, 4 } };
 
         for (final Object[] c : cases) {
             final String label = (String) c[0];
             final Runnable fold = (Runnable) c[1];
+            final long callbackBytes = (Long) c[2];
+            final long resultRowBytes = (long) width * (Integer) c[3];
             final Runnable sequential = () -> Matrices.runWithParallelMode(ParallelMode.FORCE_OFF, fold::run);
             final Runnable forcedParallel = () -> Matrices.runWithParallelMode(ParallelMode.FORCE_ON, fold::run);
-            sequential.run(); // warm up: class initialization and lambda linkage allocate on first use
+            sequential.run(); // warm up: class initialization, lambda linkage and pool threads allocate on first use
             forcedParallel.run();
             final long sequentialBytes = allocatedBy(threads, sequential);
-            final long parallelBytes = allocatedBy(threads, forcedParallel);
+            final long parallelBytes = allocatedByAllThreads(threads, forcedParallel);
 
-            assertTrue(sequentialBytes - parallelBytes > refs / 2, label + ": parallel allocated " + parallelBytes + " bytes vs sequential " + sequentialBytes
-                    + "; the parallel task must skip the per-input row buffer (one reference array = " + refs + ")");
+            // Sequential: the snapshot, exactly one hoisted buffer, the callback arrays, and a small result.
+            final long expectedSequential = 2 * refs + callbackBytes + resultRowBytes;
+            assertTrue(sequentialBytes > expectedSequential - refs / 4 && sequentialBytes < expectedSequential + refs / 2,
+                    label + ": sequential allocated " + sequentialBytes + " bytes, expected about " + expectedSequential
+                            + " (snapshot + one hoisted row buffer + callback arrays; one reference array = " + refs + ")");
+            // Parallel: no buffer per task. With one, it would allocate about taskCount - 1 reference arrays more than sequential.
+            assertTrue(parallelBytes < sequentialBytes + taskCount * refs / 2, label + ": parallel allocated " + parallelBytes + " bytes vs sequential "
+                    + sequentialBytes + "; a parallel task must not hoist a row buffer above the limit (one reference array = " + refs + ")");
         }
     }
 
@@ -737,6 +766,31 @@ class DeepReviewFixesRegressionTest extends MatrixTestSupport {
         final long before = threads.getCurrentThreadAllocatedBytes();
         action.run();
         return threads.getCurrentThreadAllocatedBytes() - before;
+    }
+
+    /** Bytes allocated by every live thread while {@code action} runs, including threads started meanwhile. */
+    private static long allocatedByAllThreads(final com.sun.management.ThreadMXBean threads, final Runnable action) {
+        final long[] idsBefore = threads.getAllThreadIds();
+        final long[] bytesBefore = threads.getThreadAllocatedBytes(idsBefore);
+        action.run();
+        final long[] idsAfter = threads.getAllThreadIds();
+        final long[] bytesAfter = threads.getThreadAllocatedBytes(idsAfter);
+        final java.util.Map<Long, Long> before = new java.util.HashMap<>();
+
+        for (int i = 0; i < idsBefore.length; i++) {
+            before.put(idsBefore[i], bytesBefore[i]);
+        }
+
+        long total = 0;
+
+        for (int i = 0; i < idsAfter.length; i++) {
+            if (bytesAfter[i] >= 0) {
+                final long start = before.getOrDefault(idsAfter[i], 0L);
+                total += bytesAfter[i] - Math.max(0, start);
+            }
+        }
+
+        return total;
     }
 
     private static void assertParallelMatchesSequential(final String label, final Supplier<Object> fold) {

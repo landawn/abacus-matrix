@@ -18,6 +18,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.random.RandomGenerator;
 
 import com.landawn.abacus.util.Array;
@@ -40,8 +41,10 @@ import com.landawn.abacus.util.stream.Stream;
  * <p>This type specializes {@link AbstractMatrix} for {@code char} values while keeping the data in a
  * validated backing array. The constructor and {@link #wrap(char[]...)} copy the outer array but
  * share its row arrays. {@link #copyOf(char[]...)}, conversions, and mapping operations do not share mutable cell
- * storage with a non-empty source; operations producing a {@code 0 x 0} matrix return the shared empty
- * singleton, while {@code 0 x N} and {@code N x 0} results keep their shape.</p>
+ * storage with a non-empty source; operations producing a {@code 0 x 0} primitive matrix return that type's
+ * shared empty singleton (whereas {@link #boxed()} and {@link #mapToObj(Throwables.CharFunction, Class)}
+ * return a typed {@link Matrix} preserving its element type), while {@code 0 x N} and {@code N x 0} results
+ * keep their shape.</p>
  *
  * <p>Cells introduced by growth or reshaping default to {@code (char) 0} (the NUL character) unless an overload accepts an
  * explicit fill value. Arithmetic operations (e.g. {@link #add(CharMatrix)}, {@link #subtract(CharMatrix)},
@@ -77,7 +80,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     private static final CharMatrix EMPTY_CHAR_MATRIX = new CharMatrix(new char[0][0]);
 
     /** The uppercase hexadecimal digits used to escape a non-printable UTF-16 code unit as four digits. */
-    private static final String HEX_DIGITS = "0123456789ABCDEF";
+    private static final char[] HEX_DIGITS = "0123456789ABCDEF".toCharArray();
 
     /**
      * Constructs a {@code CharMatrix} backed by the supplied two-dimensional array.
@@ -235,17 +238,33 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         // Snapshot the outer array so concurrent mutations to `a` cannot swap in a null or jagged row between validation and cloning.
         final char[][] rows = a.clone();
 
-        N.checkArgument(rows[0] != null, "Row 0 cannot be null");
-        final int columnCount = rows[0].length;
-
-        for (int i = 1, len = rows.length; i < len; i++) {
-            final char[] row = rows[i];
-            N.checkArgument(row != null, "Row {} cannot be null", i);
-            N.checkArgument(row.length == columnCount, MSG_NOT_RECTANGULAR, columnCount, i, row.length);
+        if (rows[0] == null) {
+            throw new IllegalArgumentException("Row 0 cannot be null");
         }
 
-        for (int i = 0, len = rows.length; i < len; i++) {
-            rows[i] = rows[i].clone();
+        final int columnCount = rows[0].length;
+        final int len = rows.length;
+
+        for (int i = 1; i < len; i++) {
+            final char[] row = rows[i];
+
+            if (row == null) {
+                throw new IllegalArgumentException(formatMsg("Row {} cannot be null", i));
+            }
+
+            if (row.length != columnCount) {
+                throw new IllegalArgumentException(formatMsg(MSG_NOT_RECTANGULAR, columnCount, i, row.length));
+            }
+        }
+
+        if (columnCount == 0) {
+            for (int i = 0; i < len; i++) {
+                rows[i] = new char[0];
+            }
+        } else {
+            for (int i = 0; i < len; i++) {
+                rows[i] = rows[i].clone();
+            }
         }
 
         return wrapResult(rows, columnCount);
@@ -269,10 +288,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * @param columnCount the number of columns in the new matrix; must be {@code >= 0}
      * @return a new {@code CharMatrix} of dimensions {@code 1 x columnCount} filled with random values
      * @throws IllegalArgumentException if {@code columnCount} is negative
+     * @see #randomRow(int, RandomGenerator)
      * @see #random(int, int)
      */
     public static CharMatrix randomRow(final int columnCount) throws IllegalArgumentException {
-        return randomRow(columnCount, defaultRandomGenerator());
+        return random(1, columnCount);
     }
 
     /**
@@ -327,13 +347,50 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * @throws IllegalArgumentException if {@code rowCount} or {@code columnCount} is negative
      */
     public static CharMatrix random(final int rowCount, final int columnCount) throws IllegalArgumentException {
-        return random(rowCount, columnCount, defaultRandomGenerator());
+        N.checkArgument(rowCount >= 0, MSG_NEGATIVE_DIMENSION, cs.rowCount, rowCount);
+        N.checkArgument(columnCount >= 0, MSG_NEGATIVE_DIMENSION, cs.columnCount, columnCount);
+
+        if (rowCount == 0 && columnCount == 0) {
+            return EMPTY_CHAR_MATRIX;
+        }
+
+        final char[][] a = new char[rowCount][columnCount];
+
+        if (rowCount > 0 && columnCount > 0) {
+            final ThreadLocalRandom rng = ThreadLocalRandom.current();
+            final int fullQuads = columnCount & ~3;
+
+            // Unpack four uniform 16-bit chars per 64-bit draw to reduce RNG calls by 4x.
+            for (final char[] row : a) {
+                int j = 0;
+
+                for (; j < fullQuads; j += 4) {
+                    final long bits = rng.nextLong();
+                    row[j] = (char) bits;
+                    row[j + 1] = (char) (bits >>> 16);
+                    row[j + 2] = (char) (bits >>> 32);
+                    row[j + 3] = (char) (bits >>> 48);
+                }
+
+                if (j < columnCount) {
+                    long bits = rng.nextLong();
+
+                    for (; j < columnCount; j++) {
+                        row[j] = (char) bits;
+                        bits >>>= 16;
+                    }
+                }
+            }
+        }
+
+        return wrapResult(a, columnCount);
     }
 
     /**
      * Creates a matrix of random UTF-16 code units drawn uniformly from the full unsigned 16-bit
-     * range {@code [0, 65535]} using the caller-supplied random source. Supplying the source makes
-     * generation reproducible when it has a fixed seed. Values are not constrained to printable
+     * range {@code [0, 65535]} using the caller-supplied random source. Values are drawn in row-major
+     * order (row by row, left to right) via {@link RandomGenerator#nextInt(int)}, making generation
+     * reproducible when the source has a fixed seed. Values are not constrained to printable
      * characters and may include surrogates and control codes.
      *
      * <p>A {@code 0 x 0} shape returns the shared {@link #empty()} singleton, while {@code 0 x N}
@@ -411,8 +468,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * Creates a single-row {@code CharMatrix} containing the half-open range
      * {@code [startInclusive, endExclusive)} stepped by {@code step}.
      * Supports both ascending (positive step) and descending (negative step) sequences.
-     * If the step direction does not advance from {@code startInclusive} toward {@code endExclusive},
-     * a {@code 1x0} matrix is returned.
+     * If {@code startInclusive == endExclusive} or the step direction does not advance from
+     * {@code startInclusive} toward {@code endExclusive}, a {@code 1x0} matrix is returned.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -645,7 +702,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Matrix<Character> boxedMatrix = Matrix.wrap(new Character[][] {{'a', 'b'}, {null, 'c'}});
+     * Matrix<Character> boxedMatrix = Matrix.wrap(Character.class, new Character[][] {{'a', 'b'}, {null, 'c'}});
      * CharMatrix primitive = CharMatrix.unbox(boxedMatrix);
      * primitive.get(0, 0);                        // returns 'a'
      * primitive.get(1, 1);                        // returns 'c'
@@ -655,14 +712,55 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * }</pre>
      *
      * @param x the boxed {@code Character} matrix to convert; must not be {@code null}
-     * @return a new {@code CharMatrix} with primitive char values
+     * @return the shared {@link #empty()} singleton for a {@code 0 x 0} input, otherwise a new
+     *         {@code CharMatrix} with primitive char values (preserving {@code 0 x N} and {@code N x 0} shapes)
      * @throws IllegalArgumentException if {@code x} is {@code null}
      * @see #boxed()
      */
     public static CharMatrix unbox(final Matrix<Character> x) throws IllegalArgumentException {
         N.checkArgNotNull(x, cs.x);
 
-        return x.mapToChar(value -> value == null ? CHAR_0 : value);
+        if (x.rowCount == 0 && x.columnCount == 0) {
+            return EMPTY_CHAR_MATRIX;
+        }
+
+        final int rows = x.rowCount;
+        final int cols = x.columnCount;
+        final char[][] result = new char[rows][cols];
+
+        if (rows == 0 || cols == 0) {
+            return wrapResult(result, cols);
+        }
+
+        // Read via a wildcard view so an Object[][]-backed Matrix<Character> avoids an outer-array
+        // ClassCastException while individual elements are still checked as Character.
+        final Object[][] src = ((Matrix<?>) x).a;
+
+        if (Matrices.shouldRunInParallel(x)) {
+            Matrices.forEachBlockInParallel(rows, cols, Character.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+                for (int i = fromRow; i < toRow; i++) {
+                    final Object[] srcRow = src[i];
+                    final char[] dstRow = result[i];
+
+                    for (int j = fromCol; j < toCol; j++) {
+                        final Character value = (Character) srcRow[j];
+                        dstRow[j] = value == null ? CHAR_0 : value;
+                    }
+                }
+            });
+        } else {
+            for (int i = 0; i < rows; i++) {
+                final Object[] srcRow = src[i];
+                final char[] dstRow = result[i];
+
+                for (int j = 0; j < cols; j++) {
+                    final Character value = (Character) srcRow[j];
+                    dstRow[j] = value == null ? CHAR_0 : value;
+                }
+            }
+        }
+
+        return wrapResult(result, cols);
     }
 
     /**
@@ -1031,9 +1129,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * <p>The values from the source array are copied into the matrix column.
      * The source array must have exactly the same length as the number of rows in the matrix.</p>
      *
-     * <p>If the supplied array is one of this matrix's live backing rows (for example a value returned
-     * by {@code rowView(int)}), it is snapshotted first, so the values read are the ones in place when
-     * this method was called.</p>
+     * <p>The supplied array may be one of this matrix's live backing rows (for example a value returned
+     * by {@link #rowView(int)}); the values read are still the ones in place when this method was called.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1056,10 +1153,21 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         checkColumnIndex(columnIndex);
         N.checkArgNotNull(column, cs.column);
         N.checkArgument(column.length == rowCount, MSG_COLUMN_LENGTH_MISMATCH, rowCount, column.length);
-        final char[] values = snapshotIfBackingRow(column);
 
-        for (int i = 0; i < rowCount; i++) {
-            a[i][columnIndex] = values[i];
+        if (rowCount == columnCount) {
+            // O(1) aliasing guard: if column aliases backing row a[r], the loop can only overwrite
+            // column[columnIndex] (at i == r), so saving and restoring a[columnIndex][columnIndex] suffices.
+            final char saved = column[columnIndex];
+
+            for (int i = 0; i < rowCount; i++) {
+                a[i][columnIndex] = column[i];
+            }
+
+            a[columnIndex][columnIndex] = saved;
+        } else {
+            for (int i = 0; i < rowCount; i++) {
+                a[i][columnIndex] = column[i];
+            }
         }
     }
 
@@ -1142,7 +1250,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         N.checkArgNotNull(operator, cs.operator);
 
         for (int i = 0; i < rowCount; i++) {
-            a[i][columnIndex] = operator.applyAsChar(a[i][columnIndex]);
+            final char[] row = a[i];
+            row[columnIndex] = operator.applyAsChar(row[columnIndex]);
         }
     }
 
@@ -1251,7 +1360,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         final int diagonalLength = diagonalLength();
 
         for (int i = 0; i < diagonalLength; i++) {
-            a[i][i] = operator.applyAsChar(a[i][i]);
+            final char[] row = a[i];
+            row[i] = operator.applyAsChar(row[i]);
         }
     }
 
@@ -1299,7 +1409,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * top-right toward the lower-left, beginning at {@code (0,columnCount-1)}.</p>
      *
      * <p>The supplied array may be one of this matrix's live backing rows (for example a value returned
-     * by {@code rowView(int)}); the values read are still the ones in place when this method was called.</p>
+     * by {@link #rowView(int)}); the values read are still the ones in place when this method was called.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1325,10 +1435,28 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         N.checkArgNotNull(antiDiagonal, cs.antiDiagonal);
         final int diagonalLength = diagonalLength();
         N.checkArgument(antiDiagonal.length == diagonalLength, MSG_DIAGONAL_LENGTH_MISMATCH, diagonalLength, antiDiagonal.length);
-        final char[] values = snapshotIfBackingRow(antiDiagonal, diagonalLength);
 
-        for (int i = 0; i < diagonalLength; i++) {
-            a[i][columnCount - i - 1] = values[i];
+        if (columnCount == diagonalLength) {
+            // O(1) aliasing guard: if antiDiagonal aliases backing row a[r], writing a[r][last - r] can only
+            // clobber antiDiagonal[last - r]; reading each symmetric pair (i, j) before writing avoids allocation.
+            final int half = diagonalLength >>> 1;
+
+            for (int i = 0, j = diagonalLength - 1; i < half; i++, j--) {
+                final char vi = antiDiagonal[i];
+                final char vj = antiDiagonal[j];
+                a[i][j] = vi;
+                a[j][i] = vj;
+            }
+
+            if ((diagonalLength & 1) != 0) {
+                a[half][half] = antiDiagonal[half];
+            }
+        } else {
+            final int lastCol = columnCount - 1;
+
+            for (int i = 0; i < diagonalLength; i++) {
+                a[i][lastCol - i] = antiDiagonal[i];
+            }
         }
     }
 
@@ -1361,9 +1489,12 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         N.checkArgNotNull(operator, cs.operator);
 
         final int diagonalLength = diagonalLength();
+        final int lastCol = columnCount - 1;
 
         for (int i = 0; i < diagonalLength; i++) {
-            a[i][columnCount - i - 1] = operator.applyAsChar(a[i][columnCount - i - 1]);
+            final char[] row = a[i];
+            final int col = lastCol - i;
+            row[col] = operator.applyAsChar(row[col]);
         }
     }
 
@@ -1638,6 +1769,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * The original matrix is not modified; a new matrix with transformed values is returned.
      *
      * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
+     * When this operation is not parallelized, elements are processed in row-major order; when it is
+     * parallelized, the encounter order is unspecified.
      * This is the non-mutating counterpart to {@link #updateAll(Throwables.CharUnaryOperator)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -1697,7 +1830,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
 
     /**
      * Creates a new Matrix by applying a function that converts char values to objects of type R.
-     * This operation may be executed in parallel for better performance on large matrices. If parallelized, the supplied function must be thread-safe.
+     *
+     * <p>This operation may be executed in parallel for better performance on large matrices. If parallelized, the supplied function must be thread-safe.
+     * When this operation is not parallelized, elements are processed in row-major order; when it is
+     * parallelized, the encounter order is unspecified.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1717,7 +1853,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * @param <E> the type of exception that the function may throw
      * @param mapper the function to convert char values to type {@code R}
      * @param targetElementType the {@code Class} object for type {@code R} (used to allocate the
-     *        {@code R[][]} backing array); must not be {@code null} or {@code void.class}
+     *        {@code R[][]} backing array; primitive scalar classes such as {@code int.class} are
+     *        normalized to their wrapper classes); must not be {@code null} or {@code void.class}
      * @return a new {@link Matrix Matrix&lt;R&gt;} containing the mapped values
      * @throws IllegalArgumentException if {@code mapper} or {@code targetElementType} is {@code null},
      *         or if {@code targetElementType} is {@code void.class} or an array type with 254 or more dimensions
@@ -1830,7 +1967,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * The source array can extend beyond this matrix's bounds; only the overlapping region is copied.
      * The matrix is modified in-place. {@code null} rows in {@code source} are skipped (the
      * corresponding destination row is left unchanged). Elements outside the matrix bounds are ignored.
-     * Source rows may be this matrix's own backing rows (for example arrays returned by {@code rowView(int)});
+     * Source rows may be this matrix's own backing rows (for example arrays returned by {@link #rowView(int)});
      * overlapping copies still read every source value as it was when this method was called.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1871,12 +2008,18 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         }
 
         final char[][] sourceSnapshot = snapshotRowsIfBackingRows(source, destRowIndex, destColumnIndex);
+        final int maxCopyCols = columnCount - destColumnIndex;
 
-        for (int i = 0, minLen = N.min(rowCount - destRowIndex, sourceSnapshot.length); i < minLen; i++) {
+        for (int i = 0, minLen = Math.min(rowCount - destRowIndex, sourceSnapshot.length); i < minLen; i++) {
             final char[] srcRow = sourceSnapshot[i];
 
             if (srcRow != null) {
-                N.copy(srcRow, 0, a[i + destRowIndex], destColumnIndex, N.min(srcRow.length, columnCount - destColumnIndex));
+                final int copyLen = Math.min(srcRow.length, maxCopyCols);
+                final char[] dstRow = a[i + destRowIndex];
+
+                if (copyLen > 0 && (srcRow != dstRow || destColumnIndex != 0)) {
+                    System.arraycopy(srcRow, 0, dstRow, destColumnIndex, copyLen);
+                }
             }
         }
     }
@@ -2139,19 +2282,24 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             return copyRegion(0, newRowCount, 0, newColumnCount);
         }
 
-        final boolean fillDefaultValue = defaultValue != CHAR_0 && newColumnCount > 0;
+        if (newRowCount == 0) {
+            return wrapResult(new char[0][], newColumnCount);
+        }
+
+        if (newColumnCount == 0) {
+            return wrapResult(new char[newRowCount][0], 0);
+        }
+
+        final boolean fillDefaultValue = defaultValue != CHAR_0;
         final char[][] b = new char[newRowCount][];
         final int existingRows = Math.min(rowCount, newRowCount);
         final int copyCols = Math.min(columnCount, newColumnCount);
+        final boolean fillTrailingCols = fillDefaultValue && copyCols < newColumnCount;
 
         for (int i = 0; i < existingRows; i++) {
-            final char[] dstRow = new char[newColumnCount];
+            final char[] dstRow = java.util.Arrays.copyOf(a[i], newColumnCount);
 
-            if (copyCols > 0) {
-                System.arraycopy(a[i], 0, dstRow, 0, copyCols);
-            }
-
-            if (fillDefaultValue && copyCols < newColumnCount) {
+            if (fillTrailingCols) {
                 java.util.Arrays.fill(dstRow, copyCols, newColumnCount, defaultValue);
             }
 
@@ -2291,7 +2439,12 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         final int newRowCount = padTop + rowCount + padBottom;
         final int newColumnCount = padLeft + columnCount + padRight;
         final char[][] b = new char[newRowCount][newColumnCount];
-        final boolean fillDefaultValue = defaultValue != CHAR_0 && newColumnCount > 0;
+
+        if (newRowCount == 0 || newColumnCount == 0) {
+            return wrapResult(b, newColumnCount);
+        }
+
+        final boolean fillDefaultValue = defaultValue != CHAR_0;
         final int bottomStart = padTop + rowCount;
 
         if (fillDefaultValue) {
@@ -2364,6 +2517,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     /**
      * Reverses the order of rows in the matrix (vertical flip in-place).
      * This modifies the matrix directly. The first row becomes the last, second becomes second-to-last, etc.
+     * Row references are swapped rather than copying element contents, so existing {@link #rowView(int)}
+     * references retain their original values and now correspond to the reflected row indices.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2494,8 +2649,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.empty().rotate90().isEmpty(); // returns true
      * }</pre>
      *
-     * @return a new matrix rotated 90 degrees clockwise (dimensions {@code columnCount × rowCount}),
-     *         an {@code N x 0} matrix becomes {@code 0 x N}, retaining {@code N} as the result's column count
+     * @return a new matrix rotated 90 degrees clockwise (dimensions {@code columnCount × rowCount});
+     *         an {@code N x 0} matrix becomes {@code 0 x N} and a {@code 0 x N} matrix becomes {@code N x 0}
      * @see #rotate180()
      * @see #rotate270()
      * @see #transpose()
@@ -2508,8 +2663,13 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
 
         final char[][] c = new char[columnCount][rowCount];
 
-        if (rowCount >= TRANSPOSE_TILE_THRESHOLD && columnCount >= TRANSPOSE_TILE_THRESHOLD) {
-            // Cache-blocked tiling keeps both source rows and destination rows resident in L1/L2 cache.
+        if (rowCount == 0) {
+            return wrapResult(c, 0);
+        }
+
+        if (shouldTileTranspose(rowCount, columnCount)) {
+            // Cache-blocked tiling keeps both source rows and destination rows resident in L1/L2 cache,
+            // including tall or wide rectangular matrices where only one axis exceeds the threshold.
             for (int j0 = 0; j0 < rowCount;) {
                 final int jMax = rowCount - j0 > TRANSPOSE_TILE_SIZE ? j0 + TRANSPOSE_TILE_SIZE : rowCount;
 
@@ -2529,7 +2689,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
 
                 j0 = jMax;
             }
-        } else if (rowCount <= columnCount) {
+        } else if (rowCount > columnCount) {
+            // Keep the smaller dimension in the inner loop so the strided working set is min(rowCount, columnCount) rows.
             for (int j = 0; j < rowCount; j++) {
                 final char[] srcRow = a[rowCount - j - 1];
 
@@ -2621,8 +2782,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.empty().rotate270().isEmpty(); // returns true
      * }</pre>
      *
-     * @return a new matrix rotated 270 degrees clockwise (dimensions {@code columnCount × rowCount}),
-     *         an {@code N x 0} matrix becomes {@code 0 x N}, retaining {@code N} as the result's column count
+     * @return a new matrix rotated 270 degrees clockwise (dimensions {@code columnCount × rowCount});
+     *         an {@code N x 0} matrix becomes {@code 0 x N} and a {@code 0 x N} matrix becomes {@code N x 0}
      * @see #rotate90()
      * @see #rotate180()
      * @see #transpose()
@@ -2635,8 +2796,13 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
 
         final char[][] c = new char[columnCount][rowCount];
 
-        if (rowCount >= TRANSPOSE_TILE_THRESHOLD && columnCount >= TRANSPOSE_TILE_THRESHOLD) {
-            // Cache-blocked tiling keeps both source rows and destination rows resident in L1/L2 cache.
+        if (rowCount == 0) {
+            return wrapResult(c, 0);
+        }
+
+        if (shouldTileTranspose(rowCount, columnCount)) {
+            // Cache-blocked tiling keeps both source rows and destination rows resident in L1/L2 cache,
+            // including tall or wide rectangular matrices where only one axis exceeds the threshold.
             for (int j0 = 0; j0 < rowCount;) {
                 final int jMax = rowCount - j0 > TRANSPOSE_TILE_SIZE ? j0 + TRANSPOSE_TILE_SIZE : rowCount;
 
@@ -2656,7 +2822,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
 
                 j0 = jMax;
             }
-        } else if (rowCount <= columnCount) {
+        } else if (rowCount > columnCount) {
+            // Keep the smaller dimension in the inner loop so the strided working set is min(rowCount, columnCount) rows.
             for (int j = 0; j < rowCount; j++) {
                 final char[] srcRow = a[j];
 
@@ -2703,7 +2870,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.wrap(new char[2][0]).transpose().columnCount(); // returns 2
      * }</pre>
      *
-     * @return a new matrix with dimensions {@code columnCount x rowCount}; an {@code N x 0} matrix becomes {@code 0 x N}
+     * @return a new matrix with dimensions {@code columnCount x rowCount}; an {@code N x 0} matrix
+     *         becomes {@code 0 x N} and a {@code 0 x N} matrix becomes {@code N x 0}
      */
     @Override
     public CharMatrix transpose() {
@@ -2713,8 +2881,13 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
 
         final char[][] c = new char[columnCount][rowCount];
 
-        if (rowCount >= TRANSPOSE_TILE_THRESHOLD && columnCount >= TRANSPOSE_TILE_THRESHOLD) {
-            // Cache-blocked tiling keeps both source rows and destination rows resident in L1/L2 cache.
+        if (rowCount == 0) {
+            return wrapResult(c, 0);
+        }
+
+        if (shouldTileTranspose(rowCount, columnCount)) {
+            // Cache-blocked tiling keeps both source rows and destination rows resident in L1/L2 cache,
+            // including tall or wide rectangular matrices where only one axis exceeds the threshold.
             for (int j0 = 0; j0 < rowCount;) {
                 final int jMax = rowCount - j0 > TRANSPOSE_TILE_SIZE ? j0 + TRANSPOSE_TILE_SIZE : rowCount;
 
@@ -2734,7 +2907,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
 
                 j0 = jMax;
             }
-        } else if (rowCount <= columnCount) {
+        } else if (rowCount > columnCount) {
+            // Keep the smaller dimension in the inner loop so the strided working set is min(rowCount, columnCount) rows.
             for (int j = 0; j < rowCount; j++) {
                 final char[] srcRow = a[j];
 
@@ -2790,6 +2964,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         N.checkArgument((long) newRowCount * newColumnCount >= elementCount, "New shape [{}x{}={}] is too small to hold all {} elements", newRowCount,
                 newColumnCount, (long) newRowCount * newColumnCount, elementCount);
 
+        if (newRowCount == rowCount && newColumnCount == columnCount) {
+            return copy();
+        }
+
         if (newRowCount == 0 && newColumnCount == 0) {
             return EMPTY_CHAR_MATRIX;
         }
@@ -2800,11 +2978,13 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             return wrapResult(c, newColumnCount);
         }
 
-        final int rowLen = (int) N.min(newRowCount, ceilDiv(elementCount, newColumnCount));
+        final int rowLen = (int) Math.min(newRowCount, ceilDiv(elementCount, newColumnCount));
 
         if (a.length == 1) {
+            final char[] srcRow0 = a[0];
+
             for (int i = 0; i < rowLen; i++) {
-                N.copy(a[0], i * newColumnCount, c[i], 0, (int) N.min(newColumnCount, elementCount - (long) i * newColumnCount));
+                System.arraycopy(srcRow0, i * newColumnCount, c[i], 0, (int) Math.min(newColumnCount, elementCount - (long) i * newColumnCount));
             }
         } else {
             // Both sides advance in row-major order, so the relayout is a sequence of
@@ -2813,12 +2993,13 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             int srcColumn = 0;
 
             for (int i = 0; i < rowLen; i++) {
-                final int rowLength = (int) N.min(newColumnCount, elementCount - (long) i * newColumnCount);
+                final char[] dstRow = c[i];
+                final int rowLength = (int) Math.min(newColumnCount, elementCount - (long) i * newColumnCount);
                 int copied = 0;
 
                 while (copied < rowLength) {
-                    final int chunk = N.min(columnCount - srcColumn, rowLength - copied);
-                    N.copy(a[srcRow], srcColumn, c[i], copied, chunk);
+                    final int chunk = Math.min(columnCount - srcColumn, rowLength - copied);
+                    System.arraycopy(a[srcRow], srcColumn, dstRow, copied, chunk);
                     copied += chunk;
                     srcColumn += chunk;
 
@@ -2881,28 +3062,42 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             return EMPTY_CHAR_MATRIX;
         }
 
-        final char[][] c = new char[newRowCount][newColumnCount];
-
         if (isEmpty()) {
-            return wrapResult(c, newColumnCount);
+            return wrapResult(new char[newRowCount][newColumnCount], newColumnCount);
         }
+
+        final char[][] c = new char[newRowCount][];
 
         for (int i = 0; i < rowCount; i++) {
             final char[] aa = a[i];
             final int baseRow = i * rowRepeats;
-            final char[] fr = c[baseRow];
+            final char[] fr;
 
             if (columnRepeats == 1) {
-                // Repeating whole rows: one bulk copy instead of a one-cell fill per element.
-                System.arraycopy(aa, 0, fr, 0, columnCount);
+                fr = aa.clone();
             } else {
-                for (int j = 0, offset = 0; j < columnCount; j++, offset += columnRepeats) {
-                    java.util.Arrays.fill(fr, offset, offset + columnRepeats, aa[j]);
+                fr = new char[newColumnCount];
+
+                if (columnRepeats <= 8) {
+                    // Inline short element runs to avoid per-element Arrays.fill range checks and call setup.
+                    for (int j = 0, offset = 0; j < columnCount; j++) {
+                        final char val = aa[j];
+
+                        for (int r = 0; r < columnRepeats; r++) {
+                            fr[offset++] = val;
+                        }
+                    }
+                } else {
+                    for (int j = 0, offset = 0; j < columnCount; j++, offset += columnRepeats) {
+                        java.util.Arrays.fill(fr, offset, offset + columnRepeats, aa[j]);
+                    }
                 }
             }
 
+            c[baseRow] = fr;
+
             for (int k = 1; k < rowRepeats; k++) {
-                System.arraycopy(fr, 0, c[baseRow + k], 0, newColumnCount);
+                c[baseRow + k] = fr.clone();
             }
         }
 
@@ -2958,19 +3153,27 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             return EMPTY_CHAR_MATRIX;
         }
 
-        final char[][] c = new char[newRowCount][newColumnCount];
-
         if (isEmpty()) {
-            return wrapResult(c, newColumnCount);
+            return wrapResult(new char[newRowCount][newColumnCount], newColumnCount);
         }
 
-        for (int i = 0; i < rowCount; i++) {
-            tileRow(a[i], c[i], columnCount, columnRepeats);
-        }
+        final char[][] c = new char[newRowCount][];
 
-        for (int i = 1; i < rowRepeats; i++) {
-            for (int j = 0; j < rowCount; j++) {
-                System.arraycopy(c[j], 0, c[i * rowCount + j], 0, newColumnCount);
+        // Build each horizontally tiled row once and clone it across all vertical repeats while hot in cache.
+        for (int j = 0; j < rowCount; j++) {
+            final char[] tiledRow;
+
+            if (columnRepeats == 1) {
+                tiledRow = a[j].clone();
+            } else {
+                tiledRow = new char[newColumnCount];
+                tileRow(a[j], tiledRow, columnCount, columnRepeats);
+            }
+
+            c[j] = tiledRow;
+
+            for (int i = 1, dstRow = j + rowCount; i < rowRepeats; i++, dstRow += rowCount) {
+                c[dstRow] = tiledRow.clone();
             }
         }
 
@@ -3153,18 +3356,25 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             return EMPTY_CHAR_MATRIX;
         }
 
-        final char[][] c = new char[rowCount][newColumnCount];
+        if (columnCount == 0) {
+            return other.copy();
+        }
 
-        if (rowCount > 0 && newColumnCount > 0) {
-            for (int i = 0; i < rowCount; i++) {
-                if (columnCount > 0) {
-                    System.arraycopy(a[i], 0, c[i], 0, columnCount);
-                }
+        if (other.columnCount == 0) {
+            return copy();
+        }
 
-                if (other.columnCount > 0) {
-                    System.arraycopy(other.a[i], 0, c[i], columnCount, other.columnCount);
-                }
-            }
+        if (rowCount == 0) {
+            return wrapResult(new char[0][], newColumnCount);
+        }
+
+        final char[][] c = new char[rowCount][];
+
+        for (int i = 0; i < rowCount; i++) {
+            final char[] row = new char[newColumnCount];
+            System.arraycopy(a[i], 0, row, 0, columnCount);
+            System.arraycopy(other.a[i], 0, row, columnCount, other.columnCount);
+            c[i] = row;
         }
 
         return wrapResult(c, newColumnCount);
@@ -3287,6 +3497,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             return rowCount == 0 && columnCount == 0 ? EMPTY_CHAR_MATRIX : wrapResult(new char[rowCount][columnCount], columnCount);
         }
 
+        if (this == other) {
+            return wrapResult(new char[rowCount][columnCount], columnCount);
+        }
+
         final char[][] otherArray = other.a;
         final char[][] result = new char[rowCount][columnCount];
 
@@ -3400,7 +3614,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             });
         } else {
             // i-k-j loop order with hoisted rows: accumulates each result cell in ascending k order,
-            // exactly as every block of the parallel kernel does.
+            // exactly as every block of the parallel kernel does. No cache-blocked variant: a 32 x 64 x 256 tiling measured
+            // 1.1-3x slower than this loop at every size tried, up to a 2048 x 2048 (8 MiB) right-hand matrix.
             for (int i = 0; i < rowCount; i++) {
                 final char[] row = a[i];
                 final char[] resultRow = result[i];
@@ -3445,12 +3660,25 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         final Character[][] c = new Character[rowCount][columnCount];
 
         if (!isEmpty()) {
-            for (int i = 0; i < rowCount; i++) {
-                final char[] aa = a[i];
-                final Character[] cc = c[i];
+            if (Matrices.shouldRunInParallel(this)) {
+                Matrices.forEachBlockInParallel(rowCount, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+                    for (int i = fromRow; i < toRow; i++) {
+                        final char[] aa = a[i];
+                        final Character[] cc = c[i];
 
-                for (int j = 0; j < columnCount; j++) {
-                    cc[j] = aa[j]; // NOSONAR
+                        for (int j = fromCol; j < toCol; j++) {
+                            cc[j] = aa[j]; // NOSONAR
+                        }
+                    }
+                });
+            } else {
+                for (int i = 0; i < rowCount; i++) {
+                    final char[] aa = a[i];
+                    final Character[] cc = c[i];
+
+                    for (int j = 0; j < columnCount; j++) {
+                        cc[j] = aa[j]; // NOSONAR
+                    }
                 }
             }
         }
@@ -3486,13 +3714,26 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
 
         final int[][] c = new int[rowCount][columnCount];
 
-        if (columnCount > 0) {
-            for (int i = 0; i < rowCount; i++) {
-                final char[] aa = a[i];
-                final int[] cc = c[i];
+        if (!isEmpty()) {
+            if (Matrices.shouldRunInParallel(this)) {
+                Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+                    for (int i = fromRow; i < toRow; i++) {
+                        final char[] aa = a[i];
+                        final int[] cc = c[i];
 
-                for (int j = 0; j < columnCount; j++) {
-                    cc[j] = aa[j]; // NOSONAR
+                        for (int j = fromCol; j < toCol; j++) {
+                            cc[j] = aa[j]; // NOSONAR
+                        }
+                    }
+                });
+            } else {
+                for (int i = 0; i < rowCount; i++) {
+                    final char[] aa = a[i];
+                    final int[] cc = c[i];
+
+                    for (int j = 0; j < columnCount; j++) {
+                        cc[j] = aa[j]; // NOSONAR
+                    }
                 }
             }
         }
@@ -3527,13 +3768,26 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
 
         final long[][] c = new long[rowCount][columnCount];
 
-        if (columnCount > 0) {
-            for (int i = 0; i < rowCount; i++) {
-                final char[] aa = a[i];
-                final long[] cc = c[i];
+        if (!isEmpty()) {
+            if (Matrices.shouldRunInParallel(this)) {
+                Matrices.forEachBlockInParallel(rowCount, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+                    for (int i = fromRow; i < toRow; i++) {
+                        final char[] aa = a[i];
+                        final long[] cc = c[i];
 
-                for (int j = 0; j < columnCount; j++) {
-                    cc[j] = aa[j]; // NOSONAR
+                        for (int j = fromCol; j < toCol; j++) {
+                            cc[j] = aa[j]; // NOSONAR
+                        }
+                    }
+                });
+            } else {
+                for (int i = 0; i < rowCount; i++) {
+                    final char[] aa = a[i];
+                    final long[] cc = c[i];
+
+                    for (int j = 0; j < columnCount; j++) {
+                        cc[j] = aa[j]; // NOSONAR
+                    }
                 }
             }
         }
@@ -3568,13 +3822,26 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
 
         final float[][] c = new float[rowCount][columnCount];
 
-        if (columnCount > 0) {
-            for (int i = 0; i < rowCount; i++) {
-                final char[] aa = a[i];
-                final float[] cc = c[i];
+        if (!isEmpty()) {
+            if (Matrices.shouldRunInParallel(this)) {
+                Matrices.forEachBlockInParallel(rowCount, columnCount, Float.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+                    for (int i = fromRow; i < toRow; i++) {
+                        final char[] aa = a[i];
+                        final float[] cc = c[i];
 
-                for (int j = 0; j < columnCount; j++) {
-                    cc[j] = aa[j]; // NOSONAR
+                        for (int j = fromCol; j < toCol; j++) {
+                            cc[j] = aa[j]; // NOSONAR
+                        }
+                    }
+                });
+            } else {
+                for (int i = 0; i < rowCount; i++) {
+                    final char[] aa = a[i];
+                    final float[] cc = c[i];
+
+                    for (int j = 0; j < columnCount; j++) {
+                        cc[j] = aa[j]; // NOSONAR
+                    }
                 }
             }
         }
@@ -3609,13 +3876,26 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
 
         final double[][] c = new double[rowCount][columnCount];
 
-        if (columnCount > 0) {
-            for (int i = 0; i < rowCount; i++) {
-                final char[] aa = a[i];
-                final double[] cc = c[i];
+        if (!isEmpty()) {
+            if (Matrices.shouldRunInParallel(this)) {
+                Matrices.forEachBlockInParallel(rowCount, columnCount, Double.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+                    for (int i = fromRow; i < toRow; i++) {
+                        final char[] aa = a[i];
+                        final double[] cc = c[i];
 
-                for (int j = 0; j < columnCount; j++) {
-                    cc[j] = aa[j]; // NOSONAR
+                        for (int j = fromCol; j < toCol; j++) {
+                            cc[j] = aa[j]; // NOSONAR
+                        }
+                    }
+                });
+            } else {
+                for (int i = 0; i < rowCount; i++) {
+                    final char[] aa = a[i];
+                    final double[] cc = c[i];
+
+                    for (int j = 0; j < columnCount; j++) {
+                        cc[j] = aa[j]; // NOSONAR
+                    }
                 }
             }
         }
@@ -3633,6 +3913,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * for the linear-algebra matrix product (which is not an element-wise operation), use {@link #matrixMultiply(CharMatrix)}.</p>
      *
      * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
+     * When this operation is not parallelized, elements are processed in row-major order; when it is
+     * parallelized, the encounter order is unspecified.
      * Creates a new matrix; the original matrices are not modified.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -3708,6 +3990,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * conditional selection, or mathematical formulas involving three variables.</p>
      *
      * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
+     * When this operation is not parallelized, elements are processed in row-major order; when it is
+     * parallelized, the encounter order is unspecified.
      * Creates a new matrix; the original matrices are not modified.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -3812,7 +4096,19 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             return CharStream.empty();
         }
 
-        return CharStream.of(new CharIteratorEx() {
+        // Delegate to a static helper so the iterator does not capture this matrix and clears rows on exhaustion.
+        return mainDiagonalStream(a, diagonalLength);
+    }
+
+    /**
+     * Creates a live {@link CharStream} over the main diagonal without capturing the enclosing matrix.
+     *
+     * @param backingRows the matrix's backing rows
+     * @param diagonalLength the positive diagonal length
+     * @return a stream of main-diagonal elements
+     */
+    private static CharStream mainDiagonalStream(final char[][] backingRows, final int diagonalLength) {
+        return CharStream.of(new RowsBackedCharIterator(backingRows) {
             private final int toIndex = diagonalLength;
             private int cursor = 0;
 
@@ -3833,22 +4129,34 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
                 }
 
                 final int idx = cursor++;
-                return a[idx][idx];
+                final char result = rows[idx][idx];
+
+                if (cursor >= toIndex) {
+                    rows = null;
+                }
+
+                return result;
             }
 
             @Override
             public void advance(final long n) {
-                if (n <= 0) {
+                if (n <= 0 || cursor >= toIndex) {
                     return;
                 }
 
-                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
+                if (n < toIndex - cursor) {
+                    cursor += (int) n;
+                } else {
+                    cursor = toIndex;
+                    rows = null;
+                }
             }
 
             @Override
             public long count() {
                 final long remaining = toIndex - cursor;
                 cursor = toIndex;
+                rows = null;
                 return remaining;
             }
 
@@ -3856,14 +4164,22 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             public char[] toArray() {
                 final int start = cursor;
                 final int len = toIndex - start;
+
+                if (len == 0) {
+                    rows = null;
+                    return new char[0];
+                }
+
+                final char[][] localRows = rows;
                 final char[] result = new char[len];
 
                 for (int i = 0; i < len; i++) {
                     final int idx = start + i;
-                    result[i] = a[idx][idx];
+                    result[i] = localRows[idx][idx];
                 }
 
                 cursor = toIndex;
+                rows = null;
                 return result;
             }
 
@@ -3902,7 +4218,20 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             return CharStream.empty();
         }
 
-        return CharStream.of(new CharIteratorEx() {
+        // Delegate to a static helper so the iterator does not capture this matrix and clears rows on exhaustion.
+        return antiDiagonalStream(a, columnCount, diagonalLength);
+    }
+
+    /**
+     * Creates a live {@link CharStream} over the anti-diagonal without capturing the enclosing matrix.
+     *
+     * @param backingRows the matrix's backing rows
+     * @param columnCount the positive column count
+     * @param diagonalLength the positive diagonal length
+     * @return a stream of anti-diagonal elements
+     */
+    private static CharStream antiDiagonalStream(final char[][] backingRows, final int columnCount, final int diagonalLength) {
+        return CharStream.of(new RowsBackedCharIterator(backingRows) {
             private final int toIndex = diagonalLength;
             private int cursor = 0;
 
@@ -3923,22 +4252,34 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
                 }
 
                 final int idx = cursor++;
-                return a[idx][columnCount - idx - 1];
+                final char result = rows[idx][columnCount - idx - 1];
+
+                if (cursor >= toIndex) {
+                    rows = null;
+                }
+
+                return result;
             }
 
             @Override
             public void advance(final long n) {
-                if (n <= 0) {
+                if (n <= 0 || cursor >= toIndex) {
                     return;
                 }
 
-                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
+                if (n < toIndex - cursor) {
+                    cursor += (int) n;
+                } else {
+                    cursor = toIndex;
+                    rows = null;
+                }
             }
 
             @Override
             public long count() {
                 final long remaining = toIndex - cursor;
                 cursor = toIndex;
+                rows = null;
                 return remaining;
             }
 
@@ -3946,15 +4287,23 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             public char[] toArray() {
                 final int start = cursor;
                 final int len = toIndex - start;
+
+                if (len == 0) {
+                    rows = null;
+                    return new char[0];
+                }
+
+                final char[][] localRows = rows;
                 final char[] result = new char[len];
                 final int lastCol = columnCount - 1;
 
                 for (int i = 0; i < len; i++) {
                     final int idx = start + i;
-                    result[i] = a[idx][lastCol - idx];
+                    result[i] = localRows[idx][lastCol - idx];
                 }
 
                 cursor = toIndex;
+                rows = null;
                 return result;
             }
 
@@ -4028,7 +4377,21 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             return CharStream.empty();
         }
 
-        return CharStream.of(new CharIteratorEx() {
+        // Delegate to a static helper so the iterator does not capture this matrix and clears rows on exhaustion.
+        return rowMajorStream(a, columnCount, fromRowIndex, toRowIndex);
+    }
+
+    /**
+     * Creates a live row-major {@link CharStream} over a validated row range without capturing the enclosing matrix.
+     *
+     * @param backingRows the matrix's backing rows
+     * @param columnCount the positive column count
+     * @param fromRowIndex the starting row index, inclusive
+     * @param toRowIndex the ending row index, exclusive
+     * @return a row-major stream of elements
+     */
+    private static CharStream rowMajorStream(final char[][] backingRows, final int columnCount, final int fromRowIndex, final int toRowIndex) {
+        return CharStream.of(new RowsBackedCharIterator(backingRows) {
             private int i = fromRowIndex;
             private int j = 0;
 
@@ -4048,11 +4411,15 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final char result = a[i][j++];
+                final char result = rows[i][j++];
 
                 if (j >= columnCount) {
                     i++;
                     j = 0;
+
+                    if (i >= toRowIndex) {
+                        rows = null;
+                    }
                 }
 
                 return result;
@@ -4060,16 +4427,18 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
 
             @Override
             public void advance(final long n) {
-                if (n <= 0) {
+                if (n <= 0 || i >= toRowIndex) {
                     return;
                 }
 
                 if (n >= (long) (toRowIndex - i) * columnCount - j) {
                     i = toRowIndex;
                     j = 0;
+                    rows = null;
                 } else {
-                    i += (int) ((n + j) / columnCount);
-                    j = (int) ((n + j) % columnCount);
+                    final long offset = n + j;
+                    i += (int) (offset / columnCount);
+                    j = (int) (offset % columnCount);
                 }
             }
 
@@ -4078,6 +4447,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
                 final long remaining = (long) (toRowIndex - i) * columnCount - j;
                 i = toRowIndex;
                 j = 0;
+                rows = null;
                 return remaining;
             }
 
@@ -4090,6 +4460,13 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             @Override
             public char[] toArray() throws IllegalStateException {
                 final int len = toArrayLength((long) (toRowIndex - i) * columnCount - j);
+
+                if (len == 0) {
+                    rows = null;
+                    return new char[0];
+                }
+
+                final char[][] localRows = rows;
                 final char[] c = new char[len];
                 int row = i;
                 int col = j;
@@ -4097,7 +4474,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
 
                 while (k < len) {
                     final int chunk = Math.min(columnCount - col, len - k);
-                    System.arraycopy(a[row], col, c, k, chunk);
+                    System.arraycopy(localRows[row], col, c, k, chunk);
                     k += chunk;
                     col += chunk;
 
@@ -4109,6 +4486,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
 
                 i = row;
                 j = col;
+                rows = null;
                 return c;
             }
 
@@ -4188,7 +4566,21 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             return CharStream.empty();
         }
 
-        return CharStream.of(new CharIteratorEx() {
+        // Delegate to a static helper so the iterator does not capture this matrix and clears rows on exhaustion.
+        return columnMajorStream(a, rowCount, fromColumnIndex, toColumnIndex);
+    }
+
+    /**
+     * Creates a live column-major {@link CharStream} over a validated column range without capturing the enclosing matrix.
+     *
+     * @param backingRows the matrix's backing rows
+     * @param rowCount the positive row count
+     * @param fromColumnIndex the starting column index, inclusive
+     * @param toColumnIndex the ending column index, exclusive
+     * @return a column-major stream of elements
+     */
+    private static CharStream columnMajorStream(final char[][] backingRows, final int rowCount, final int fromColumnIndex, final int toColumnIndex) {
+        return CharStream.of(new RowsBackedCharIterator(backingRows) {
             private int i = 0;
             private int j = fromColumnIndex;
 
@@ -4208,11 +4600,15 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final char result = a[i++][j];
+                final char result = rows[i++][j];
 
                 if (i >= rowCount) {
                     i = 0;
                     j++;
+
+                    if (j >= toColumnIndex) {
+                        rows = null;
+                    }
                 }
 
                 return result;
@@ -4220,17 +4616,18 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
 
             @Override
             public void advance(final long n) {
-                if (n <= 0) {
+                if (n <= 0 || j >= toColumnIndex) {
                     return;
                 }
 
-                if (n >= (long) (toColumnIndex - j) * CharMatrix.this.rowCount - i) {
+                if (n >= (long) (toColumnIndex - j) * rowCount - i) {
                     i = 0;
                     j = toColumnIndex;
+                    rows = null;
                 } else {
                     final long offset = n + i;
-                    i = (int) (offset % CharMatrix.this.rowCount);
-                    j += (int) (offset / CharMatrix.this.rowCount);
+                    i = (int) (offset % rowCount);
+                    j += (int) (offset / rowCount);
                 }
             }
 
@@ -4239,6 +4636,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
                 final long remaining = (long) (toColumnIndex - j) * rowCount - i;
                 i = 0;
                 j = toColumnIndex;
+                rows = null;
                 return remaining;
             }
 
@@ -4251,21 +4649,61 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             @Override
             public char[] toArray() throws IllegalStateException {
                 final int len = toArrayLength((long) (toColumnIndex - j) * rowCount - i);
+
+                if (len == 0) {
+                    rows = null;
+                    return new char[0];
+                }
+
+                final char[][] localRows = rows;
                 final char[] c = new char[len];
-                int row = i;
                 int col = j;
                 int k = 0;
 
-                for (; col < toColumnIndex; col++) {
-                    for (; row < rowCount; row++) {
-                        c[k++] = a[row][col];
+                if (i > 0) {
+                    for (int row = i; row < rowCount; row++) {
+                        c[k++] = localRows[row][col];
                     }
 
-                    row = 0;
+                    col++;
+                }
+
+                final int fullCols = toColumnIndex - col;
+
+                if (shouldTileTranspose(rowCount, fullCols)) {
+                    // Cache-blocked tiling reads contiguous row slices into column-major output slots,
+                    // avoiding cache thrashing on large column-major materializations.
+                    for (int r0 = 0; r0 < rowCount;) {
+                        final int rMax = rowCount - r0 > TRANSPOSE_TILE_SIZE ? r0 + TRANSPOSE_TILE_SIZE : rowCount;
+
+                        for (int c0 = col; c0 < toColumnIndex;) {
+                            final int cMax = toColumnIndex - c0 > TRANSPOSE_TILE_SIZE ? c0 + TRANSPOSE_TILE_SIZE : toColumnIndex;
+
+                            for (int r = r0; r < rMax; r++) {
+                                final char[] srcRow = localRows[r];
+                                int dest = k + (c0 - col) * rowCount + r;
+
+                                for (int cc = c0; cc < cMax; cc++, dest += rowCount) {
+                                    c[dest] = srcRow[cc];
+                                }
+                            }
+
+                            c0 = cMax;
+                        }
+
+                        r0 = rMax;
+                    }
+                } else {
+                    for (; col < toColumnIndex; col++) {
+                        for (int row = 0; row < rowCount; row++) {
+                            c[k++] = localRows[row][col];
+                        }
+                    }
                 }
 
                 i = 0;
                 j = toColumnIndex;
+                rows = null;
                 return c;
             }
 
@@ -4344,7 +4782,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      *
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
-     * @return a Stream of CharStream objects for the specified row range
+     * @return a Stream of CharStream objects for the specified row range,
+     *         or an empty stream when the range is empty (an {@code N x 0} matrix still yields one
+     *         empty stream per row in the range)
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
      *         or {@code fromRowIndex > toRowIndex}
      */
@@ -4356,7 +4796,24 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             return Stream.empty();
         }
 
-        return Stream.of(new ObjIteratorEx<>() {
+        if (columnCount == 0) {
+            return emptyCharStreams(toRowIndex - fromRowIndex);
+        }
+
+        // Delegate to a static helper so the iterator does not capture this matrix and clears rows on exhaustion.
+        return rowStreams(a, fromRowIndex, toRowIndex);
+    }
+
+    /**
+     * Creates a stream of live row {@link CharStream}s without capturing the enclosing matrix.
+     *
+     * @param backingRows the matrix's backing rows
+     * @param fromRowIndex the starting row index, inclusive
+     * @param toRowIndex the ending row index, exclusive
+     * @return a stream of per-row {@link CharStream}s
+     */
+    private static Stream<CharStream> rowStreams(final char[][] backingRows, final int fromRowIndex, final int toRowIndex) {
+        return Stream.of(new RowsBackedObjIterator<>(backingRows) {
             private final int toIndex = toRowIndex;
             private int cursor = fromRowIndex;
 
@@ -4376,22 +4833,34 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return CharStream.of(a[cursor++]);
+                final CharStream stream = CharStream.of(rows[cursor++]);
+
+                if (cursor >= toIndex) {
+                    rows = null;
+                }
+
+                return stream;
             }
 
             @Override
             public void advance(final long n) {
-                if (n <= 0) {
+                if (n <= 0 || cursor >= toIndex) {
                     return;
                 }
 
-                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
+                if (n < toIndex - cursor) {
+                    cursor += (int) n;
+                } else {
+                    cursor = toIndex;
+                    rows = null;
+                }
             }
 
             @Override
             public long count() {
                 final long remaining = toIndex - cursor;
                 cursor = toIndex;
+                rows = null;
                 return remaining;
             }
 
@@ -4400,8 +4869,14 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
                 final int len = toIndex - cursor;
                 final List<CharStream> result = new ArrayList<>(len);
 
-                while (cursor < toIndex) {
-                    result.add(CharStream.of(a[cursor++]));
+                if (len > 0) {
+                    final char[][] localRows = rows;
+
+                    while (cursor < toIndex) {
+                        result.add(CharStream.of(localRows[cursor++]));
+                    }
+
+                    rows = null;
                 }
 
                 return result;
@@ -4417,14 +4892,17 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             @Override
             public <A> A[] toArray(A[] c) throws NullPointerException, ArrayStoreException {
                 final int len = toIndex - cursor;
+                c = prepareStreamArray(c, len, CharStream.class, () -> CharStream.of(rows[cursor]));
 
-                if (c.length < len) {
-                    c = newDestinationArray(c, len);
-                }
+                if (len > 0) {
+                    final char[][] localRows = rows;
 
-                for (int i = 0; i < len; i++) {
-                    c[i] = (A) CharStream.of(a[cursor]);
-                    cursor++;
+                    for (int i = 0; i < len; i++) {
+                        c[i] = (A) CharStream.of(localRows[cursor]);
+                        cursor++;
+                    }
+
+                    rows = null;
                 }
 
                 if (c.length > len) {
@@ -4509,7 +4987,25 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             return Stream.empty();
         }
 
-        return Stream.of(new ObjIteratorEx<>() {
+        if (rowCount == 0) {
+            return emptyCharStreams(toColumnIndex - fromColumnIndex);
+        }
+
+        // Delegate to a static helper so the iterator does not capture this matrix and clears rows on exhaustion.
+        return columnStreams(a, rowCount, fromColumnIndex, toColumnIndex);
+    }
+
+    /**
+     * Creates a stream of live column {@link CharStream}s without capturing the enclosing matrix.
+     *
+     * @param backingRows the matrix's backing rows
+     * @param rowCount the positive row count
+     * @param fromColumnIndex the starting column index, inclusive
+     * @param toColumnIndex the ending column index, exclusive
+     * @return a stream of per-column {@link CharStream}s
+     */
+    private static Stream<CharStream> columnStreams(final char[][] backingRows, final int rowCount, final int fromColumnIndex, final int toColumnIndex) {
+        return Stream.of(new RowsBackedObjIterator<>(backingRows) {
             private final int toIndex = toColumnIndex;
             private int cursor = fromColumnIndex;
 
@@ -4529,22 +5025,34 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return columnStream(cursor++);
+                final CharStream stream = columnStream(rows, rowCount, cursor++);
+
+                if (cursor >= toIndex) {
+                    rows = null;
+                }
+
+                return stream;
             }
 
             @Override
             public void advance(final long n) {
-                if (n <= 0) {
+                if (n <= 0 || cursor >= toIndex) {
                     return;
                 }
 
-                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
+                if (n < toIndex - cursor) {
+                    cursor += (int) n;
+                } else {
+                    cursor = toIndex;
+                    rows = null;
+                }
             }
 
             @Override
             public long count() {
                 final long remaining = toIndex - cursor;
                 cursor = toIndex;
+                rows = null;
                 return remaining;
             }
 
@@ -4553,8 +5061,14 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
                 final int len = toIndex - cursor;
                 final List<CharStream> result = new ArrayList<>(len);
 
-                while (cursor < toIndex) {
-                    result.add(columnStream(cursor++));
+                if (len > 0) {
+                    final char[][] localRows = rows;
+
+                    while (cursor < toIndex) {
+                        result.add(columnStream(localRows, rowCount, cursor++));
+                    }
+
+                    rows = null;
                 }
 
                 return result;
@@ -4570,14 +5084,17 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             @Override
             public <A> A[] toArray(A[] c) throws NullPointerException, ArrayStoreException {
                 final int len = toIndex - cursor;
+                c = prepareStreamArray(c, len, CharStream.class, () -> columnStream(rows, rowCount, cursor));
 
-                if (c.length < len) {
-                    c = newDestinationArray(c, len);
-                }
+                if (len > 0) {
+                    final char[][] localRows = rows;
 
-                for (int i = 0; i < len; i++) {
-                    c[i] = (A) columnStream(cursor);
-                    cursor++;
+                    for (int i = 0; i < len; i++) {
+                        c[i] = (A) columnStream(localRows, rowCount, cursor);
+                        cursor++;
+                    }
+
+                    rows = null;
                 }
 
                 if (c.length > len) {
@@ -4590,17 +5107,16 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns a live {@link CharStream} over the elements in {@code columnIndex}.
+     * Returns a live {@link CharStream} over the elements in {@code columnIndex} without capturing
+     * the enclosing matrix.
      *
+     * @param backingRows the matrix's backing rows
+     * @param rowCount the positive row count
      * @param columnIndex the validated column index
-     * @return a stream traversing rows {@code 0..rowCount - 1} at {@code columnIndex}, or an empty stream when {@code rowCount == 0}
+     * @return a stream traversing rows {@code 0..rowCount - 1} at {@code columnIndex}
      */
-    private CharStream columnStream(final int columnIndex) {
-        if (rowCount == 0) {
-            return CharStream.empty();
-        }
-
-        return CharStream.of(new CharIteratorEx() {
+    private static CharStream columnStream(final char[][] backingRows, final int rowCount, final int columnIndex) {
+        return CharStream.of(new RowsBackedCharIterator(backingRows) {
             private final int toIndex2 = rowCount;
             private int cursor2 = 0;
 
@@ -4620,7 +5136,94 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return a[cursor2++][columnIndex];
+                final char result = rows[cursor2++][columnIndex];
+
+                if (cursor2 >= toIndex2) {
+                    rows = null;
+                }
+
+                return result;
+            }
+
+            @Override
+            public void advance(final long n) {
+                if (n <= 0 || cursor2 >= toIndex2) {
+                    return;
+                }
+
+                if (n < toIndex2 - cursor2) {
+                    cursor2 += (int) n;
+                } else {
+                    cursor2 = toIndex2;
+                    rows = null;
+                }
+            }
+
+            @Override
+            public long count() {
+                final long remaining = toIndex2 - cursor2;
+                cursor2 = toIndex2;
+                rows = null;
+                return remaining;
+            }
+
+            @Override
+            public char[] toArray() {
+                final int start = cursor2;
+                final int len = toIndex2 - start;
+
+                if (len == 0) {
+                    rows = null;
+                    return new char[0];
+                }
+
+                final char[][] localRows = rows;
+                final char[] result = new char[len];
+
+                for (int i = 0; i < len; i++) {
+                    result[i] = localRows[start + i][columnIndex];
+                }
+
+                cursor2 = toIndex2;
+                rows = null;
+                return result;
+            }
+
+            @Override
+            public CharList toList() {
+                return CharList.of(toArray());
+            }
+        });
+    }
+
+    /**
+     * Creates a stream yielding {@code count} empty {@link CharStream}s without retaining any matrix storage.
+     *
+     * @param count the positive number of empty inner streams to yield
+     * @return a stream of {@code count} empty {@link CharStream}s
+     */
+    private static Stream<CharStream> emptyCharStreams(final int count) {
+        return Stream.of(new ObjIteratorEx<>() {
+            private int remaining = count;
+
+            @Override
+            public boolean hasNext() {
+                return remaining > 0;
+            }
+
+            /**
+             * {@inheritDoc}
+             *
+             * @throws NoSuchElementException if no elements remain in this iterator
+             */
+            @Override
+            public CharStream next() throws NoSuchElementException {
+                if (remaining <= 0) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                remaining--;
+                return CharStream.empty();
             }
 
             @Override
@@ -4629,33 +5232,51 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
                     return;
                 }
 
-                cursor2 = n < toIndex2 - cursor2 ? cursor2 + (int) n : toIndex2;
+                remaining = n < remaining ? remaining - (int) n : 0;
             }
 
             @Override
             public long count() {
-                final long remaining = toIndex2 - cursor2;
-                cursor2 = toIndex2;
-                return remaining;
+                final long r = remaining;
+                remaining = 0;
+                return r;
             }
 
             @Override
-            public char[] toArray() {
-                final int start = cursor2;
-                final int len = toIndex2 - start;
-                final char[] result = new char[len];
+            public List<CharStream> toList() {
+                final int len = remaining;
+                final List<CharStream> result = new ArrayList<>(len);
 
                 for (int i = 0; i < len; i++) {
-                    result[i] = a[start + i][columnIndex];
+                    result.add(CharStream.empty());
                 }
 
-                cursor2 = toIndex2;
+                remaining = 0;
                 return result;
             }
 
+            /**
+             * {@inheritDoc}
+             *
+             * @throws NullPointerException if {@code c} is {@code null}; no elements are consumed
+             * @throws ArrayStoreException if a stream cannot be stored in {@code c}; that element remains unconsumed
+             */
+            @SuppressWarnings("unchecked")
             @Override
-            public CharList toList() {
-                return CharList.of(toArray());
+            public <A> A[] toArray(A[] c) throws NullPointerException, ArrayStoreException {
+                final int len = remaining;
+                c = prepareStreamArray(c, len, CharStream.class, CharStream::empty);
+
+                for (int i = 0; i < len; i++) {
+                    c[i] = (A) CharStream.empty();
+                    remaining--;
+                }
+
+                if (c.length > len) {
+                    c[len] = null;
+                }
+
+                return c;
             }
         });
     }
@@ -4870,7 +5491,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         N.checkArgNotNull(output, cs.output);
         N.checkArgNotNull(value, cs.value);
 
-        appendEscapedChar(output, (Character) value);
+        appendEscapedCharUnchecked(output, (Character) value);
     }
 
     /**
@@ -4926,10 +5547,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
                     // Render one UTF-16 code unit at a time. In particular, lone surrogates remain
                     // visible and valid surrogate pairs are never silently interpreted as code points.
                     output.append('\\').append('u');
-                    output.append(HEX_DIGITS.charAt(value >>> 12));
-                    output.append(HEX_DIGITS.charAt((value >>> 8) & 0xf));
-                    output.append(HEX_DIGITS.charAt((value >>> 4) & 0xf));
-                    output.append(HEX_DIGITS.charAt(value & 0xf));
+                    output.append(HEX_DIGITS[value >>> 12]);
+                    output.append(HEX_DIGITS[(value >>> 8) & 0xf]);
+                    output.append(HEX_DIGITS[(value >>> 4) & 0xf]);
+                    output.append(HEX_DIGITS[value & 0xf]);
                 }
         }
 
@@ -4944,43 +5565,40 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * @param value the character to append
      */
     static void appendEscapedChar(final StringBuilder sb, final char value) {
-        sb.append('\'');
-
         switch (value) {
             case '\b':
-                sb.append("\\b");
+                sb.append("'\\b'");
                 break;
             case '\t':
-                sb.append("\\t");
+                sb.append("'\\t'");
                 break;
             case '\n':
-                sb.append("\\n");
+                sb.append("'\\n'");
                 break;
             case '\f':
-                sb.append("\\f");
+                sb.append("'\\f'");
                 break;
             case '\r':
-                sb.append("\\r");
+                sb.append("'\\r'");
                 break;
             case '\'':
-                sb.append("\\'");
+                sb.append("'\\''");
                 break;
             case '\\':
-                sb.append("\\\\");
+                sb.append("'\\\\'");
                 break;
             default:
                 if (value >= 0x20 && value <= 0x7e) {
-                    sb.append(value);
+                    sb.append('\'').append(value).append('\'');
                 } else {
-                    sb.append('\\').append('u');
-                    sb.append(HEX_DIGITS.charAt(value >>> 12));
-                    sb.append(HEX_DIGITS.charAt((value >>> 8) & 0xf));
-                    sb.append(HEX_DIGITS.charAt((value >>> 4) & 0xf));
-                    sb.append(HEX_DIGITS.charAt(value & 0xf));
+                    sb.append("'\\u");
+                    sb.append(HEX_DIGITS[value >>> 12]);
+                    sb.append(HEX_DIGITS[(value >>> 8) & 0xf]);
+                    sb.append(HEX_DIGITS[(value >>> 4) & 0xf]);
+                    sb.append(HEX_DIGITS[value & 0xf]);
+                    sb.append('\'');
                 }
         }
-
-        sb.append('\'');
     }
 
     /**
@@ -5010,6 +5628,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         // it, so it must take part in the hash; every other shape is already distinguished by the data.
         if (rowCount == 0 && columnCount > 0) {
             return 961 + columnCount;
+        }
+
+        if (columnCount == 0 && rowCount > 0) {
+            return emptyRowsHashCode(rowCount);
         }
 
         int result = 1;
@@ -5072,10 +5694,19 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
 
     /**
      * Returns a compact diagnostic representation with every UTF-16 code unit quoted and escaped.
-     * Printable ASCII characters appear directly; special characters and every other code unit use
+     * Printable ASCII characters ({@code 0x20} through {@code 0x7E}) other than {@code '\''} and {@code '\\'}
+     * appear directly; {@code '\''}, {@code '\\'}, common control escapes, and every other code unit use
      * Java-style escapes. For example, a newline is rendered as a backslash followed by {@code n},
      * and a surrogate is rendered as a four-digit hexadecimal escape. Any zero-row matrix
      * (including {@code 0 x N} with {@code N > 0}) renders as {@code "[]"}.
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * CharMatrix matrix = CharMatrix.wrap(new char[][] {{'a', '\n'}, {'\'', '\\'}});
+     * matrix.toString();             // returns "[['a', '\\n'], ['\\'', '\\\\']]"
+     *
+     * CharMatrix.empty().toString(); // returns "[]"
+     * }</pre>
      *
      * @return an unambiguous two-dimensional representation of this matrix, or {@code "[]"} if this matrix has no rows
      * @see #println()
@@ -5083,5 +5714,37 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     @Override
     public String toString() {
         return escapedString(false);
+    }
+
+    /**
+     * Base class for this class's stream iterators. The backing rows are passed to the constructor rather than captured by
+     * an anonymous subclass: javac keeps every captured local in a hidden final field, so an iterator that read
+     * {@code backingRows} directly (even only to initialize {@code rows}) kept the whole backing array reachable after it
+     * cleared {@code rows} on exhaustion. A superclass constructor argument is not captured.
+     */
+    private abstract static class RowsBackedCharIterator extends CharIteratorEx {
+        /** The backing rows, or {@code null} once the iterator no longer needs them. */
+        char[][] rows;
+
+        RowsBackedCharIterator(final char[][] rows) {
+            this.rows = rows;
+        }
+    }
+
+    /**
+     * Base class for this class's stream iterators. The backing rows are passed to the constructor rather than captured by
+     * an anonymous subclass: javac keeps every captured local in a hidden final field, so an iterator that read
+     * {@code backingRows} directly (even only to initialize {@code rows}) kept the whole backing array reachable after it
+     * cleared {@code rows} on exhaustion. A superclass constructor argument is not captured.
+     *
+     * @param <T> the element type
+     */
+    private abstract static class RowsBackedObjIterator<T> extends ObjIteratorEx<T> {
+        /** The backing rows, or {@code null} once the iterator no longer needs them. */
+        char[][] rows;
+
+        RowsBackedObjIterator(final char[][] rows) {
+            this.rows = rows;
+        }
     }
 }

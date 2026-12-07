@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.Supplier;
 import java.util.random.RandomGenerator;
 
 import com.landawn.abacus.annotation.SuppressFBWarnings;
@@ -238,8 +239,55 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     /** Tile edge size for cache-blocked transpose and 90/270-degree rotations on large matrices. */
     static final int TRANSPOSE_TILE_SIZE = 32;
 
-    /** Minimum dimension on both axes before switching to cache-blocked transpose/rotation loops. */
+    /**
+     * The dimension that at least one axis must reach before transpose, 90/270-degree rotations and the column-major
+     * {@code toArray} copy switch to cache-blocked loops; see {@link #shouldTileTranspose(int, int)}.
+     */
     static final int TRANSPOSE_TILE_THRESHOLD = 64;
+
+    /**
+     * The fewest elements both axes need before a transpose-like copy is tiled. A tile of an {@code N x 2} or
+     * {@code N x 3} matrix runs an inner loop of only 2-3 iterations, which measured 1.5-2x slower than the untiled
+     * loop that keeps the short axis inner; from 4 up, tiling is neutral or faster.
+     */
+    static final int TRANSPOSE_TILE_MIN_SIDE = 4;
+
+
+    /**
+     * Returns whether a transpose-like copy of a {@code rowCount x columnCount} source should use cache-blocked tiles:
+     * when both axes have at least {@link #TRANSPOSE_TILE_MIN_SIDE} elements and at least one reaches
+     * {@link #TRANSPOSE_TILE_THRESHOLD}.
+     *
+     * @param rowCount the source row count
+     * @param columnCount the source column count
+     * @return {@code true} to tile
+     */
+    static boolean shouldTileTranspose(final int rowCount, final int columnCount) {
+        return rowCount >= TRANSPOSE_TILE_MIN_SIDE && columnCount >= TRANSPOSE_TILE_MIN_SIDE
+                && (rowCount >= TRANSPOSE_TILE_THRESHOLD || columnCount >= TRANSPOSE_TILE_THRESHOLD);
+    }
+
+    /**
+     * Returns whether a sequential integral matrix product should use the cache-blocked kernel: when every dimension
+     * reaches {@code minDimension} and the right-hand operand ({@code innerCount x resultColumnCount} elements of
+     * {@code elementBytes} bytes) is at least {@code minRightBytes}.
+     *
+     * <p>While the right-hand matrix stays cache-resident, the plain i-k-j loop, with its longer vectorized {@code j}
+     * runs, is faster; tiling only wins once it outgrows the cache, at a size each kernel measures for itself.</p>
+     *
+     * @param rowCount the left-hand row count
+     * @param innerCount the shared inner dimension
+     * @param resultColumnCount the result column count
+     * @param minDimension the least size every dimension needs for the kernel's tiles to fill
+     * @param elementBytes the size in bytes of one right-hand element
+     * @param minRightBytes the smallest right-hand operand, in bytes, for which the kernel pays off
+     * @return {@code true} to use the cache-blocked kernel
+     */
+    static boolean shouldTileMatrixMultiply(final int rowCount, final int innerCount, final int resultColumnCount, final int minDimension,
+            final int elementBytes, final long minRightBytes) {
+        return rowCount >= minDimension && innerCount >= minDimension && resultColumnCount >= minDimension
+                && (long) innerCount * resultColumnCount * elementBytes >= minRightBytes;
+    }
 
     /**
      * Constructs a matrix, optionally trusting library-allocated storage.
@@ -287,8 +335,10 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                 final A row = validatedRows[i];
                 N.checkArgument(row != null, "Row {} cannot be null", i);
 
-                if (length(row) != explicitColumnCount) {
-                    throw new IllegalArgumentException(formatMsg(MSG_NOT_RECTANGULAR, explicitColumnCount, i, length(row)));
+                final int rowLength = length(row);
+
+                if (rowLength != explicitColumnCount) {
+                    throw new IllegalArgumentException(formatMsg(MSG_NOT_RECTANGULAR, explicitColumnCount, i, rowLength));
                 }
 
                 if (seenRows != null) {
@@ -333,8 +383,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             return 0;
         }
 
-        N.checkArgument(rows[0] != null, "Row 0 cannot be null");
-        return java.lang.reflect.Array.getLength(rows[0]);
+        final Object firstRow = rows[0];
+        N.checkArgument(firstRow != null, "Row 0 cannot be null");
+        return java.lang.reflect.Array.getLength(firstRow);
     }
 
     /**
@@ -404,17 +455,54 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
 
         // Every backing row has exactly columnCount elements, so a block whose copied rows are all
         // narrower, wider, or null -- the usual sub-block paste -- cannot alias this matrix and needs no table.
-        boolean mayAlias = false;
+        int firstCandidate = -1;
 
         for (int i = 0; i < copiedRows; i++) {
             if (length(source[i]) == columnCount) {
-                mayAlias = true;
+                firstCandidate = i;
                 break;
             }
         }
 
-        if (!mayAlias) {
+        if (firstCandidate < 0) {
             return source;
+        }
+
+        A[] snapshot = null;
+        Object[] prefixes = null; // by written row, so repeated references to one row share a single snapshot
+
+        if (copiedRows <= SMALL_ROW_IDENTITY_SCAN_LIMIT) {
+            // For small copies, scanning written destination rows directly avoids allocating RowIdentityIndex
+            // and calling System.identityHashCode while preserving identical prefix-sharing semantics.
+            for (int i = firstCandidate; i < copiedRows; i++) {
+                final A row = source[i];
+
+                if (row == null || length(row) != columnCount) {
+                    continue;
+                }
+
+                for (int k = 0; k < copiedRows; k++) {
+                    if (a[destRowIndex + k] == row) {
+                        if (length(source[k]) > 0) {
+                            if (snapshot == null) {
+                                snapshot = java.util.Arrays.copyOf(source, copiedRows);
+                                prefixes = new Object[copiedRows];
+                            }
+
+                            if (prefixes[k] == null) {
+                                prefixes[k] = copyArrayPrefix(row, copiedColumns);
+                            }
+
+                            snapshot[i] = (A) prefixes[k];
+                        }
+
+                        // Backing rows are identity-distinct, so at most one destination slot can match row.
+                        break;
+                    }
+                }
+            }
+
+            return snapshot == null ? source : snapshot;
         }
 
         // A row is at risk only if this copy writes to it. The index scales with the overlap,
@@ -422,17 +510,14 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
         final RowIdentityIndex writtenRows = new RowIdentityIndex(a, copiedRows);
 
         for (int i = 0; i < copiedRows; i++) {
-            if (source[i] != null && length(source[i]) > 0) {
+            if (length(source[i]) > 0) {
                 writtenRows.add(destRowIndex + i);
             }
         }
 
-        A[] snapshot = null;
-        Object[] prefixes = null; // by written row, so repeated references to one row share a single snapshot
-
-        for (int i = 0; i < copiedRows; i++) {
+        for (int i = firstCandidate; i < copiedRows; i++) {
             final A row = source[i];
-            final int position = row == null ? -1 : writtenRows.indexOf(row);
+            final int position = row == null || length(row) != columnCount ? -1 : writtenRows.indexOf(row);
 
             if (position >= 0) {
                 if (snapshot == null) {
@@ -491,6 +576,10 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @param repeats the number of copies to write; must be positive, with {@code length * repeats} not overflowing
      */
     static void tileRow(final Object source, final Object target, final int length, final int repeats) {
+        if (length == 0) {
+            return;
+        }
+
         if (length <= TILE_BY_DOUBLING_MAX_LENGTH) {
             final int tiledLength = length * repeats;
             System.arraycopy(source, 0, target, 0, length);
@@ -544,6 +633,87 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
+     * Validates and, if necessary, allocates the destination array for a stream-of-streams
+     * {@code toArray(A[])} operation.
+     *
+     * <p>When {@code len > 0} and {@code target}'s component type is not a supertype of
+     * {@code baseStreamClass}, this method probes only the first element via {@code firstElement}
+     * before allocating a resized array so an incompatible target array fails with
+     * {@link ArrayStoreException} without wasting a large throwaway allocation.</p>
+     *
+     * @param <A> the destination array element type
+     * @param target the caller-supplied destination array; must not be {@code null}
+     * @param len the non-negative number of elements to store
+     * @param baseStreamClass the stream interface or base class guaranteed to be produced by the iterator
+     * @param firstElement supplier for a sample element used only when {@code len > 0} and
+     *        {@code target}'s component type is narrower than or unrelated to {@code baseStreamClass}
+     * @return {@code target} if it is large enough (or {@code len == 0}), otherwise a newly allocated
+     *         array of length {@code len} with the same runtime type as {@code target}
+     * @throws NullPointerException if {@code target} is {@code null}
+     * @throws ArrayStoreException if {@code len > 0} and the sampled element cannot be stored in {@code target}
+     */
+    static <A> A[] prepareStreamArray(final A[] target, final int len, final Class<?> baseStreamClass, final Supplier<?> firstElement)
+            throws NullPointerException, ArrayStoreException {
+        if (target == null) {
+            throw new NullPointerException();
+        }
+
+        if (len == 0) {
+            return target;
+        }
+
+        final Class<?> componentType = target.getClass().getComponentType();
+
+        if (!componentType.isAssignableFrom(baseStreamClass)) {
+            // Target may be a concrete subclass array (e.g. ArrayIntStream[]) or an incompatible type (e.g. String[]);
+            // probe only the first element before resizing to avoid a large throwaway allocation on ArrayStoreException.
+            final Object sample = firstElement.get();
+
+            if (sample != null && !componentType.isInstance(sample)) {
+                throw new ArrayStoreException(sample.getClass().getName());
+            }
+        }
+
+        return target.length < len ? newDestinationArray(target, len) : target;
+    }
+
+    /**
+     * Computes the hash code of a {@code rowCount x 0} matrix matching {@code Arrays.deepHashCode}
+     * without dereferencing every empty backing row.
+     *
+     * <p>Each empty row hashes to {@code 1}, so hashing {@code rowCount} empty rows applies the
+     * affine recurrence {@code r -> 31 * r + 1} starting from {@code 1}, {@code rowCount} times.
+     * Composing {@code f(x) = mul * x + add} by binary exponentiation in 32-bit wrap-around
+     * arithmetic produces the exact same value in {@code O(log rowCount)} time.</p>
+     *
+     * @param rowCount the non-negative number of empty rows
+     * @return the exact hash code matching {@code rowCount} iterations of {@code r = 31 * r + 1} from {@code 1}
+     */
+    static int emptyRowsHashCode(final int rowCount) {
+        int result = 1;
+        int mul = 31;
+        int add = 1;
+        int remaining = rowCount;
+
+        // Binary exponentiation of the affine map f(x) = 31 * x + 1 in Z / 2^32 Z:
+        // f^(2k)(x) = (mul * mul) * x + (mul * add + add).
+        while (remaining > 0) {
+            if ((remaining & 1) != 0) {
+                result = mul * result + add;
+            }
+
+            remaining >>>= 1;
+
+            if (remaining != 0) {
+                add = mul * add + add;
+                mul *= mul;
+            }
+        }
+
+        return result;
+    }
+
+    /**
      * Rejects a negative row or column count.
      *
      * <p>This checks only the sign of each dimension; it does not validate that their product is
@@ -571,7 +741,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @throws ArithmeticException if {@code divisor} is zero
      */
     protected static long ceilDiv(final long dividend, final long divisor) throws ArithmeticException {
-        return dividend % divisor == 0 ? dividend / divisor : dividend / divisor + 1;
+        return Math.ceilDiv(dividend, divisor);
     }
 
     /**
@@ -592,16 +762,21 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             return template;
         }
 
+        int placeholderIndex = template.indexOf("{}");
+
+        if (placeholderIndex < 0) {
+            return template;
+        }
+
         final StringBuilder sb = new StringBuilder(template.length() + args.length * 8);
         int fromIndex = 0;
         int argIndex = 0;
-        int placeholderIndex = 0;
 
-        while (argIndex < args.length && (placeholderIndex = template.indexOf("{}", fromIndex)) >= 0) {
+        do {
             sb.append(template, fromIndex, placeholderIndex);
             sb.append(args[argIndex++]);
             fromIndex = placeholderIndex + 2;
-        }
+        } while (argIndex < args.length && (placeholderIndex = template.indexOf("{}", fromIndex)) >= 0);
 
         sb.append(template, fromIndex, template.length());
 
@@ -624,7 +799,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * DoubleMatrix dblMatrix = DoubleMatrix.wrap(new double[][] {{1.0}});
      * dblMatrix.elementType();                                  // returns double.class
      *
-     * Matrix<String> strMatrix = Matrix.wrap(new String[][] {{"a", "b"}, {"c", "d"}});
+     * Matrix<String> strMatrix = Matrix.wrap(String.class, new String[][] {{"a", "b"}, {"c", "d"}});
      * strMatrix.elementType();                                  // returns String.class
      *
      * IntMatrix empty = IntMatrix.wrap(new int[0][0]);
@@ -880,6 +1055,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * Returns a copy of a row range from this matrix.
      * The returned matrix contains only the specified rows (with all columns) and has its own row arrays.
      * For object matrices, element references are copied, not the referenced objects themselves.
+     * A primitive {@code 0 x 0} result is canonicalized to its type's shared empty instance.
      *
      * <p>This is equivalent to calling {@code copyRegion(fromRowIndex, toRowIndex, 0, columnCount)}.</p>
      *
@@ -916,6 +1092,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * Returns a copy of a column range from this matrix.
      * The returned matrix contains all rows and only the specified columns, with independent row arrays.
      * For object matrices, element references are copied, not the referenced objects themselves.
+     * A primitive {@code 0 x 0} result is canonicalized to its type's shared empty instance.
      *
      * <p>This is equivalent to calling {@code copyRegion(0, rowCount, fromColumnIndex, toColumnIndex)}.</p>
      *
@@ -954,6 +1131,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * Returns a copy of a rectangular region from this matrix.
      * The returned matrix contains only the specified rows and columns and has its own row arrays.
      * For object matrices, element references are copied, not the referenced objects themselves.
+     * A primitive {@code 0 x 0} result is canonicalized to its type's shared empty instance.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -988,7 +1166,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * Returns a new matrix that is this matrix rotated 90 degrees clockwise.
      * The resulting matrix has dimensions swapped (rows become columns), with the first
      * row of the result being the first column of the original matrix read from bottom to top.
-     * The original matrix is not modified.
+     * The original matrix is not modified. A primitive {@code 0 x 0} result is canonicalized
+     * to its type's shared empty instance.
      *
      * <p>Rotation formula: element at position {@code (i, j)} in the original matrix
      * moves to position {@code (j, rowCount - 1 - i)} in the rotated matrix.</p>
@@ -1017,7 +1196,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * Returns a new matrix that is this matrix rotated 180 degrees.
      * This is equivalent to flipping both horizontally and vertically, reversing the
      * order of all elements. The resulting matrix has the same dimensions as the original.
-     * The original matrix is not modified.
+     * The original matrix is not modified. A primitive {@code 0 x 0} result is canonicalized
+     * to its type's shared empty instance.
      *
      * <p>Rotation formula: element at position {@code (i, j)} in the original matrix
      * moves to position {@code (rowCount - 1 - i, columnCount - 1 - j)} in the rotated matrix.</p>
@@ -1046,7 +1226,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * Returns a new matrix that is this matrix rotated 270 degrees clockwise (or equivalently, 90 degrees counter-clockwise).
      * The resulting matrix has dimensions swapped (rows become columns), with the first
      * column of the result being the first row of the original matrix in reverse order.
-     * The original matrix is not modified.
+     * The original matrix is not modified. A primitive {@code 0 x 0} result is canonicalized
+     * to its type's shared empty instance.
      *
      * <p>Rotation formula: element at position {@code (i, j)} in the original matrix
      * moves to position {@code (columnCount - 1 - j, i)} in the rotated matrix.</p>
@@ -1078,7 +1259,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * The transpose operation swaps rows and columns, so the element at position {@code (i, j)}
      * in the original matrix appears at position {@code (j, i)} in the transposed matrix. The resulting
      * matrix has dimensions swapped ({@code rowCount × columnCount} becomes {@code columnCount × rowCount}).
-     * The original matrix is not modified.
+     * The original matrix is not modified. A primitive {@code 0 x 0} result is canonicalized to its
+     * type's shared empty instance.
      *
      * <p>Transpose formula: element at position {@code (i, j)} in the original matrix
      * moves to position {@code (j, i)} in the transposed matrix.</p>
@@ -1144,7 +1326,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * Elements are read and written in row-major order. The requested shape must contain
      * exactly the same number of cells as this matrix:
      * {@code (long) newRowCount * newColumnCount == elementCount()}.
-     * The original matrix is not modified.
+     * The original matrix is not modified. A primitive {@code 0 x 0} result is canonicalized to its
+     * type's shared empty instance.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1183,6 +1366,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * {@code (long) newRowCount * newColumnCount >= elementCount()}.
      * Additional cells are filled with {@code 0} for numeric types, {@code false} for boolean,
      * {@code '\0'} for char, or {@code null} for object matrices. The original matrix is not modified.
+     * A primitive {@code 0 x 0} result is canonicalized to its type's shared empty instance.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1261,8 +1445,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      *       to grow rows while truncating columns, or vice versa.</li>
      * </ul>
      *
-     * <p>The original matrix is never modified. The result has independent cell storage, although
-     * a primitive {@code 0 x 0} result may reuse its type's shared empty instance. Subclasses
+     * <p>The original matrix is never modified. The result has independent cell storage, except that
+     * a primitive {@code 0 x 0} result is canonicalized to its type's shared empty instance. Subclasses
      * additionally provide a {@code resize} overload that accepts an explicit default value for
      * the newly introduced cells.</p>
      *
@@ -1293,7 +1477,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * Returns a new matrix with each element repeated the specified number of times in both dimensions.
      * Each element is expanded into a block of size {@code rowRepeats × columnRepeats}.
      * The resulting matrix has dimensions {@code (rowCount * rowRepeats) × (columnCount * columnRepeats)}.
-     * The original matrix is not modified.
+     * The original matrix is not modified. A primitive {@code 0 x 0} result is canonicalized to its
+     * type's shared empty instance.
      *
      * <p>This operation is similar to MATLAB's {@code repelem} function. Each element becomes a block,
      * effectively creating a "zoomed in" version of the matrix where each original element
@@ -1328,7 +1513,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * Returns a new matrix formed by repeating this matrix the specified number of times in both dimensions.
      * The matrix is repeated {@code rowRepeats} times vertically and {@code columnRepeats} times horizontally.
      * The resulting matrix has dimensions {@code (rowCount * rowRepeats) × (columnCount * columnRepeats)}.
-     * The original matrix is not modified.
+     * The original matrix is not modified. A primitive {@code 0 x 0} result is canonicalized to its
+     * type's shared empty instance.
      *
      * <p>This operation is similar to MATLAB's {@code repmat} function. The entire matrix pattern
      * is replicated, creating a repeated arrangement.</p>
@@ -1361,7 +1547,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     /**
      * Returns a new matrix grown by the specified non-negative pad widths on each side.
      * Newly introduced cells are filled with the type's default value (e.g. {@code 0} for primitives,
-     * {@code null} for object matrices). The original matrix is not modified.
+     * {@code null} for object matrices). The original matrix is not modified. A primitive {@code 0 x 0}
+     * result is canonicalized to its type's shared empty instance.
      *
      * <p>The resulting matrix has dimensions
      * {@code (padTop + rowCount + padBottom) × (padLeft + columnCount + padRight)}.</p>
@@ -1395,7 +1582,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     /**
      * Returns a new matrix that is a horizontal flip (mirror across the vertical axis) of this matrix.
      * Element at position {@code (i, j)} in this matrix appears at position {@code (i, columnCount - 1 - j)}
-     * in the result. This matrix is not modified.
+     * in the result. This matrix is not modified. A primitive {@code 0 x 0} result is canonicalized to
+     * its type's shared empty instance.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1420,7 +1608,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     /**
      * Returns a new matrix that is a vertical flip (mirror across the horizontal axis) of this matrix.
      * Element at position {@code (i, j)} in this matrix appears at position {@code (rowCount - 1 - i, j)}
-     * in the result. This matrix is not modified.
+     * in the result. This matrix is not modified. A primitive {@code 0 x 0} result is canonicalized to
+     * its type's shared empty instance.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1490,6 +1679,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * Vertically stacks this matrix with the specified matrix.
      * The matrices must have the same number of columns. The result has rows from this matrix
      * followed by rows from the other matrix. Creates a new matrix; neither input is modified.
+     * A primitive {@code 0 x 0} result is canonicalized to its type's shared empty instance.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1519,6 +1709,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * Horizontally stacks this matrix with the specified matrix.
      * The matrices must have the same number of rows. The result has columns from this matrix
      * followed by columns from the other matrix. Creates a new matrix; neither input is modified.
+     * A primitive {@code 0 x 0} result is canonicalized to its type's shared empty instance.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1630,6 +1821,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * positions are visited is unspecified and the supplied action must be thread-safe. Every position is
      * visited exactly once on successful completion. Distinct coordinates have independent cell storage,
      * but actions that write to shared cells or shared mutable objects must coordinate those writes.
+     * If {@code action} throws, sequential execution stops immediately and leaves effects from earlier
+     * positions intact; in parallel execution, other concurrent tasks may already have visited or still
+     * visit disjoint positions, and no completed side effects are rolled back.
      *
      * <p>This method is useful when you need to access matrix positions without caring about
      * the actual element values, or when the element access logic is handled inside the action.</p>
@@ -1667,7 +1861,13 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
         }
 
         if (Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachIndices(rowCount, columnCount, action, true);
+            Matrices.forEachBlockInParallel(0, rowCount, 0, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+                for (int i = fromRow; i < toRow; i++) {
+                    for (int j = fromCol; j < toCol; j++) {
+                        action.accept(i, j);
+                    }
+                }
+            });
         } else {
             for (int i = 0; i < rowCount; i++) {
                 for (int j = 0; j < columnCount; j++) {
@@ -1686,6 +1886,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * positions are visited is unspecified and the supplied action must be thread-safe. Every position is
      * visited exactly once on successful completion. Distinct coordinates have independent cell storage,
      * but actions that write to shared cells or shared mutable objects must coordinate those writes.
+     * If {@code action} throws, sequential execution stops immediately and leaves effects from earlier
+     * positions intact; in parallel execution, other concurrent tasks may already have visited or still
+     * visit disjoint positions, and no completed side effects are rolled back.
      *
      * <p>This allows selective processing of matrix subregions without creating a copy.</p>
      *
@@ -1732,7 +1935,13 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
         }
 
         if (Matrices.shouldRunInParallel(this, ((long) (toRowIndex - fromRowIndex)) * (toColumnIndex - fromColumnIndex))) {
-            Matrices.forEachIndices(fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex, action, true);
+            Matrices.forEachBlockInParallel(fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+                for (int i = fromRow; i < toRow; i++) {
+                    for (int j = fromCol; j < toCol; j++) {
+                        action.accept(i, j);
+                    }
+                }
+            });
         } else {
             for (int i = fromRowIndex; i < toRowIndex; i++) {
                 for (int j = fromColumnIndex; j < toColumnIndex; j++) {
@@ -1751,6 +1960,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * positions are visited is unspecified and the supplied action must be thread-safe. Every position is
      * visited exactly once on successful completion. Distinct coordinates have independent cell storage,
      * but actions that write to shared cells or shared mutable objects must coordinate those writes.
+     * If {@code action} throws, sequential execution stops immediately and leaves effects from earlier
+     * positions intact; in parallel execution, other concurrent tasks may already have visited or still
+     * visit disjoint positions, and no completed side effects are rolled back.
      *
      * <p>This variant is useful when the action needs access to matrix elements or methods,
      * allowing you to read/write values or use matrix operations within the action.</p>
@@ -1789,8 +2001,13 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
         final M matrix = (M) this;
 
         if (Matrices.shouldRunInParallel(this)) {
-            final Throwables.IntBiConsumer<E> elementAction = (i, j) -> action.accept(i, j, matrix);
-            Matrices.forEachIndices(rowCount, columnCount, elementAction, true);
+            Matrices.forEachBlockInParallel(0, rowCount, 0, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+                for (int i = fromRow; i < toRow; i++) {
+                    for (int j = fromCol; j < toCol; j++) {
+                        action.accept(i, j, matrix);
+                    }
+                }
+            });
         } else {
             for (int i = 0; i < rowCount; i++) {
                 for (int j = 0; j < columnCount; j++) {
@@ -1809,6 +2026,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * positions are visited is unspecified and the supplied action must be thread-safe. Every position is
      * visited exactly once on successful completion. Distinct coordinates have independent cell storage,
      * but actions that write to shared cells or shared mutable objects must coordinate those writes.
+     * If {@code action} throws, sequential execution stops immediately and leaves effects from earlier
+     * positions intact; in parallel execution, other concurrent tasks may already have visited or still
+     * visit disjoint positions, and no completed side effects are rolled back.
      *
      * <p>This combines region-based iteration with matrix access, allowing you to process
      * a subregion while having access to the entire matrix.</p>
@@ -1858,8 +2078,13 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
         final M matrix = (M) this;
 
         if (Matrices.shouldRunInParallel(this, ((long) (toRowIndex - fromRowIndex)) * (toColumnIndex - fromColumnIndex))) {
-            final Throwables.IntBiConsumer<E> elementAction = (i, j) -> action.accept(i, j, matrix);
-            Matrices.forEachIndices(fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex, elementAction, true);
+            Matrices.forEachBlockInParallel(fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+                for (int i = fromRow; i < toRow; i++) {
+                    for (int j = fromCol; j < toCol; j++) {
+                        action.accept(i, j, matrix);
+                    }
+                }
+            });
         } else {
             for (int i = fromRowIndex; i < toRowIndex; i++) {
                 for (int j = fromColumnIndex; j < toColumnIndex; j++) {
@@ -1903,22 +2128,23 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     public Stream<Point> adjacent4Points(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowColumnIndex(rowIndex, columnIndex);
 
-        final List<Point> points = new ArrayList<>(4);
+        final Point[] points = new Point[4];
+        int count = 0;
 
         if (rowIndex > 0) {
-            points.add(Point.of(rowIndex - 1, columnIndex)); // up
+            points[count++] = Point.of(rowIndex - 1, columnIndex); // up
         }
         if (columnIndex < columnCount - 1) {
-            points.add(Point.of(rowIndex, columnIndex + 1)); // right
+            points[count++] = Point.of(rowIndex, columnIndex + 1); // right
         }
         if (rowIndex < rowCount - 1) {
-            points.add(Point.of(rowIndex + 1, columnIndex)); // down
+            points[count++] = Point.of(rowIndex + 1, columnIndex); // down
         }
         if (columnIndex > 0) {
-            points.add(Point.of(rowIndex, columnIndex - 1)); // left
+            points[count++] = Point.of(rowIndex, columnIndex - 1); // left
         }
 
-        return Stream.of(points);
+        return count == 0 ? Stream.empty() : Stream.of(points, 0, count);
     }
 
     /**
@@ -1954,41 +2180,51 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     public Stream<Point> adjacent8Points(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowColumnIndex(rowIndex, columnIndex);
 
-        final List<Point> points = new ArrayList<>(8);
+        final boolean hasUp = rowIndex > 0;
+        final boolean hasDown = rowIndex < rowCount - 1;
+        final boolean hasLeft = columnIndex > 0;
+        final boolean hasRight = columnIndex < columnCount - 1;
 
-        if (rowIndex > 0 && columnIndex > 0) {
-            points.add(Point.of(rowIndex - 1, columnIndex - 1)); // leftUp
+        if (!hasUp && !hasDown && !hasLeft && !hasRight) {
+            return Stream.empty();
         }
 
-        if (rowIndex > 0) {
-            points.add(Point.of(rowIndex - 1, columnIndex)); // up
+        final Point[] points = new Point[8];
+        int count = 0;
+
+        if (hasUp && hasLeft) {
+            points[count++] = Point.of(rowIndex - 1, columnIndex - 1); // leftUp
         }
 
-        if (rowIndex > 0 && columnIndex < columnCount - 1) {
-            points.add(Point.of(rowIndex - 1, columnIndex + 1)); // rightUp
+        if (hasUp) {
+            points[count++] = Point.of(rowIndex - 1, columnIndex); // up
         }
 
-        if (columnIndex < columnCount - 1) {
-            points.add(Point.of(rowIndex, columnIndex + 1)); // right
+        if (hasUp && hasRight) {
+            points[count++] = Point.of(rowIndex - 1, columnIndex + 1); // rightUp
         }
 
-        if (rowIndex < rowCount - 1 && columnIndex < columnCount - 1) {
-            points.add(Point.of(rowIndex + 1, columnIndex + 1)); // rightDown
+        if (hasRight) {
+            points[count++] = Point.of(rowIndex, columnIndex + 1); // right
         }
 
-        if (rowIndex < rowCount - 1) {
-            points.add(Point.of(rowIndex + 1, columnIndex)); // down
+        if (hasDown && hasRight) {
+            points[count++] = Point.of(rowIndex + 1, columnIndex + 1); // rightDown
         }
 
-        if (rowIndex < rowCount - 1 && columnIndex > 0) {
-            points.add(Point.of(rowIndex + 1, columnIndex - 1)); // leftDown
+        if (hasDown) {
+            points[count++] = Point.of(rowIndex + 1, columnIndex); // down
         }
 
-        if (columnIndex > 0) {
-            points.add(Point.of(rowIndex, columnIndex - 1)); // left
+        if (hasDown && hasLeft) {
+            points[count++] = Point.of(rowIndex + 1, columnIndex - 1); // leftDown
         }
 
-        return Stream.of(points);
+        if (hasLeft) {
+            points[count++] = Point.of(rowIndex, columnIndex - 1); // left
+        }
+
+        return Stream.of(points, 0, count);
     }
 
     /**
@@ -2275,9 +2511,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                     return;
                 }
 
-                final long pos = ((long) (row - fromRowIndex)) * columns + col + n;
-                row = fromRowIndex + (int) (pos / columns);
-                col = (int) (pos % columns);
+                final long offset = col + n;
+                row += (int) (offset / columns);
+                col = (int) (offset % columns);
             }
 
             @Override
@@ -2316,22 +2552,37 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             public <T> T[] toArray(T[] c) throws IllegalStateException, NullPointerException, ArrayStoreException {
                 final int len = toArrayLength(remaining());
 
+                // State before argument, as the throws clause orders them: a too-large remainder throws
+                // IllegalStateException even for a null array.
+                if (c == null) {
+                    throw new NullPointerException();
+                }
+
+                if (len > 0 && !c.getClass().getComponentType().isAssignableFrom(Point.class)) {
+                    throw new ArrayStoreException("Cannot store " + Point.class.getName() + " in " + c.getClass().getName());
+                }
+
                 if (c.length < len) {
                     c = newDestinationArray(c, len);
                 }
 
+                // Point.class assignability was verified upfront, so the fill loop cannot throw
+                // ArrayStoreException; hoisting the cursor avoids per-element field writes before exhaustion.
                 int k = 0;
+                int r = row;
+                int cIdx = col;
 
-                while (row < toRowIndex) {
-                    while (col < columns) {
-                        c[k] = (T) Point.of(row, col);
-                        k++;
-                        col++;
+                while (r < toRowIndex) {
+                    for (; cIdx < columns; cIdx++) {
+                        c[k++] = (T) Point.of(r, cIdx);
                     }
 
-                    row++;
-                    col = 0;
+                    r++;
+                    cIdx = 0;
                 }
+
+                row = toRowIndex;
+                col = 0;
 
                 if (c.length > len) {
                     c[len] = null;
@@ -2455,9 +2706,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                     return;
                 }
 
-                final long pos = ((long) (col - fromColumnIndex)) * rows + row + n;
-                col = fromColumnIndex + (int) (pos / rows);
-                row = (int) (pos % rows);
+                final long offset = row + n;
+                col += (int) (offset / rows);
+                row = (int) (offset % rows);
             }
 
             @Override
@@ -2496,22 +2747,37 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             public <T> T[] toArray(T[] c) throws IllegalStateException, NullPointerException, ArrayStoreException {
                 final int len = toArrayLength(remaining());
 
+                // State before argument, as the throws clause orders them: a too-large remainder throws
+                // IllegalStateException even for a null array.
+                if (c == null) {
+                    throw new NullPointerException();
+                }
+
+                if (len > 0 && !c.getClass().getComponentType().isAssignableFrom(Point.class)) {
+                    throw new ArrayStoreException("Cannot store " + Point.class.getName() + " in " + c.getClass().getName());
+                }
+
                 if (c.length < len) {
                     c = newDestinationArray(c, len);
                 }
 
+                // Point.class assignability was verified upfront, so the fill loop cannot throw
+                // ArrayStoreException; hoisting the cursor avoids per-element field writes before exhaustion.
                 int k = 0;
+                int r = row;
+                int cIdx = col;
 
-                while (col < toColumnIndex) {
-                    while (row < rows) {
-                        c[k] = (T) Point.of(row, col);
-                        k++;
-                        row++;
+                while (cIdx < toColumnIndex) {
+                    for (; r < rows; r++) {
+                        c[k++] = (T) Point.of(r, cIdx);
                     }
 
-                    row = 0;
-                    col++;
+                    r = 0;
+                    cIdx++;
                 }
+
+                row = 0;
+                col = toColumnIndex;
 
                 if (c.length > len) {
                     c[len] = null;
@@ -2526,7 +2792,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * Returns a stream of streams where each inner stream represents a row of points.
      * This allows for row-by-row processing of matrix positions.
      *
-     * <p>This is equivalent to calling {@code rowPoints(0, rowCount)}.</p>
+     * <p>This is equivalent to calling {@code rowPoints(0, rowCount)}. For a matrix with zero columns
+     * ({@code N x 0}), the outer stream still yields one empty inner stream per row.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2551,6 +2818,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     /**
      * Returns a stream of streams for a range of rows, where each inner stream represents a row of points.
      * This allows for selective row-by-row processing of matrix positions.
+     *
+     * <p>For a matrix with zero columns ({@code N x 0}), the outer stream still yields one empty inner
+     * stream per row in {@code [fromRowIndex, toRowIndex)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2594,7 +2864,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * Returns a stream of streams where each inner stream represents a column of points.
      * This allows for column-by-column processing of matrix positions.
      *
-     * <p>This is equivalent to calling {@code columnPoints(0, columnCount)}.</p>
+     * <p>This is equivalent to calling {@code columnPoints(0, columnCount)}. For a matrix with zero rows
+     * ({@code 0 x N}), the outer stream still yields one empty inner stream per column.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2619,6 +2890,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     /**
      * Returns a stream of streams for a range of columns, where each inner stream represents a column of points.
      * This allows for selective column-by-column processing of matrix positions.
+     *
+     * <p>For a matrix with zero rows ({@code 0 x N}), the outer stream still yields one empty inner
+     * stream per column in {@code [fromColumnIndex, toColumnIndex)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2663,7 +2937,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * (upper-left toward lower-right).
      *
      * <p>The main diagonal follows {@code (i, i)} until either matrix boundary is reached.
-     * It ends at the lower-right corner only when the matrix is square.</p>
+     * It ends at the lower-right corner only when the matrix is square. The returned stream reads
+     * lazily from this matrix's live backing storage, so mutations made before an element is consumed
+     * are visible to the stream.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2687,7 +2963,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * (upper-right toward lower-left).
      *
      * <p>The anti-diagonal follows {@code (i, columnCount - 1 - i)} until either matrix boundary
-     * is reached. It ends at the lower-left corner only when the matrix is square.</p>
+     * is reached. It ends at the lower-left corner only when the matrix is square. The returned stream
+     * reads lazily from this matrix's live backing storage, so mutations made before an element is
+     * consumed are visible to the stream.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2710,7 +2988,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * Returns a stream of all elements in row-major order.
      * Elements are streamed row by row from left to right, top to bottom.
      *
-     * <p>This is equivalent to calling {@code rowMajorStream(0, rowCount)}.</p>
+     * <p>This is equivalent to calling {@code rowMajorStream(0, rowCount)}. The returned stream reads
+     * lazily from this matrix's live backing storage, so mutations made before an element is consumed
+     * are visible to the stream.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2732,6 +3012,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     /**
      * Returns a stream of elements from a range of rows in row-major order.
      * Elements are streamed row by row from left to right for the specified row range.
+     *
+     * <p>The returned stream reads lazily from this matrix's live backing storage, so mutations made
+     * before an element is consumed are visible to the stream.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2756,7 +3039,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * Returns a stream of all elements in column-major order.
      * Elements are streamed column by column from top to bottom, left to right.
      *
-     * <p>This is equivalent to calling {@code columnMajorStream(0, columnCount)}.</p>
+     * <p>This is equivalent to calling {@code columnMajorStream(0, columnCount)}. The returned stream
+     * reads lazily from this matrix's live backing storage, so mutations made before an element is
+     * consumed are visible to the stream.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2778,6 +3063,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     /**
      * Returns a stream of elements from a range of columns in column-major order.
      * Elements are streamed column by column from top to bottom for the specified column range.
+     *
+     * <p>The returned stream reads lazily from this matrix's live backing storage, so mutations made
+     * before an element is consumed are visible to the stream.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2806,7 +3094,10 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * <p>This is equivalent to calling {@code rowStreams(0, rowCount)}.</p>
      *
      * <p>This yields one stream per row. To instead stream the elements of a single row as one
-     * flat stream, use {@link #rowMajorStream(int, int) rowMajorStream(rowIndex, rowIndex + 1)}.</p>
+     * flat stream, use {@link #rowMajorStream(int, int) rowMajorStream(rowIndex, rowIndex + 1)}.
+     * Each non-empty inner stream reads lazily from this matrix's live backing storage, so mutations
+     * made before an element is consumed are visible to the stream. For a matrix with zero columns
+     * ({@code N x 0}), the outer stream still yields one empty inner stream per row.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2831,6 +3122,11 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * Returns a stream of row streams for a range of rows.
      * Each element in the outer stream is a stream representing one row of the matrix
      * within the specified range.
+     *
+     * <p>Each non-empty inner stream reads lazily from this matrix's live backing storage, so mutations
+     * made before an element is consumed are visible to the stream. For a matrix with zero columns
+     * ({@code N x 0}), the outer stream still yields one empty inner stream per row in
+     * {@code [fromRowIndex, toRowIndex)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2861,7 +3157,10 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * <p>This is equivalent to calling {@code columnStreams(0, columnCount)}.</p>
      *
      * <p>This yields one stream per column. To instead stream the elements of a single column as one
-     * flat stream, use {@link #columnMajorStream(int, int) columnMajorStream(columnIndex, columnIndex + 1)}.</p>
+     * flat stream, use {@link #columnMajorStream(int, int) columnMajorStream(columnIndex, columnIndex + 1)}.
+     * Each non-empty inner stream reads lazily from this matrix's live backing storage, so mutations
+     * made before an element is consumed are visible to the stream. For a matrix with zero rows
+     * ({@code 0 x N}), the outer stream still yields one empty inner stream per column.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2886,6 +3185,11 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * Returns a stream of column streams for a range of columns.
      * Each element in the outer stream is a stream representing one column of the matrix
      * within the specified range.
+     *
+     * <p>Each non-empty inner stream reads lazily from this matrix's live backing storage, so mutations
+     * made before an element is consumed are visible to the stream. For a matrix with zero rows
+     * ({@code 0 x N}), the outer stream still yields one empty inner stream per column in
+     * {@code [fromColumnIndex, toColumnIndex)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2989,6 +3293,12 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * with no trailing line separator added. To capture the rendering as a {@code String}, pass a
      * {@link StringBuilder}.</p>
      *
+     * <p>A zero-row matrix ({@code 0 x 0} or {@code 0 x N}) appends {@code "[]"}, while an {@code N x 0}
+     * matrix appends {@code N} empty bracketed rows ({@code "[]"}) separated by {@code "\n"}. Primitive
+     * elements use their standard string representation except {@link CharMatrix}, which quotes and
+     * Java-escapes each code unit (for example {@code ['a', '\n']}); object matrices format elements with
+     * {@link N#toString(Object)}.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * IntMatrix matrix = IntMatrix.wrap(new int[][] {{1, 2}, {3, 4}});
@@ -3017,6 +3327,12 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             // Dispatch once on the outer 2D array type (AbstractMatrix is sealed to Matrix and the
             // 8 primitive matrices) and fast-path StringBuilder to avoid per-element String allocations.
             if (a instanceof Object[][] rows) {
+                if (output instanceof StringBuilder sb) {
+                    // An element may render as "" (an empty CharSequence), so only the brackets, separators and line breaks
+                    // are certain: four million empty strings are exactly 8,000,000 characters.
+                    ensureStringBuilderCapacity(sb, 0);
+                }
+
                 for (int i = 0; i < rowCount; i++) {
                     if (i > 0) {
                         output.append(ARRAY_PRINT_SEPARATOR);
@@ -3025,12 +3341,12 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                     output.append('[');
                     final Object[] values = rows[i];
 
-                    for (int j = 0; j < columnCount; j++) {
+                    for (int j = 0; j < values.length; j++) {
                         if (j > 0) {
                             output.append(", ");
                         }
 
-                        appendElementForOutput(output, values[j]);
+                        output.append(N.toString(values[j]));
                     }
 
                     output.append(']');
@@ -3075,6 +3391,37 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
+     * Pre-sizes {@code sb} overflow-safely for appending this matrix's formatted rendering, reducing
+     * repeated backing-buffer reallocations during {@link #appendTo(Appendable)}.
+     *
+     * <p>The requested capacity is the builder's current length plus a lower bound on the rendering length.
+     * A row with {@code c >= 1} columns needs at least {@code (minElementChars + 2) * c} characters for its
+     * elements, brackets and separators. A row with no columns needs two characters for {@code []}.
+     * Each newline between rows adds one character.</p>
+     *
+     * <p>A builder with enough remaining capacity for the rendering needs no growth. When growth is required,
+     * {@link StringBuilder#ensureCapacity(int)} may allocate more than requested. An earlier estimate of eight
+     * characters per {@code int} caused a builder sized exactly for 4,000,000 zeros to grow and run out of memory.</p>
+     *
+     * @param sb the non-{@code null} destination builder
+     * @param minElementChars the fewest characters any element can render as: {@code 1} for a primitive value, {@code 0}
+     *        for a generic element (whose {@code toString()} may be empty)
+     */
+    private void ensureStringBuilderCapacity(final StringBuilder sb, final int minElementChars) {
+        if (rowCount == 0) {
+            return;
+        }
+
+        // "[" + "]" per row, plus for c >= 1 columns: c elements of at least minElementChars and c - 1 separators of 2.
+        final long minRowChars = columnCount == 0 ? 2 : (minElementChars + 2L) * columnCount;
+        final long needed = (long) sb.length() + minRowChars * rowCount + rowCount - 1;
+
+        if (needed <= Integer.MAX_VALUE) {
+            sb.ensureCapacity((int) needed);
+        }
+    }
+
+    /**
      * Appends all rows of a primitive matrix directly to a {@link StringBuilder}, avoiding
      * per-element {@link String#valueOf} allocations and per-row type dispatch.
      *
@@ -3082,6 +3429,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      */
     private void appendPrimitiveRowsToStringBuilder(final StringBuilder sb) {
         if (a instanceof int[][] rows) {
+            ensureStringBuilderCapacity(sb, 1);
+
             for (int i = 0; i < rowCount; i++) {
                 if (i > 0) {
                     sb.append(ARRAY_PRINT_SEPARATOR);
@@ -3101,6 +3450,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                 sb.append(']');
             }
         } else if (a instanceof long[][] rows) {
+            ensureStringBuilderCapacity(sb, 1);
+
             for (int i = 0; i < rowCount; i++) {
                 if (i > 0) {
                     sb.append(ARRAY_PRINT_SEPARATOR);
@@ -3120,6 +3471,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                 sb.append(']');
             }
         } else if (a instanceof double[][] rows) {
+            ensureStringBuilderCapacity(sb, 1);
+
             for (int i = 0; i < rowCount; i++) {
                 if (i > 0) {
                     sb.append(ARRAY_PRINT_SEPARATOR);
@@ -3139,6 +3492,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                 sb.append(']');
             }
         } else if (a instanceof float[][] rows) {
+            ensureStringBuilderCapacity(sb, 1);
+
             for (int i = 0; i < rowCount; i++) {
                 if (i > 0) {
                     sb.append(ARRAY_PRINT_SEPARATOR);
@@ -3158,6 +3513,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                 sb.append(']');
             }
         } else if (a instanceof boolean[][] rows) {
+            ensureStringBuilderCapacity(sb, 1);
+
             for (int i = 0; i < rowCount; i++) {
                 if (i > 0) {
                     sb.append(ARRAY_PRINT_SEPARATOR);
@@ -3177,6 +3534,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                 sb.append(']');
             }
         } else if (a instanceof byte[][] rows) {
+            ensureStringBuilderCapacity(sb, 1);
+
             for (int i = 0; i < rowCount; i++) {
                 if (i > 0) {
                     sb.append(ARRAY_PRINT_SEPARATOR);
@@ -3196,6 +3555,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                 sb.append(']');
             }
         } else if (a instanceof short[][] rows) {
+            ensureStringBuilderCapacity(sb, 1);
+
             for (int i = 0; i < rowCount; i++) {
                 if (i > 0) {
                     sb.append(ARRAY_PRINT_SEPARATOR);
@@ -3215,6 +3576,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                 sb.append(']');
             }
         } else if (a instanceof char[][] rows) {
+            ensureStringBuilderCapacity(sb, 1);
+
             for (int i = 0; i < rowCount; i++) {
                 if (i > 0) {
                     sb.append(ARRAY_PRINT_SEPARATOR);
@@ -3402,8 +3765,14 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
-     * Appends one rendered element for {@link #appendTo(Appendable)}. Subclasses may override when
-     * their textual contract is not the element's ordinary string form (for example escaped chars).
+     * Appends one rendered element using this matrix's textual element contract. Subclasses may override
+     * when their textual contract is not the element's ordinary string form (for example escaped chars
+     * in {@link CharMatrix}).
+     *
+     * <p>Because {@code AbstractMatrix} is sealed, {@link #appendTo(Appendable)} bypasses per-cell calls
+     * to this hook and runs specialized type-dispatched loops for {@link Matrix} and the primitive
+     * matrix implementations that mirror the same textual contract (including {@link CharMatrix}
+     * escaping).</p>
      *
      * @param output the non-{@code null} destination
      * @param value the boxed element value, possibly {@code null}
@@ -3619,7 +3988,11 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
         /**
          * Indexes {@code rows[position]} unless an identical row is already indexed.
          *
-         * @param position the position to index
+         * <p>Callers must add at most the {@code capacity} distinct entries specified at construction;
+         * in open-addressing mode, exceeding the configured capacity can exhaust empty slots and cause
+         * probing to fail to terminate.</p>
+         *
+         * @param position the position in {@code rows} to index; must be within {@code [0, rows.length)}
          * @return the position of an already indexed row that is the same object, or {@code -1} if the position was added
          */
         int add(final int position) {

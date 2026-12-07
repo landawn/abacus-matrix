@@ -50,8 +50,8 @@
  * <p>Because a bare {@code T[][]} loses this information, a zero-row array obtained from
  * {@link com.landawn.abacus.matrix.Matrices#newMatrixArray(int, int, Class)} or from
  * {@link com.landawn.abacus.matrix.AbstractMatrix#unsafeBackingArray()} must be paired with the column
- * count by the caller; the {@code wrap(...)} factories, which take only an array, therefore report
- * {@code 0 x 0} for a zero-row input.</p>
+ * count by the caller; the {@code wrap(...)} and {@code copyOf(...)} factories, which take no explicit
+ * column count, therefore report {@code 0 x 0} for a zero-row input.</p>
  *
  * <h2>Storage ownership and mutation</h2>
  *
@@ -86,8 +86,8 @@
  * {@code copyFrom}, or ending in {@code InPlace} modify the receiver. The specialized {@code mutateViaFlatArray} operation lets
  * its action modify the matrix through a temporary flattened array. Shape transformations whose names do not
  * end in {@code InPlace}, arithmetic operations, {@code map}, {@code zipWith}, and {@code copy} leave the
- * receiver unchanged and return a separate matrix instead, except that a degenerate empty result may be the
- * shared empty instance of the returned matrix type. Matrix instances are mutable and are not thread-safe.</p>
+ * receiver unchanged and return a separate matrix instead, except that a {@code 0 x 0} primitive result is
+ * the shared empty instance of the returned matrix type. Matrix instances are mutable and are not thread-safe.</p>
  *
  * <h2>Null handling</h2>
  *
@@ -107,8 +107,10 @@
  * <p>{@code NullPointerException} is thrown when a caller-supplied function returns {@code null} and the
  * result has to be unboxed to a primitive. This applies to the primitive {@code updateAll(...)} overloads
  * whose mapper returns a boxed value and to {@code Matrices.zipToInt}, {@code zipToLong}, and
- * {@code zipToDouble}. Each of these methods documents the exception. The element iterators of the
- * object-valued streams also follow the inherited {@code toArray(A[])} contract and throw
+ * {@code zipToDouble}. Each of these methods documents the exception. Object-valued stream iterators
+ * (including element streams of {@link com.landawn.abacus.matrix.Matrix} and
+ * {@link com.landawn.abacus.matrix.BooleanMatrix}, coordinate-point streams, and row/column
+ * stream-of-streams) also follow the inherited {@code toArray(A[])} contract and throw
  * {@code NullPointerException} for a {@code null} target array. Enum methods such as
  * {@link com.landawn.abacus.matrix.ParallelMode#valueOf(String)} retain their standard Java null handling.
  * A {@code NullPointerException} thrown by a caller-supplied callback or output destination is not

@@ -17,6 +17,8 @@ package com.landawn.abacus.matrix;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.random.RandomGenerator;
 
 import com.landawn.abacus.annotation.SuppressFBWarnings;
@@ -64,6 +66,20 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
 
     /** The shared {@code 0 x 0} boolean matrix returned by {@link #empty()} and public empty-array factories. */
     private static final BooleanMatrix EMPTY_BOOLEAN_MATRIX = new BooleanMatrix(new boolean[0][0]);
+
+    /**
+     * How many cells {@link #countTrue()} counts per unit of the work estimate passed to
+     * {@link Matrices#shouldRunInParallel(AbstractMatrix, long)}: under {@link ParallelMode#AUTO} it runs in parallel
+     * from 64 x {@code MIN_COUNT_FOR_PARALLEL} (524,288) cells.
+     */
+    private static final int COUNT_TRUE_CELLS_PER_WORK_UNIT = 64;
+
+    /**
+     * How many cells {@link #boxed()} boxes per unit of the work estimate passed to
+     * {@link Matrices#shouldRunInParallel(AbstractMatrix, long)}: under {@link ParallelMode#AUTO} it runs in parallel
+     * from 8 x {@code MIN_COUNT_FOR_PARALLEL} (65,536) cells.
+     */
+    private static final int BOXED_CELLS_PER_WORK_UNIT = 8;
 
     /**
      * Constructs a {@code BooleanMatrix} backed by the supplied two-dimensional array.
@@ -234,8 +250,18 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
 
         for (int i = 1, len = rows.length; i < len; i++) {
             final boolean[] row = rows[i];
-            N.checkArgument(row != null, "Row {} cannot be null", i);
-            N.checkArgument(row.length == columnCount, MSG_NOT_RECTANGULAR, columnCount, i, row.length);
+
+            if (row == null) {
+                throw new IllegalArgumentException(formatMsg("Row {} cannot be null", i));
+            }
+
+            if (row.length != columnCount) {
+                throw new IllegalArgumentException(formatMsg(MSG_NOT_RECTANGULAR, columnCount, i, row.length));
+            }
+        }
+
+        if (columnCount == 0) {
+            return wrapResult(new boolean[rows.length][0], 0);
         }
 
         for (int i = 0, len = rows.length; i < len; i++) {
@@ -265,7 +291,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * @see #random(int, int)
      */
     public static BooleanMatrix randomRow(final int columnCount) throws IllegalArgumentException {
-        return randomRow(columnCount, defaultRandomGenerator());
+        return random(1, columnCount);
     }
 
     /**
@@ -318,7 +344,57 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * @throws IllegalArgumentException if {@code rowCount} or {@code columnCount} is negative
      */
     public static BooleanMatrix random(final int rowCount, final int columnCount) throws IllegalArgumentException {
-        return random(rowCount, columnCount, defaultRandomGenerator());
+        N.checkArgument(rowCount >= 0, MSG_NEGATIVE_DIMENSION, cs.rowCount, rowCount);
+        N.checkArgument(columnCount >= 0, MSG_NEGATIVE_DIMENSION, cs.columnCount, columnCount);
+
+        if (rowCount == 0 && columnCount == 0) {
+            return EMPTY_BOOLEAN_MATRIX;
+        }
+
+        final boolean[][] a = new boolean[rowCount][columnCount];
+
+        if (columnCount == 0) {
+            return wrapResult(a, 0);
+        }
+
+        // Unpack 64 independent random bits per nextLong() call instead of invoking nextBoolean() per cell.
+        final ThreadLocalRandom rng = ThreadLocalRandom.current();
+        long bits = 0L;
+        int remainingBits = 0;
+
+        for (final boolean[] row : a) {
+            int j = 0;
+
+            while (remainingBits > 0 && j < columnCount) {
+                row[j++] = (bits & 1L) != 0L;
+                bits >>>= 1;
+                remainingBits--;
+            }
+
+            final int limit = columnCount - 63;
+
+            for (; j < limit; j += 64) {
+                long word = rng.nextLong();
+
+                for (int b = 0; b < 64; b++) {
+                    row[j + b] = (word & 1L) != 0L;
+                    word >>>= 1;
+                }
+            }
+
+            if (j < columnCount) {
+                bits = rng.nextLong();
+                remainingBits = 64;
+
+                while (j < columnCount) {
+                    row[j++] = (bits & 1L) != 0L;
+                    bits >>>= 1;
+                    remainingBits--;
+                }
+            }
+        }
+
+        return wrapResult(a, columnCount);
     }
 
     /**
@@ -442,7 +518,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     /**
      * Creates a square matrix from the specified main diagonal and anti-diagonal elements.
      * All other elements are set to {@code false}. At least one array must be non-{@code null}; if both
-     * arrays contain elements, they must have the same length. The resulting matrix has dimensions {@code n × n} where {@code n} is the length
+     * arrays contain elements, they must have the same length. An empty array is treated the same as
+     * {@code null} (absent), so passing one non-empty diagonal and one empty array uses only the
+     * non-empty diagonal. The resulting matrix has dimensions {@code n × n} where {@code n} is the length
      * of the non-empty diagonal array. When both diagonals are provided and they overlap (at the
      * center element of an odd-sized matrix), the main diagonal value takes precedence.
      *
@@ -462,10 +540,11 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * }</pre>
      *
      * @param mainDiagonal the array of main diagonal elements; may be {@code null} if {@code antiDiagonal} is non-{@code null};
-     *        may be empty
+     *        may be empty (treated equivalently to {@code null})
      * @param antiDiagonal the array of anti-diagonal elements; may be {@code null} if {@code mainDiagonal} is non-{@code null};
-     *        may be empty
-     * @return a square matrix with the specified diagonals, or an empty matrix when both supplied diagonals are empty or one is {@code null} and the other is empty
+     *        may be empty (treated equivalently to {@code null})
+     * @return a square matrix with the specified diagonals, or the shared {@link #empty()} matrix when both supplied diagonals
+     *         are empty or one is {@code null} and the other is empty
      * @throws IllegalArgumentException if both {@code mainDiagonal} and {@code antiDiagonal} are {@code null}, or if both arrays are non-empty and have different lengths
      * @see #ofMainDiagonal(boolean[])
      * @see #ofAntiDiagonal(boolean[])
@@ -517,25 +596,63 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Matrix<Boolean> boxed = Matrix.wrap(new Boolean[][] {{true, false}, {null, true}});
+     * Matrix<Boolean> boxed = Matrix.wrap(Boolean.class, new Boolean[][] {{true, false}, {null, true}});
      * BooleanMatrix primitive = BooleanMatrix.unbox(boxed);
      * primitive.get(0, 0);          // returns true
      * primitive.get(1, 0);          // returns false (null -> false)
      * primitive.get(1, 1);          // returns true
      *
-     * BooleanMatrix.unbox(Matrix.wrap(new Boolean[0][0])).isEmpty();   // returns true
+     * BooleanMatrix.unbox(Matrix.empty(Boolean.class)).isEmpty();   // returns true
      * BooleanMatrix.unbox((Matrix<Boolean>) null);                   // throws IllegalArgumentException
      * }</pre>
      *
      * @param x the boxed {@code Matrix<Boolean>} to convert; must not be {@code null}
-     * @return a new {@code BooleanMatrix} with primitive boolean values
+     * @return a new {@code BooleanMatrix} with primitive boolean values (preserving {@code 0 x N} and {@code N x 0} shapes),
+     *         or the shared {@link #empty()} instance if {@code x} is {@code 0 x 0}
      * @throws IllegalArgumentException if {@code x} is {@code null}
      * @see #boxed()
      */
     public static BooleanMatrix unbox(final Matrix<Boolean> x) throws IllegalArgumentException {
         N.checkArgNotNull(x, cs.x);
 
-        return x.mapToBoolean(value -> value != null && value);
+        if (x.rowCount == 0 && x.columnCount == 0) {
+            return EMPTY_BOOLEAN_MATRIX;
+        }
+
+        final boolean[][] result = new boolean[x.rowCount][x.columnCount];
+
+        if (x.isEmpty()) {
+            return wrapResult(result, x.columnCount);
+        }
+
+        // Read via Object[][] rather than Boolean[][] so erased Object[][]-backed Matrix<Boolean> inputs still work.
+        final Object[][] src = x.a;
+
+        if (Matrices.shouldRunInParallel(x)) {
+            Matrices.forEachBlockInParallel(x.rowCount, x.columnCount, Byte.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+                for (int i = fromRow; i < toRow; i++) {
+                    final Object[] srcRow = src[i];
+                    final boolean[] resultRow = result[i];
+
+                    for (int j = fromCol; j < toCol; j++) {
+                        final Boolean v = (Boolean) srcRow[j];
+                        resultRow[j] = v != null && v;
+                    }
+                }
+            });
+        } else {
+            for (int i = 0; i < x.rowCount; i++) {
+                final Object[] srcRow = src[i];
+                final boolean[] resultRow = result[i];
+
+                for (int j = 0; j < x.columnCount; j++) {
+                    final Boolean v = (Boolean) srcRow[j];
+                    resultRow[j] = v != null && v;
+                }
+            }
+        }
+
+        return wrapResult(result, x.columnCount);
     }
 
     /**
@@ -901,9 +1018,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * <p>The values from the source array are copied into the matrix column.
      * The source array must have exactly the same length as the number of rows in the matrix.</p>
      *
-     * <p>If the supplied array is one of this matrix's live backing rows (for example a value returned
-     * by {@code rowView(int)}), it is snapshotted first, so the values read are the ones in place when
-     * this method was called.</p>
+     * <p>The supplied array may be one of this matrix's live backing rows (for example a value returned
+     * by {@link #rowView(int)}); the values read are still the ones in place when this method was called.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -926,10 +1042,26 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
         checkColumnIndex(columnIndex);
         N.checkArgNotNull(column, cs.column);
         N.checkArgument(column.length == rowCount, MSG_COLUMN_LENGTH_MISMATCH, rowCount, column.length);
-        final boolean[] values = snapshotIfBackingRow(column);
 
-        for (int i = 0; i < rowCount; i++) {
-            a[i][columnIndex] = values[i];
+        if (rowCount == 0) {
+            return;
+        }
+
+        // Backing rows are identity-distinct and have length columnCount, so `column` can alias at most one
+        // row a[k] and only when rowCount == columnCount. The loop writes only index columnIndex in a[k],
+        // so saving column[columnIndex] beforehand restores its original value in O(1) space.
+        if (rowCount == columnCount) {
+            final boolean saved = column[columnIndex];
+
+            for (int i = 0; i < rowCount; i++) {
+                a[i][columnIndex] = column[i];
+            }
+
+            a[columnIndex][columnIndex] = saved;
+        } else {
+            for (int i = 0; i < rowCount; i++) {
+                a[i][columnIndex] = column[i];
+            }
         }
     }
 
@@ -1062,7 +1194,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * <p>This method sets the main diagonal elements at positions {@code (0,0), (1,1), (2,2), ...}.</p>
      *
      * <p>The supplied array may be one of this matrix's live backing rows (for example a value returned
-     * by {@code rowView(k)}): no defensive snapshot is needed because iteration {@code i} writes only
+     * by {@link #rowView(int) rowView(k)}): no defensive snapshot is needed because iteration {@code i} writes only
      * {@code (i, i)}, touching {@code rowView(k)} solely at {@code i == k} where {@code rowView(k)[k]}
      * is copied onto itself without disturbing any unread element.</p>
      *
@@ -1183,7 +1315,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * {@code (1,columnCount-2)}, and so on.</p>
      *
      * <p>The supplied array may be one of this matrix's live backing rows (for example a value returned
-     * by {@code rowView(int)}); the values read are still the ones in place when this method was called.</p>
+     * by {@link #rowView(int)}); the values read are still the ones in place when this method was called.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1211,10 +1343,31 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
         N.checkArgNotNull(antiDiagonal, cs.antiDiagonal);
         final int diagonalLength = diagonalLength();
         N.checkArgument(antiDiagonal.length == diagonalLength, MSG_DIAGONAL_LENGTH_MISMATCH, diagonalLength, antiDiagonal.length);
-        final boolean[] values = snapshotIfBackingRow(antiDiagonal, diagonalLength);
 
-        for (int i = 0; i < diagonalLength; i++) {
-            a[i][columnCount - i - 1] = values[i];
+        if (diagonalLength == 0) {
+            return;
+        }
+
+        // Backing rows are identity-distinct and have length columnCount, so `antiDiagonal` can alias at most
+        // one row a[k] and only when columnCount == diagonalLength. In that case writing a[k][diagonalLength - 1 - k]
+        // can affect only the symmetric mate index, so reading both ends of each (i, j) pair before writing
+        // avoids clobbering an unread element in O(1) space.
+        if (columnCount == diagonalLength) {
+            for (int i = 0, j = diagonalLength - 1; i < j; i++, j--) {
+                final boolean vi = antiDiagonal[i];
+                final boolean vj = antiDiagonal[j];
+                a[i][j] = vi;
+                a[j][i] = vj;
+            }
+
+            if ((diagonalLength & 1) != 0) {
+                final int mid = diagonalLength >>> 1;
+                a[mid][mid] = antiDiagonal[mid];
+            }
+        } else {
+            for (int i = 0; i < diagonalLength; i++) {
+                a[i][columnCount - i - 1] = antiDiagonal[i];
+            }
         }
     }
 
@@ -1519,7 +1672,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * The original matrix is not modified; a new matrix with transformed values is returned.
      *
      * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
-     * This is the non-mutating counterpart to {@link #updateAll(Throwables.BooleanUnaryOperator)}.</p>
+     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
+     * If {@code mapper} throws, sequential traversal stops at the failing call; during parallel execution, other callbacks may already
+     * be running when a failure occurs. This is the non-mutating counterpart to {@link #updateAll(Throwables.BooleanUnaryOperator)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1538,7 +1693,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * @param <E> the type of exception that the function may throw
      * @param mapper the function to apply to each element; receives the current element value
      *             and returns the transformed value
-     * @return a new {@code BooleanMatrix} with transformed values
+     * @return a new {@code BooleanMatrix} with transformed values (preserving {@code 0 x N} and {@code N x 0} shapes),
+     *         or the shared {@link #empty()} instance if this matrix is {@code 0 x 0}
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @throws E if {@code mapper} throws while mapping a matrix element
      * @see #updateAll(Throwables.BooleanUnaryOperator)
@@ -1579,7 +1735,11 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
 
     /**
      * Creates a new {@code Matrix} by applying a function that converts boolean values to objects of type {@code R}.
-     * This operation may be executed in parallel for better performance on large matrices. If parallelized, the supplied function must be thread-safe.
+     *
+     * <p>This operation may be executed in parallel for better performance on large matrices. If parallelized, the supplied function must be thread-safe.
+     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
+     * If {@code mapper} throws, sequential traversal stops at the failing call; during parallel execution, other callbacks may already
+     * be running when a failure occurs.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1601,8 +1761,11 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * @param <E> the type of exception that the function may throw
      * @param mapper the function to convert boolean values to type {@code R}
      * @param targetElementType the {@code Class} object for type {@code R} (used to allocate the
-     *        {@code R[][]} backing array); must not be {@code null} or {@code void.class}
-     * @return a new {@code Matrix<R>} containing the converted values
+     *        {@code R[][]} backing array); primitive scalar classes are normalized to their wrapper types,
+     *        while array types retain their exact runtime component type and must have fewer than 254 dimensions
+     *        so the two-dimensional backing array stays within the JVM 255-dimension limit; must not be {@code null}
+     *        or {@code void.class}
+     * @return a new {@code Matrix<R>} containing the converted values (preserving {@code 0 x N} and {@code N x 0} shapes)
      * @throws IllegalArgumentException if {@code mapper} or {@code targetElementType} is {@code null},
      *         or if {@code targetElementType} is {@code void.class} or an array type with 254 or more dimensions
      * @throws E if {@code mapper} throws while mapping a matrix element
@@ -1680,6 +1843,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * The source array can be smaller than this matrix; only the overlapping region is copied.
      * If the source array is larger, only the portion that fits is copied. {@code null} rows in
      * {@code source} are skipped (the corresponding row of this matrix is left unchanged).
+     * Source rows may be this matrix's own backing rows (for example arrays returned by {@link #rowView(int)});
+     * overlapping copies still read every source value as it was when this method was called.
      * The matrix is modified in-place.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1708,7 +1873,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * The source array can extend beyond this matrix's bounds; only the overlapping region is copied.
      * The matrix is modified in-place. {@code null} rows in {@code source} are skipped (the
      * corresponding destination row is left unchanged). Elements outside the matrix bounds are ignored.
-     * Source rows may be this matrix's own backing rows (for example arrays returned by {@code rowView(int)});
+     * Source rows may be this matrix's own backing rows (for example arrays returned by {@link #rowView(int)});
      * overlapping copies still read every source value as it was when this method was called.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1748,12 +1913,17 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
         final boolean[][] sourceSnapshot = snapshotRowsIfBackingRows(source, destRowIndex, destColumnIndex);
         final int maxCopyColumns = columnCount - destColumnIndex;
 
-        for (int i = 0, minLen = N.min(rowCount - destRowIndex, sourceSnapshot.length); i < minLen; i++) {
+        for (int i = 0, minLen = Math.min(rowCount - destRowIndex, sourceSnapshot.length); i < minLen; i++) {
             // Read each source row once so a concurrent write cannot null it out after the check.
             final boolean[] srcRow = sourceSnapshot[i];
 
             if (srcRow != null) {
-                N.copy(srcRow, 0, a[i + destRowIndex], destColumnIndex, N.min(srcRow.length, maxCopyColumns));
+                final int copyLen = Math.min(srcRow.length, maxCopyColumns);
+                final boolean[] dstRow = a[i + destRowIndex];
+
+                if (copyLen > 0 && !(srcRow == dstRow && destColumnIndex == 0)) {
+                    System.arraycopy(srcRow, 0, dstRow, destColumnIndex, copyLen);
+                }
             }
         }
     }
@@ -1782,6 +1952,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     public BooleanMatrix copy() {
         if (rowCount == 0 && columnCount == 0) {
             return EMPTY_BOOLEAN_MATRIX;
+        }
+
+        if (columnCount == 0) {
+            return wrapResult(new boolean[rowCount][0], 0);
         }
 
         final boolean[][] c = new boolean[rowCount][];
@@ -1816,7 +1990,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      *
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
-     * @return a new {@code BooleanMatrix} containing the specified rows
+     * @return a new {@code BooleanMatrix} containing the specified rows (preserving {@code 0 x N} and {@code N x 0} shapes),
+     *         or the shared {@link #empty()} instance if the result is {@code 0 x 0}
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
      *         or {@code fromRowIndex > toRowIndex}
      */
@@ -1828,6 +2003,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
 
         if (newRowCount == 0 && columnCount == 0) {
             return EMPTY_BOOLEAN_MATRIX;
+        }
+
+        if (columnCount == 0) {
+            return wrapResult(new boolean[newRowCount][0], 0);
         }
 
         final boolean[][] c = new boolean[newRowCount][];
@@ -1969,7 +2148,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      *
      * @param newRowCount the row count of the returned matrix; must be {@code >= 0}
      * @param newColumnCount the column count of the returned matrix; must be {@code >= 0}
-     * @return a new {@code BooleanMatrix} with the specified dimensions
+     * @return a new {@code BooleanMatrix} with the specified dimensions (preserving {@code 0 x N} and {@code N x 0} shapes),
+     *         or the shared {@link #empty()} instance if both dimensions are zero
      * @throws IllegalArgumentException if {@code newRowCount} or {@code newColumnCount} is negative
      * @see #resize(int, int, boolean)
      * @see #pad(int, int, int, int)
@@ -2030,7 +2210,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * @param newColumnCount the column count of the returned matrix; must be {@code >= 0}
      * @param defaultValue the value used to fill cells that are added when a dimension grows;
      *        ignored when neither dimension grows
-     * @return a new {@code BooleanMatrix} with the specified dimensions
+     * @return a new {@code BooleanMatrix} with the specified dimensions (preserving {@code 0 x N} and {@code N x 0} shapes),
+     *         or the shared {@link #empty()} instance if both dimensions are zero
      * @throws IllegalArgumentException if {@code newRowCount} or {@code newColumnCount} is negative
      * @see #resize(int, int)
      * @see #pad(int, int, int, int, boolean)
@@ -2043,12 +2224,20 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             return copyRegion(0, newRowCount, 0, newColumnCount);
         }
 
+        if (newRowCount == 0) {
+            return wrapResult(new boolean[0][], newColumnCount);
+        }
+
+        if (newColumnCount == 0) {
+            return wrapResult(new boolean[newRowCount][0], 0);
+        }
+
         final boolean[][] b = new boolean[newRowCount][];
         final int copiedRows = Math.min(rowCount, newRowCount);
         final boolean fillNewColumns = defaultValue && columnCount < newColumnCount;
 
         for (int i = 0; i < copiedRows; i++) {
-            final boolean[] row = N.copyOf(a[i], newColumnCount);
+            final boolean[] row = java.util.Arrays.copyOf(a[i], newColumnCount);
 
             if (fillNewColumns) {
                 java.util.Arrays.fill(row, columnCount, newColumnCount, true);
@@ -2060,7 +2249,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
         for (int i = copiedRows; i < newRowCount; i++) {
             final boolean[] row = new boolean[newColumnCount];
 
-            if (defaultValue && newColumnCount > 0) {
+            if (defaultValue) {
                 java.util.Arrays.fill(row, true);
             }
 
@@ -2115,6 +2304,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * @param padLeft number of padding columns to add to the left of the original matrix; must be {@code >= 0}
      * @param padRight number of padding columns to add to the right of the original matrix; must be {@code >= 0}
      * @return a new {@code BooleanMatrix} with dimensions {@code (padTop + rowCount + padBottom) × (padLeft + columnCount + padRight)}
+     *         (preserving {@code 0 x N} and {@code N x 0} shapes), or the shared {@link #empty()} instance if the result is {@code 0 x 0}
      * @throws IllegalArgumentException if any padding parameter is negative or a resulting dimension overflows {@code int}
      * @see #pad(int, int, int, int, boolean)
      * @see #resize(int, int)
@@ -2172,6 +2362,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * @param padRight number of padding columns to add to the right of the original matrix; must be {@code >= 0}
      * @param defaultValue the value to fill all new padding cells with
      * @return a new {@code BooleanMatrix} with dimensions {@code (padTop + rowCount + padBottom) × (padLeft + columnCount + padRight)}
+     *         (preserving {@code 0 x N} and {@code N x 0} shapes), or the shared {@link #empty()} instance if the result is {@code 0 x 0}
      * @throws IllegalArgumentException if any padding parameter is negative or a resulting dimension overflows {@code int}
      * @see #pad(int, int, int, int)
      * @see #resize(int, int, boolean)
@@ -2200,7 +2391,11 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
         final int newColumnCount = padLeft + columnCount + padRight;
         final boolean[][] b = new boolean[newRowCount][newColumnCount];
 
-        if (defaultValue && newColumnCount > 0) {
+        if (newRowCount == 0 || newColumnCount == 0) {
+            return wrapResult(b, newColumnCount);
+        }
+
+        if (defaultValue) {
             for (int i = 0; i < padTop; i++) {
                 java.util.Arrays.fill(b[i], true);
             }
@@ -2226,7 +2421,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             }
         }
 
-        if (defaultValue && newColumnCount > 0) {
+        if (defaultValue) {
             for (int i = padTop + rowCount; i < newRowCount; i++) {
                 java.util.Arrays.fill(b[i], true);
             }
@@ -2275,7 +2470,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * while the order of elements within each row remains unchanged.
      *
      * <p>This is an in-place operation that modifies the current matrix.
-     * For a non-destructive version that returns a new matrix, use {@link #flipVertically()}.</p>
+     * Row arrays are reordered by swapping references rather than copying their contents, so any
+     * previously obtained {@link #rowView(int)} retains its values and refers to the reflected row
+     * position afterward. For a non-destructive version that returns a new matrix, use {@link #flipVertically()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2318,7 +2515,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.empty().flipHorizontally().isEmpty();   // returns true
      * }</pre>
      *
-     * @return a new {@code BooleanMatrix} with each row reversed
+     * @return a new {@code BooleanMatrix} with each row reversed (preserving {@code 0 x N} and {@code N x 0} shapes),
+     *         or the shared {@link #empty()} instance if this matrix is {@code 0 x 0}
      * @see #flipHorizontallyInPlace()
      * @see #flipVertically()
      * @see <a href="https://www.mathworks.com/help/matlab/ref/flip.html#btz149s-1">MATLAB flip function</a>
@@ -2361,7 +2559,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.empty().flipVertically().isEmpty();   // returns true
      * }</pre>
      *
-     * @return a new {@code BooleanMatrix} with rows reversed
+     * @return a new {@code BooleanMatrix} with rows reversed (preserving {@code 0 x N} and {@code N x 0} shapes),
+     *         or the shared {@link #empty()} instance if this matrix is {@code 0 x 0}
      * @see #flipVerticallyInPlace()
      * @see #flipHorizontally()
      * @see <a href="https://www.mathworks.com/help/matlab/ref/flip.html#btz149s-1">MATLAB flip function</a>
@@ -2370,6 +2569,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     public BooleanMatrix flipVertically() {
         if (rowCount == 0 && columnCount == 0) {
             return EMPTY_BOOLEAN_MATRIX;
+        }
+
+        if (columnCount == 0) {
+            return wrapResult(new boolean[rowCount][0], 0);
         }
 
         final boolean[][] c = new boolean[rowCount][];
@@ -2404,8 +2607,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.wrap(new boolean[3][0]).rotate90().isEmpty();   // returns true (3 x 0 becomes 0 x 3)
      * }</pre>
      *
-     * @return a new matrix rotated 90 degrees clockwise (dimensions {@code columnCount × rowCount}),
-     *         an {@code N x 0} matrix becomes {@code 0 x N}, retaining {@code N} as the result's column count
+     * @return a new matrix rotated 90 degrees clockwise (dimensions {@code columnCount × rowCount});
+     *         an {@code N x 0} matrix becomes {@code 0 x N}, a {@code 0 x N} matrix becomes {@code N x 0},
+     *         and a {@code 0 x 0} matrix returns the shared {@link #empty()} instance
      * @see #rotate180()
      * @see #rotate270()
      * @see #transpose()
@@ -2418,7 +2622,11 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
 
         final boolean[][] c = new boolean[columnCount][rowCount];
 
-        if (rowCount >= TRANSPOSE_TILE_THRESHOLD && columnCount >= TRANSPOSE_TILE_THRESHOLD) {
+        if (rowCount == 0) {
+            return wrapResult(c, 0);
+        }
+
+        if (shouldTileTranspose(rowCount, columnCount)) {
             // Cache-blocked 32x32 tiling keeps both source rows and destination columns hot in L1 cache.
             for (int ii = 0; ii < columnCount;) {
                 final int iEnd = columnCount - ii > TRANSPOSE_TILE_SIZE ? ii + TRANSPOSE_TILE_SIZE : columnCount;
@@ -2439,7 +2647,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
 
                 ii = iEnd;
             }
-        } else if (rowCount <= columnCount) {
+        } else if (rowCount > columnCount) {
+            // Keep the larger dimension outer so the inner loop holds only the smaller set of row arrays hot in L1.
             for (int j = 0; j < rowCount; j++) {
                 final boolean[] srcRow = a[rowCount - j - 1];
 
@@ -2482,7 +2691,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.wrap(new boolean[3][0]).rotate180().columnCount();   // returns 0
      * }</pre>
      *
-     * @return a new matrix rotated 180 degrees
+     * @return a new matrix rotated 180 degrees (preserving {@code 0 x N} and {@code N x 0} shapes),
+     *         or the shared {@link #empty()} instance if this matrix is {@code 0 x 0}
      * @see #rotate90()
      * @see #rotate270()
      */
@@ -2492,9 +2702,13 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             return EMPTY_BOOLEAN_MATRIX;
         }
 
+        if (columnCount == 0) {
+            return wrapResult(new boolean[rowCount][0], 0);
+        }
+
         final boolean[][] c = new boolean[rowCount][];
 
-        if (columnCount < 2) {
+        if (columnCount == 1) {
             for (int i = 0; i < rowCount; i++) {
                 c[i] = a[rowCount - i - 1].clone();
             }
@@ -2537,8 +2751,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.wrap(new boolean[3][0]).rotate270().isEmpty();   // returns true (3 x 0 becomes 0 x 3)
      * }</pre>
      *
-     * @return a new matrix rotated 270 degrees clockwise (dimensions {@code columnCount × rowCount}),
-     *         an {@code N x 0} matrix becomes {@code 0 x N}, retaining {@code N} as the result's column count
+     * @return a new matrix rotated 270 degrees clockwise (dimensions {@code columnCount × rowCount});
+     *         an {@code N x 0} matrix becomes {@code 0 x N}, a {@code 0 x N} matrix becomes {@code N x 0},
+     *         and a {@code 0 x 0} matrix returns the shared {@link #empty()} instance
      * @see #rotate90()
      * @see #rotate180()
      * @see #transpose()
@@ -2551,7 +2766,11 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
 
         final boolean[][] c = new boolean[columnCount][rowCount];
 
-        if (rowCount >= TRANSPOSE_TILE_THRESHOLD && columnCount >= TRANSPOSE_TILE_THRESHOLD) {
+        if (rowCount == 0) {
+            return wrapResult(c, 0);
+        }
+
+        if (shouldTileTranspose(rowCount, columnCount)) {
             // Cache-blocked 32x32 tiling keeps both source rows and destination columns hot in L1 cache.
             for (int ii = 0; ii < columnCount;) {
                 final int iEnd = columnCount - ii > TRANSPOSE_TILE_SIZE ? ii + TRANSPOSE_TILE_SIZE : columnCount;
@@ -2572,7 +2791,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
 
                 ii = iEnd;
             }
-        } else if (rowCount <= columnCount) {
+        } else if (rowCount > columnCount) {
+            // Keep the larger dimension outer so the inner loop holds only the smaller set of row arrays hot in L1.
             for (int j = 0; j < rowCount; j++) {
                 final boolean[] srcRow = a[j];
 
@@ -2617,7 +2837,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.wrap(new boolean[3][0]).transpose().columnCount();  // returns 3 (N x 0 -> 0 x N)
      * }</pre>
      *
-     * @return a new matrix with dimensions {@code columnCount × rowCount}; an {@code N x 0} matrix becomes {@code 0 x N}
+     * @return a new matrix with dimensions {@code columnCount × rowCount}; an {@code N x 0} matrix becomes {@code 0 x N},
+     *         a {@code 0 x N} matrix becomes {@code N x 0}, and a {@code 0 x 0} matrix returns the shared {@link #empty()} instance
      */
     @Override
     public BooleanMatrix transpose() {
@@ -2627,7 +2848,11 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
 
         final boolean[][] c = new boolean[columnCount][rowCount];
 
-        if (rowCount >= TRANSPOSE_TILE_THRESHOLD && columnCount >= TRANSPOSE_TILE_THRESHOLD) {
+        if (rowCount == 0) {
+            return wrapResult(c, 0);
+        }
+
+        if (shouldTileTranspose(rowCount, columnCount)) {
             // Cache-blocked 32x32 tiling keeps both source rows and destination columns hot in L1 cache.
             for (int ii = 0; ii < columnCount;) {
                 final int iEnd = columnCount - ii > TRANSPOSE_TILE_SIZE ? ii + TRANSPOSE_TILE_SIZE : columnCount;
@@ -2648,7 +2873,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
 
                 ii = iEnd;
             }
-        } else if (rowCount <= columnCount) {
+        } else if (rowCount > columnCount) {
+            // Keep the larger dimension outer so the inner loop holds only the smaller set of row arrays hot in L1.
             for (int j = 0; j < rowCount; j++) {
                 final boolean[] srcRow = a[j];
 
@@ -2694,7 +2920,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      *
      * @param newRowCount the number of rows in the reshaped matrix; must be non-negative
      * @param newColumnCount the number of columns in the reshaped matrix; must be non-negative
-     * @return a new {@code BooleanMatrix} with the specified dimensions
+     * @return a new {@code BooleanMatrix} with the specified dimensions (preserving {@code 0 x N} and {@code N x 0} shapes),
+     *         or the shared {@link #empty()} instance if both dimensions are zero
      * @throws IllegalArgumentException if {@code newRowCount} or {@code newColumnCount} is negative, or if the new shape is too small
      *         to hold every existing element
      */
@@ -2706,6 +2933,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
         N.checkArgument((long) newRowCount * newColumnCount >= elementCount, "New shape [{}x{}={}] is too small to hold all {} elements", newRowCount,
                 newColumnCount, (long) newRowCount * newColumnCount, elementCount);
 
+        if (newRowCount == rowCount && newColumnCount == columnCount) {
+            return copy();
+        }
+
         if (newRowCount == 0 && newColumnCount == 0) {
             return EMPTY_BOOLEAN_MATRIX;
         }
@@ -2716,11 +2947,13 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             return wrapResult(c, newColumnCount);
         }
 
-        final int rowLen = (int) N.min(newRowCount, ceilDiv(elementCount, newColumnCount));
+        final int rowLen = (int) Math.min(newRowCount, ceilDiv(elementCount, newColumnCount));
 
         if (a.length == 1) {
+            final boolean[] src = a[0];
+
             for (int i = 0; i < rowLen; i++) {
-                N.copy(a[0], i * newColumnCount, c[i], 0, (int) N.min(newColumnCount, elementCount - (long) i * newColumnCount));
+                System.arraycopy(src, i * newColumnCount, c[i], 0, (int) Math.min(newColumnCount, elementCount - (long) i * newColumnCount));
             }
         } else {
             // Both sides advance in row-major order, so the relayout is a sequence of
@@ -2729,12 +2962,13 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             int srcColumn = 0;
 
             for (int i = 0; i < rowLen; i++) {
-                final int rowLength = (int) N.min(newColumnCount, elementCount - (long) i * newColumnCount);
+                final boolean[] dstRow = c[i];
+                final int rowLength = (int) Math.min(newColumnCount, elementCount - (long) i * newColumnCount);
                 int copied = 0;
 
                 while (copied < rowLength) {
-                    final int chunk = N.min(columnCount - srcColumn, rowLength - copied);
-                    N.copy(a[srcRow], srcColumn, c[i], copied, chunk);
+                    final int chunk = Math.min(columnCount - srcColumn, rowLength - copied);
+                    System.arraycopy(a[srcRow], srcColumn, dstRow, copied, chunk);
                     copied += chunk;
                     srcColumn += chunk;
 
@@ -2772,6 +3006,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * @param rowRepeats number of times to repeat each element vertically; must be {@code > 0}
      * @param columnRepeats number of times to repeat each element horizontally; must be {@code > 0}
      * @return a new {@code BooleanMatrix} with dimensions {@code (rowCount * rowRepeats) × (columnCount * columnRepeats)}
+     *         (preserving multiplied {@code 0 x N} and {@code N x 0} shapes), or the shared {@link #empty()} instance if this matrix is {@code 0 x 0}
      * @throws IllegalArgumentException if {@code rowRepeats} or {@code columnRepeats} is not positive,
      *         or if either resulting dimension would overflow {@code Integer.MAX_VALUE}
      * @see #repeatMatrix(int, int)
@@ -2800,31 +3035,45 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             return EMPTY_BOOLEAN_MATRIX;
         }
 
-        final boolean[][] c = new boolean[newRowCount][newColumnCount];
-
         if (isEmpty()) {
-            return wrapResult(c, newColumnCount);
+            return wrapResult(new boolean[newRowCount][newColumnCount], newColumnCount);
         }
+
+        final boolean[][] c = new boolean[newRowCount][];
 
         for (int i = 0; i < rowCount; i++) {
             final boolean[] aa = a[i];
             final int baseRow = i * rowRepeats;
-            final boolean[] fr = c[baseRow];
+            final boolean[] fr;
 
             if (columnRepeats == 1) {
-                // Repeating whole rows: one bulk copy instead of a one-cell fill per element.
-                System.arraycopy(aa, 0, fr, 0, columnCount);
+                fr = aa.clone();
             } else {
-                for (int j = 0, offset = 0; j < columnCount; j++, offset += columnRepeats) {
-                    // Freshly allocated rows are already false, so only true cells need filling.
-                    if (aa[j]) {
-                        java.util.Arrays.fill(fr, offset, offset + columnRepeats, true);
+                fr = new boolean[newColumnCount];
+
+                if (columnRepeats <= 8) {
+                    for (int j = 0, offset = 0; j < columnCount; j++, offset += columnRepeats) {
+                        // Freshly allocated rows are already false, so only true cells need filling.
+                        if (aa[j]) {
+                            for (int r = 0; r < columnRepeats; r++) {
+                                fr[offset + r] = true;
+                            }
+                        }
+                    }
+                } else {
+                    for (int j = 0, offset = 0; j < columnCount; j++, offset += columnRepeats) {
+                        // Freshly allocated rows are already false, so only true cells need filling.
+                        if (aa[j]) {
+                            java.util.Arrays.fill(fr, offset, offset + columnRepeats, true);
+                        }
                     }
                 }
             }
 
+            c[baseRow] = fr;
+
             for (int k = 1; k < rowRepeats; k++) {
-                System.arraycopy(fr, 0, c[baseRow + k], 0, newColumnCount);
+                c[baseRow + k] = fr.clone();
             }
         }
 
@@ -2856,6 +3105,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * @param rowRepeats number of times to repeat the matrix vertically; must be {@code > 0}
      * @param columnRepeats number of times to repeat the matrix horizontally; must be {@code > 0}
      * @return a new {@code BooleanMatrix} with dimensions {@code (rowCount * rowRepeats) × (columnCount * columnRepeats)}
+     *         (preserving multiplied {@code 0 x N} and {@code N x 0} shapes), or the shared {@link #empty()} instance if this matrix is {@code 0 x 0}
      * @throws IllegalArgumentException if {@code rowRepeats} or {@code columnRepeats} is not positive,
      *         or if either resulting dimension would overflow {@code Integer.MAX_VALUE}
      * @see #repeatElements(int, int)
@@ -2884,19 +3134,27 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             return EMPTY_BOOLEAN_MATRIX;
         }
 
-        final boolean[][] c = new boolean[newRowCount][newColumnCount];
-
         if (isEmpty()) {
-            return wrapResult(c, newColumnCount);
+            return wrapResult(new boolean[newRowCount][newColumnCount], newColumnCount);
         }
 
-        for (int i = 0; i < rowCount; i++) {
-            tileRow(a[i], c[i], columnCount, columnRepeats);
-        }
+        final boolean[][] c = new boolean[newRowCount][];
 
-        for (int i = 1; i < rowRepeats; i++) {
-            for (int j = 0; j < rowCount; j++) {
-                System.arraycopy(c[j], 0, c[i * rowCount + j], 0, newColumnCount);
+        // Outer-j keeps each tiled template row hot in cache while cloning all of its vertical repeats.
+        for (int j = 0; j < rowCount; j++) {
+            final boolean[] tiled;
+
+            if (columnRepeats == 1) {
+                tiled = a[j].clone();
+            } else {
+                tiled = new boolean[newColumnCount];
+                tileRow(a[j], tiled, columnCount, columnRepeats);
+            }
+
+            c[j] = tiled;
+
+            for (int i = 1; i < rowRepeats; i++) {
+                c[i * rowCount + j] = tiled.clone();
             }
         }
 
@@ -3006,7 +3264,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * }</pre>
      *
      * @param other the matrix to AND with this matrix
-     * @return a new {@code BooleanMatrix} containing the element-wise logical AND
+     * @return a new {@code BooleanMatrix} containing the element-wise logical AND (preserving {@code 0 x N} and {@code N x 0} shapes),
+     *         or the shared {@link #empty()} instance if both matrices are {@code 0 x 0}
      * @throws IllegalArgumentException if {@code other} is {@code null} or the matrices have different dimensions
      * @see #or(BooleanMatrix)
      * @see #xor(BooleanMatrix)
@@ -3078,7 +3337,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * }</pre>
      *
      * @param other the matrix to OR with this matrix
-     * @return a new {@code BooleanMatrix} containing the element-wise logical OR
+     * @return a new {@code BooleanMatrix} containing the element-wise logical OR (preserving {@code 0 x N} and {@code N x 0} shapes),
+     *         or the shared {@link #empty()} instance if both matrices are {@code 0 x 0}
      * @throws IllegalArgumentException if {@code other} is {@code null} or the matrices have different dimensions
      * @see #and(BooleanMatrix)
      * @see #xor(BooleanMatrix)
@@ -3147,7 +3407,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * }</pre>
      *
      * @param other the matrix to XOR with this matrix
-     * @return a new {@code BooleanMatrix} containing the element-wise logical XOR
+     * @return a new {@code BooleanMatrix} containing the element-wise logical XOR (preserving {@code 0 x N} and {@code N x 0} shapes),
+     *         or the shared {@link #empty()} instance if both matrices are {@code 0 x 0}
      * @throws IllegalArgumentException if {@code other} is {@code null} or the matrices have different dimensions
      * @see #and(BooleanMatrix)
      * @see #or(BooleanMatrix)
@@ -3210,11 +3471,38 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.empty().countTrue();                                            // returns 0
      * }</pre>
      *
+     * <p>The count may be performed in parallel for large matrices.</p>
+     *
      * @return the number of {@code true} elements in this matrix, as a non-negative {@code long}
      */
     public long countTrue() {
         if (isEmpty()) {
             return 0;
+        }
+
+        // Counting is vectorized at well under a nanosecond per cell, so the work estimate is scaled down: under AUTO,
+        // splitting a 91 x 91 matrix cost about 14x the sequential count, and it only pays off from about 500k cells.
+        if (Matrices.shouldRunInParallel(this, elementCount / COUNT_TRUE_CELLS_PER_WORK_UNIT)) {
+            final LongAdder total = new LongAdder();
+
+            Matrices.forEachBlockInParallel(rowCount, columnCount, Byte.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+                long blockCount = 0;
+
+                for (int i = fromRow; i < toRow; i++) {
+                    final boolean[] row = a[i];
+                    int rowCountOfTrue = 0;
+
+                    for (int j = fromCol; j < toCol; j++) {
+                        rowCountOfTrue += row[j] ? 1 : 0;
+                    }
+
+                    blockCount += rowCountOfTrue;
+                }
+
+                total.add(blockCount);
+            });
+
+            return total.sum();
         }
 
         long count = 0;
@@ -3335,6 +3623,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      *
      * @param other the matrix to stack below this matrix (must have the same column count)
      * @return a new {@code BooleanMatrix} with dimensions {@code (this.rowCount + other.rowCount) × this.columnCount}
+     *         (preserving {@code 0 x N} and {@code N x 0} shapes), or the shared {@link #empty()} instance if the result is {@code 0 x 0}
      * @throws IllegalArgumentException if {@code other} is {@code null}, if
      *         {@code this.columnCount != other.columnCount}, or if the merged row count would
      *         overflow {@code Integer.MAX_VALUE}
@@ -3349,6 +3638,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
 
         if (mergedRowCount == 0 && columnCount == 0) {
             return EMPTY_BOOLEAN_MATRIX;
+        }
+
+        if (columnCount == 0) {
+            return wrapResult(new boolean[(int) mergedRowCount][0], 0);
         }
 
         final boolean[][] c = new boolean[(int) mergedRowCount][];
@@ -3393,6 +3686,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      *
      * @param other the matrix to stack to the right of this matrix (must have the same row count)
      * @return a new {@code BooleanMatrix} with dimensions {@code this.rowCount × (this.columnCount + other.columnCount)}
+     *         (preserving {@code 0 x N} and {@code N x 0} shapes), or the shared {@link #empty()} instance if the result is {@code 0 x 0}
      * @throws IllegalArgumentException if {@code other} is {@code null}, if
      *         {@code this.rowCount != other.rowCount}, or if the merged column count would
      *         overflow {@code Integer.MAX_VALUE}
@@ -3406,26 +3700,27 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
         N.checkArgument(mergedColumnCount <= Integer.MAX_VALUE, "Merged column count overflow: {} + {} = {}", columnCount, other.columnCount,
                 mergedColumnCount);
 
+        if (columnCount == 0) {
+            return other.copy();
+        }
+
+        if (other.columnCount == 0) {
+            return copy();
+        }
+
         final int newColumnCount = (int) mergedColumnCount;
 
-        if (rowCount == 0 && newColumnCount == 0) {
-            return EMPTY_BOOLEAN_MATRIX;
+        if (rowCount == 0) {
+            return wrapResult(new boolean[0][], newColumnCount);
         }
 
-        final boolean[][] c = new boolean[rowCount][newColumnCount];
-
-        if (newColumnCount == 0) {
-            return wrapResult(c, 0);
-        }
+        final boolean[][] c = new boolean[rowCount][];
 
         for (int i = 0; i < rowCount; i++) {
-            if (columnCount > 0) {
-                System.arraycopy(a[i], 0, c[i], 0, columnCount);
-            }
-
-            if (other.columnCount > 0) {
-                System.arraycopy(other.a[i], 0, c[i], columnCount, other.columnCount);
-            }
+            final boolean[] dst = new boolean[newColumnCount];
+            System.arraycopy(a[i], 0, dst, 0, columnCount);
+            System.arraycopy(other.a[i], 0, dst, columnCount, other.columnCount);
+            c[i] = dst;
         }
 
         return wrapResult(c, newColumnCount);
@@ -3452,6 +3747,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.empty().boxed().isEmpty();   // returns true
      * }</pre>
      *
+     * <p>The operation may be performed in parallel for large matrices.</p>
+     *
      * @return a new {@code Matrix<Boolean>} with the same dimensions and values as this matrix
      * @see #unbox(Matrix)
      */
@@ -3459,12 +3756,27 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
         final Boolean[][] c = new Boolean[rowCount][columnCount];
 
         if (!isEmpty()) {
-            for (int i = 0; i < rowCount; i++) {
-                final boolean[] aa = a[i];
-                final Boolean[] cc = c[i];
+            // Boxing a boolean only stores a cached Boolean, so the work estimate is scaled down: under AUTO, splitting a
+            // 91 x 91 matrix made it about 3x slower; it pays off from about 300 x 300.
+            if (Matrices.shouldRunInParallel(this, elementCount / BOXED_CELLS_PER_WORK_UNIT)) {
+                Matrices.forEachBlockInParallel(rowCount, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+                    for (int i = fromRow; i < toRow; i++) {
+                        final boolean[] aa = a[i];
+                        final Boolean[] cc = c[i];
 
-                for (int j = 0; j < columnCount; j++) {
-                    cc[j] = aa[j]; // NOSONAR
+                        for (int j = fromCol; j < toCol; j++) {
+                            cc[j] = aa[j]; // NOSONAR
+                        }
+                    }
+                });
+            } else {
+                for (int i = 0; i < rowCount; i++) {
+                    final boolean[] aa = a[i];
+                    final Boolean[] cc = c[i];
+
+                    for (int j = 0; j < columnCount; j++) {
+                        cc[j] = aa[j]; // NOSONAR
+                    }
                 }
             }
         }
@@ -3478,7 +3790,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * are combined using the provided function to produce the result matrix.
      *
      * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
-     * Creates a new matrix; the original matrices are not modified.</p>
+     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
+     * If {@code zipFunction} throws, sequential traversal stops at the failing call; during parallel execution, other callbacks may already
+     * be running when a failure occurs. Creates a new matrix; the original matrices are not modified.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3501,7 +3815,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * @param zipFunction the binary operator to apply to corresponding elements; receives the
      *                    element from this matrix as first argument and the element from
      *                    {@code other} as second argument
-     * @return a new {@code BooleanMatrix} with the results of the element-wise operation
+     * @return a new {@code BooleanMatrix} with the results of the element-wise operation (preserving {@code 0 x N} and {@code N x 0} shapes),
+     *         or the shared {@link #empty()} instance if both matrices are {@code 0 x 0}
      * @throws IllegalArgumentException if {@code other} is {@code null} or its shape differs from this matrix's shape,
      *         or if {@code zipFunction} is {@code null}
      * @throws E if {@code zipFunction} throws while combining corresponding matrix elements
@@ -3557,7 +3872,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * conditional selection, or other three-operand logical expressions.</p>
      *
      * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
-     * Creates a new matrix; the original matrices are not modified.</p>
+     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
+     * If {@code zipFunction} throws, sequential traversal stops at the failing call; during parallel execution, other callbacks may already
+     * be running when a failure occurs. Creates a new matrix; the original matrices are not modified.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3582,7 +3899,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * @param zipFunction the ternary operator to apply to corresponding elements; receives the
      *                    element from this matrix as first argument, the element from {@code other}
      *                    as second argument, and the element from {@code third} as third argument
-     * @return a new {@code BooleanMatrix} with the results of the element-wise operation
+     * @return a new {@code BooleanMatrix} with the results of the element-wise operation (preserving {@code 0 x N} and {@code N x 0} shapes),
+     *         or the shared {@link #empty()} instance if all three matrices are {@code 0 x 0}
      * @throws IllegalArgumentException if {@code other} is {@code null} or its shape differs from this matrix's shape,
      *         if {@code third} is {@code null} or its shape differs from this matrix's shape,
      *         or if {@code zipFunction} is {@code null}
@@ -3675,13 +3993,24 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             return Stream.empty();
         }
 
-        return Stream.of(new ObjIteratorEx<>() {
-            private final int toIndex = diagonalLength;
+        return mainDiagonalStream(a, diagonalLength);
+    }
+
+    /**
+     * Creates a static main-diagonal stream iterator backed directly by {@code backingRows} so the
+     * enclosing {@code BooleanMatrix} is not retained and {@code backingRows} is released on exhaustion.
+     *
+     * @param backingRows the matrix's backing row array
+     * @param diagonalLength the positive diagonal length {@code min(rowCount, columnCount)}
+     * @return a {@code Stream<Boolean>} over the main diagonal
+     */
+    private static Stream<Boolean> mainDiagonalStream(final boolean[][] backingRows, final int diagonalLength) {
+        return Stream.of(new RowsBackedObjIterator<>(backingRows) {
             private int cursor = 0;
 
             @Override
             public boolean hasNext() {
-                return cursor < toIndex;
+                return cursor < diagonalLength;
             }
 
             /**
@@ -3691,11 +4020,17 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
              */
             @Override
             public Boolean next() throws NoSuchElementException {
-                if (cursor >= toIndex) {
+                if (cursor >= diagonalLength) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return a[cursor][cursor++];
+                final Boolean result = rows[cursor][cursor++];
+
+                if (cursor >= diagonalLength) {
+                    rows = null;
+                }
+
+                return result;
             }
 
             @Override
@@ -3704,13 +4039,19 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
                     return;
                 }
 
-                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
+                if (n < diagonalLength - cursor) {
+                    cursor += (int) n;
+                } else {
+                    cursor = diagonalLength;
+                    rows = null;
+                }
             }
 
             @Override
             public long count() {
-                final long remaining = toIndex - cursor;
-                cursor = toIndex;
+                final long remaining = diagonalLength - cursor;
+                cursor = diagonalLength;
+                rows = null;
                 return remaining;
             }
 
@@ -3723,15 +4064,31 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             @SuppressWarnings("unchecked")
             @Override
             public <A> A[] toArray(A[] c) throws NullPointerException, ArrayStoreException {
-                final int len = toIndex - cursor;
+                if (c == null) {
+                    throw new NullPointerException();
+                }
+
+                final int len = diagonalLength - cursor;
+
+                if (len > 0 && !c.getClass().getComponentType().isAssignableFrom(Boolean.class)) {
+                    throw new ArrayStoreException("Cannot store " + Boolean.class.getName() + " in " + c.getClass().getName());
+                }
 
                 if (c.length < len) {
                     c = newDestinationArray(c, len);
                 }
 
-                for (int k = 0; k < len; k++) {
-                    c[k] = (A) (Boolean) a[cursor][cursor];
-                    cursor++;
+                if (len > 0) {
+                    // Boolean is final and component assignability was pre-verified above, so stores cannot fail;
+                    // hoist cursors into locals and commit the exhausted state once after the loop.
+                    final boolean[][] localRows = rows;
+
+                    for (int k = 0, idx = cursor; k < len; k++, idx++) {
+                        c[k] = (A) (Boolean) localRows[idx][idx];
+                    }
+
+                    cursor = diagonalLength;
+                    rows = null;
                 }
 
                 if (c.length > len) {
@@ -3743,11 +4100,18 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
 
             @Override
             public List<Boolean> toList() {
-                final int len = toIndex - cursor;
+                final int len = diagonalLength - cursor;
                 final List<Boolean> list = new ArrayList<>(len);
 
-                while (cursor < toIndex) {
-                    list.add(a[cursor][cursor++]);
+                if (len > 0) {
+                    final boolean[][] localRows = rows;
+
+                    for (int idx = cursor; idx < diagonalLength; idx++) {
+                        list.add(localRows[idx][idx]);
+                    }
+
+                    cursor = diagonalLength;
+                    rows = null;
                 }
 
                 return list;
@@ -3794,13 +4158,25 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             return Stream.empty();
         }
 
-        return Stream.of(new ObjIteratorEx<>() {
-            private final int toIndex = diagonalLength;
+        return antiDiagonalStream(a, columnCount, diagonalLength);
+    }
+
+    /**
+     * Creates a static anti-diagonal stream iterator backed directly by {@code backingRows} so the
+     * enclosing {@code BooleanMatrix} is not retained and {@code backingRows} is released on exhaustion.
+     *
+     * @param backingRows the matrix's backing row array
+     * @param columnCount the matrix's column count
+     * @param diagonalLength the positive diagonal length {@code min(rowCount, columnCount)}
+     * @return a {@code Stream<Boolean>} over the anti-diagonal
+     */
+    private static Stream<Boolean> antiDiagonalStream(final boolean[][] backingRows, final int columnCount, final int diagonalLength) {
+        return Stream.of(new RowsBackedObjIterator<>(backingRows) {
             private int cursor = 0;
 
             @Override
             public boolean hasNext() {
-                return cursor < toIndex;
+                return cursor < diagonalLength;
             }
 
             /**
@@ -3810,12 +4186,17 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
              */
             @Override
             public Boolean next() throws NoSuchElementException {
-                if (cursor >= toIndex) {
+                if (cursor >= diagonalLength) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final Boolean result = a[cursor][columnCount - cursor - 1];
+                final Boolean result = rows[cursor][columnCount - cursor - 1];
                 cursor++;
+
+                if (cursor >= diagonalLength) {
+                    rows = null;
+                }
+
                 return result;
             }
 
@@ -3825,13 +4206,19 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
                     return;
                 }
 
-                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
+                if (n < diagonalLength - cursor) {
+                    cursor += (int) n;
+                } else {
+                    cursor = diagonalLength;
+                    rows = null;
+                }
             }
 
             @Override
             public long count() {
-                final long remaining = toIndex - cursor;
-                cursor = toIndex;
+                final long remaining = diagonalLength - cursor;
+                cursor = diagonalLength;
+                rows = null;
                 return remaining;
             }
 
@@ -3844,15 +4231,31 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             @SuppressWarnings("unchecked")
             @Override
             public <A> A[] toArray(A[] c) throws NullPointerException, ArrayStoreException {
-                final int len = toIndex - cursor;
+                if (c == null) {
+                    throw new NullPointerException();
+                }
+
+                final int len = diagonalLength - cursor;
+
+                if (len > 0 && !c.getClass().getComponentType().isAssignableFrom(Boolean.class)) {
+                    throw new ArrayStoreException("Cannot store " + Boolean.class.getName() + " in " + c.getClass().getName());
+                }
 
                 if (c.length < len) {
                     c = newDestinationArray(c, len);
                 }
 
-                for (int k = 0; k < len; k++) {
-                    c[k] = (A) (Boolean) a[cursor][columnCount - cursor - 1];
-                    cursor++;
+                if (len > 0) {
+                    // Boolean is final and component assignability was pre-verified above, so stores cannot fail;
+                    // hoist cursors into locals and commit the exhausted state once after the loop.
+                    final boolean[][] localRows = rows;
+
+                    for (int k = 0, idx = cursor, col = columnCount - cursor - 1; k < len; k++, idx++, col--) {
+                        c[k] = (A) (Boolean) localRows[idx][col];
+                    }
+
+                    cursor = diagonalLength;
+                    rows = null;
                 }
 
                 if (c.length > len) {
@@ -3864,12 +4267,18 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
 
             @Override
             public List<Boolean> toList() {
-                final int len = toIndex - cursor;
+                final int len = diagonalLength - cursor;
                 final List<Boolean> list = new ArrayList<>(len);
 
-                while (cursor < toIndex) {
-                    list.add(a[cursor][columnCount - cursor - 1]);
-                    cursor++;
+                if (len > 0) {
+                    final boolean[][] localRows = rows;
+
+                    for (int idx = cursor, col = columnCount - cursor - 1; idx < diagonalLength; idx++, col--) {
+                        list.add(localRows[idx][col]);
+                    }
+
+                    cursor = diagonalLength;
+                    rows = null;
                 }
 
                 return list;
@@ -3947,7 +4356,21 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             return Stream.empty();
         }
 
-        return Stream.of(new ObjIteratorEx<>() {
+        return rowMajorStream(a, columnCount, fromRowIndex, toRowIndex);
+    }
+
+    /**
+     * Creates a static row-major stream iterator backed directly by {@code backingRows} so the
+     * enclosing {@code BooleanMatrix} is not retained and {@code backingRows} is released on exhaustion.
+     *
+     * @param backingRows the matrix's backing row array
+     * @param columnCount the positive column count
+     * @param fromRowIndex the starting row index (inclusive)
+     * @param toRowIndex the ending row index (exclusive, strictly greater than {@code fromRowIndex})
+     * @return a {@code Stream<Boolean>} in row-major order over the selected rows
+     */
+    private static Stream<Boolean> rowMajorStream(final boolean[][] backingRows, final int columnCount, final int fromRowIndex, final int toRowIndex) {
+        return Stream.of(new RowsBackedObjIterator<>(backingRows) {
             private int i = fromRowIndex;
             private int j = 0;
 
@@ -3967,11 +4390,15 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final boolean result = a[i][j++];
+                final boolean result = rows[i][j++];
 
                 if (j >= columnCount) {
                     i++;
                     j = 0;
+
+                    if (i >= toRowIndex) {
+                        rows = null;
+                    }
                 }
 
                 return result;
@@ -3986,9 +4413,11 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
                 if (n >= (long) (toRowIndex - i) * columnCount - j) {
                     i = toRowIndex;
                     j = 0;
+                    rows = null;
                 } else {
-                    i += (int) ((n + j) / columnCount);
-                    j = (int) ((n + j) % columnCount);
+                    final long offset = n + j;
+                    i += (int) (offset / columnCount);
+                    j = (int) (offset % columnCount);
                 }
             }
 
@@ -3997,6 +4426,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
                 final long remaining = (long) (toRowIndex - i) * columnCount - j;
                 i = toRowIndex;
                 j = 0;
+                rows = null;
                 return remaining;
             }
 
@@ -4013,23 +4443,41 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             public <A> A[] toArray(A[] c) throws IllegalStateException, NullPointerException, ArrayStoreException {
                 final int len = toArrayLength((long) (toRowIndex - i) * columnCount - j);
 
+                // State before argument, as the throws clause orders them: a too-large remainder throws
+                // IllegalStateException even for a null array.
+                if (c == null) {
+                    throw new NullPointerException();
+                }
+
+                if (len > 0 && !c.getClass().getComponentType().isAssignableFrom(Boolean.class)) {
+                    throw new ArrayStoreException("Cannot store " + Boolean.class.getName() + " in " + c.getClass().getName());
+                }
+
                 if (c.length < len) {
                     c = newDestinationArray(c, len);
                 }
 
-                int k = 0;
+                if (len > 0) {
+                    // Boolean is final and component assignability was pre-verified above, so stores cannot fail;
+                    // hoist cursors into locals and commit the exhausted state once after the loop.
+                    final boolean[][] localRows = rows;
+                    int rowIdx = i;
+                    int colIdx = j;
+                    int k = 0;
 
-                while (k < len) {
-                    final boolean[] row = a[i];
+                    while (rowIdx < toRowIndex) {
+                        final boolean[] row = localRows[rowIdx++];
 
-                    while (j < columnCount) {
-                        c[k] = (A) (Boolean) row[j];
-                        k++;
-                        j++;
+                        for (; colIdx < columnCount; colIdx++) {
+                            c[k++] = (A) (Boolean) row[colIdx];
+                        }
+
+                        colIdx = 0;
                     }
 
-                    i++;
+                    i = toRowIndex;
                     j = 0;
+                    rows = null;
                 }
 
                 if (c.length > len) {
@@ -4050,15 +4498,24 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
                 final int len = toArrayLength((long) (toRowIndex - i) * columnCount - j);
                 final List<Boolean> list = new ArrayList<>(len);
 
-                while (i < toRowIndex) {
-                    final boolean[] row = a[i];
+                if (len > 0) {
+                    final boolean[][] localRows = rows;
+                    int rowIdx = i;
+                    int colIdx = j;
 
-                    while (j < columnCount) {
-                        list.add(row[j++]);
+                    while (rowIdx < toRowIndex) {
+                        final boolean[] row = localRows[rowIdx++];
+
+                        for (; colIdx < columnCount; colIdx++) {
+                            list.add(row[colIdx]);
+                        }
+
+                        colIdx = 0;
                     }
 
-                    i++;
+                    i = toRowIndex;
                     j = 0;
+                    rows = null;
                 }
 
                 return list;
@@ -4080,9 +4537,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * BooleanMatrix matrix = BooleanMatrix.wrap(new boolean[][] {{true, false}, {false, true}});
-     * matrix.columnMajorStream().toList();                // returns [true, false, false, true] (column-major)
-     * matrix.columnMajorStream().filter(b -> b).count();  // returns 2
+     * BooleanMatrix matrix = BooleanMatrix.wrap(new boolean[][] {{true, false, true}, {true, true, false}});
+     * matrix.columnMajorStream().toList();                // returns [true, true, false, true, true, false] (column-major)
+     * matrix.columnMajorStream().filter(b -> b).count();  // returns 4
      * matrix.columnMajorStream().findFirst().get();       // returns true
      *
      * BooleanMatrix.empty().columnMajorStream().count();   // returns 0 (empty stream)
@@ -4135,7 +4592,21 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             return Stream.empty();
         }
 
-        return Stream.of(new ObjIteratorEx<>() {
+        return columnMajorStream(a, rowCount, fromColumnIndex, toColumnIndex);
+    }
+
+    /**
+     * Creates a static column-major stream iterator backed directly by {@code backingRows} so the
+     * enclosing {@code BooleanMatrix} is not retained and {@code backingRows} is released on exhaustion.
+     *
+     * @param backingRows the matrix's backing row array
+     * @param rowCount the positive row count
+     * @param fromColumnIndex the starting column index (inclusive)
+     * @param toColumnIndex the ending column index (exclusive, strictly greater than {@code fromColumnIndex})
+     * @return a {@code Stream<Boolean>} in column-major order over the selected columns
+     */
+    private static Stream<Boolean> columnMajorStream(final boolean[][] backingRows, final int rowCount, final int fromColumnIndex, final int toColumnIndex) {
+        return Stream.of(new RowsBackedObjIterator<>(backingRows) {
             private int i = 0;
             private int j = fromColumnIndex;
 
@@ -4155,11 +4626,15 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final boolean result = a[i++][j];
+                final boolean result = rows[i++][j];
 
                 if (i >= rowCount) {
                     i = 0;
                     j++;
+
+                    if (j >= toColumnIndex) {
+                        rows = null;
+                    }
                 }
 
                 return result;
@@ -4171,13 +4646,14 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
                     return;
                 }
 
-                if (n >= (long) (toColumnIndex - j) * BooleanMatrix.this.rowCount - i) {
+                if (n >= (long) (toColumnIndex - j) * rowCount - i) {
                     i = 0;
                     j = toColumnIndex;
+                    rows = null;
                 } else {
                     final long offset = n + i;
-                    i = (int) (offset % BooleanMatrix.this.rowCount);
-                    j += (int) (offset / BooleanMatrix.this.rowCount);
+                    i = (int) (offset % rowCount);
+                    j += (int) (offset / rowCount);
                 }
             }
 
@@ -4186,6 +4662,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
                 final long remaining = (long) (toColumnIndex - j) * rowCount - i;
                 i = 0;
                 j = toColumnIndex;
+                rows = null;
                 return remaining;
             }
 
@@ -4202,21 +4679,72 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             public <A> A[] toArray(A[] c) throws IllegalStateException, NullPointerException, ArrayStoreException {
                 final int len = toArrayLength((long) (toColumnIndex - j) * rowCount - i);
 
+                // State before argument, as the throws clause orders them: a too-large remainder throws
+                // IllegalStateException even for a null array.
+                if (c == null) {
+                    throw new NullPointerException();
+                }
+
+                if (len > 0 && !c.getClass().getComponentType().isAssignableFrom(Boolean.class)) {
+                    throw new ArrayStoreException("Cannot store " + Boolean.class.getName() + " in " + c.getClass().getName());
+                }
+
                 if (c.length < len) {
                     c = newDestinationArray(c, len);
                 }
 
-                int k = 0;
+                if (len > 0) {
+                    // Boolean is final and component assignability was pre-verified above, so stores cannot fail;
+                    // hoist cursors into locals and commit the exhausted state once after the loop.
+                    final boolean[][] localRows = rows;
+                    int rowIdx = i;
+                    int colIdx = j;
+                    int k = 0;
 
-                while (k < len) {
-                    while (i < rowCount) {
-                        c[k] = (A) (Boolean) a[i][j];
-                        k++;
-                        i++;
+                    if (rowIdx > 0) {
+                        for (; rowIdx < rowCount; rowIdx++) {
+                            c[k++] = (A) (Boolean) localRows[rowIdx][colIdx];
+                        }
+
+                        colIdx++;
+                    }
+
+                    final int fullCols = toColumnIndex - colIdx;
+
+                    if (shouldTileTranspose(rowCount, fullCols)) {
+                        // Cache-blocked 32x32 tiling reads source rows sequentially within each tile while
+                        // scattering into column-major slots of `c`, avoiding strided cache misses.
+                        for (int jj = 0; jj < fullCols;) {
+                            final int jEnd = fullCols - jj > TRANSPOSE_TILE_SIZE ? jj + TRANSPOSE_TILE_SIZE : fullCols;
+
+                            for (int ii = 0; ii < rowCount;) {
+                                final int iEnd = rowCount - ii > TRANSPOSE_TILE_SIZE ? ii + TRANSPOSE_TILE_SIZE : rowCount;
+
+                                for (int r = ii; r < iEnd; r++) {
+                                    final boolean[] srcRow = localRows[r];
+                                    int dst = k + jj * rowCount + r;
+
+                                    for (int col = jj; col < jEnd; col++, dst += rowCount) {
+                                        c[dst] = (A) (Boolean) srcRow[colIdx + col];
+                                    }
+                                }
+
+                                ii = iEnd;
+                            }
+
+                            jj = jEnd;
+                        }
+                    } else {
+                        for (; colIdx < toColumnIndex; colIdx++) {
+                            for (int r = 0; r < rowCount; r++) {
+                                c[k++] = (A) (Boolean) localRows[r][colIdx];
+                            }
+                        }
                     }
 
                     i = 0;
-                    j++;
+                    j = toColumnIndex;
+                    rows = null;
                 }
 
                 if (c.length > len) {
@@ -4237,13 +4765,23 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
                 final int len = toArrayLength((long) (toColumnIndex - j) * rowCount - i);
                 final List<Boolean> list = new ArrayList<>(len);
 
-                while (j < toColumnIndex) {
-                    while (i < rowCount) {
-                        list.add(a[i++][j]);
+                if (len > 0) {
+                    final boolean[][] localRows = rows;
+                    int rowIdx = i;
+                    int colIdx = j;
+
+                    while (colIdx < toColumnIndex) {
+                        for (; rowIdx < rowCount; rowIdx++) {
+                            list.add(localRows[rowIdx][colIdx]);
+                        }
+
+                        rowIdx = 0;
+                        colIdx++;
                     }
 
                     i = 0;
-                    j++;
+                    j = toColumnIndex;
+                    rows = null;
                 }
 
                 return list;
@@ -4341,13 +4879,29 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             return Stream.empty();
         }
 
-        return Stream.of(new ObjIteratorEx<>() {
-            private final int toIndex = toRowIndex;
+        if (columnCount == 0) {
+            return emptyStreams(toRowIndex - fromRowIndex);
+        }
+
+        return rowStreams(a, fromRowIndex, toRowIndex);
+    }
+
+    /**
+     * Creates a static row-streams iterator backed directly by {@code backingRows} so the enclosing
+     * {@code BooleanMatrix} is not retained and {@code backingRows} is released on exhaustion.
+     *
+     * @param backingRows the matrix's backing row array
+     * @param fromRowIndex the starting row index (inclusive)
+     * @param toRowIndex the ending row index (exclusive, strictly greater than {@code fromRowIndex})
+     * @return a {@code Stream<Stream<Boolean>>} yielding one stream per selected row
+     */
+    private static Stream<Stream<Boolean>> rowStreams(final boolean[][] backingRows, final int fromRowIndex, final int toRowIndex) {
+        return Stream.of(new RowsBackedObjIterator<>(backingRows) {
             private int cursor = fromRowIndex;
 
             @Override
             public boolean hasNext() {
-                return cursor < toIndex;
+                return cursor < toRowIndex;
             }
 
             /**
@@ -4357,11 +4911,17 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
              */
             @Override
             public Stream<Boolean> next() throws NoSuchElementException {
-                if (cursor >= toIndex) {
+                if (cursor >= toRowIndex) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return Stream.of(a[cursor++]);
+                final Stream<Boolean> result = Stream.of(rows[cursor++]);
+
+                if (cursor >= toRowIndex) {
+                    rows = null;
+                }
+
+                return result;
             }
 
             @Override
@@ -4370,13 +4930,19 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
                     return;
                 }
 
-                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
+                if (n < toRowIndex - cursor) {
+                    cursor += (int) n;
+                } else {
+                    cursor = toRowIndex;
+                    rows = null;
+                }
             }
 
             @Override
             public long count() {
-                final long remaining = toIndex - cursor;
-                cursor = toIndex;
+                final long remaining = toRowIndex - cursor;
+                cursor = toRowIndex;
+                rows = null;
                 return remaining;
             }
 
@@ -4389,15 +4955,18 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             @SuppressWarnings("unchecked")
             @Override
             public <A> A[] toArray(A[] c) throws NullPointerException, ArrayStoreException {
-                final int len = toIndex - cursor;
+                final int len = toRowIndex - cursor;
+                c = prepareStreamArray(c, len, Stream.class, () -> Stream.of(rows[cursor]));
 
-                if (c.length < len) {
-                    c = newDestinationArray(c, len);
-                }
+                if (len > 0) {
+                    final boolean[][] localRows = rows;
 
-                for (int k = 0; k < len; k++) {
-                    c[k] = (A) Stream.of(a[cursor]);
-                    cursor++;
+                    for (int k = 0; k < len; k++) {
+                        c[k] = (A) Stream.of(localRows[cursor]);
+                        cursor++;
+                    }
+
+                    rows = null;
                 }
 
                 if (c.length > len) {
@@ -4409,11 +4978,18 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
 
             @Override
             public List<Stream<Boolean>> toList() {
-                final int len = toIndex - cursor;
+                final int len = toRowIndex - cursor;
                 final List<Stream<Boolean>> list = new ArrayList<>(len);
 
-                while (cursor < toIndex) {
-                    list.add(Stream.of(a[cursor++]));
+                if (len > 0) {
+                    final boolean[][] localRows = rows;
+
+                    for (int idx = cursor; idx < toRowIndex; idx++) {
+                        list.add(Stream.of(localRows[idx]));
+                    }
+
+                    cursor = toRowIndex;
+                    rows = null;
                 }
 
                 return list;
@@ -4505,13 +5081,31 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             return Stream.empty();
         }
 
-        return Stream.of(new ObjIteratorEx<>() {
-            private final int toIndex = toColumnIndex;
+        if (rowCount == 0) {
+            return emptyStreams(toColumnIndex - fromColumnIndex);
+        }
+
+        return columnStreams(a, rowCount, fromColumnIndex, toColumnIndex);
+    }
+
+    /**
+     * Creates a static column-streams iterator backed directly by {@code backingRows} so the enclosing
+     * {@code BooleanMatrix} is not retained and {@code backingRows} is released on exhaustion.
+     *
+     * @param backingRows the matrix's backing row array
+     * @param rowCount the positive row count
+     * @param fromColumnIndex the starting column index (inclusive)
+     * @param toColumnIndex the ending column index (exclusive, strictly greater than {@code fromColumnIndex})
+     * @return a {@code Stream<Stream<Boolean>>} yielding one stream per selected column
+     */
+    private static Stream<Stream<Boolean>> columnStreams(final boolean[][] backingRows, final int rowCount, final int fromColumnIndex,
+            final int toColumnIndex) {
+        return Stream.of(new RowsBackedObjIterator<>(backingRows) {
             private int cursor = fromColumnIndex;
 
             @Override
             public boolean hasNext() {
-                return cursor < toIndex;
+                return cursor < toColumnIndex;
             }
 
             /**
@@ -4521,11 +5115,17 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
              */
             @Override
             public Stream<Boolean> next() throws NoSuchElementException {
-                if (cursor >= toIndex) {
+                if (cursor >= toColumnIndex) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return columnStream(cursor++);
+                final Stream<Boolean> result = columnStream(rows, rowCount, cursor++);
+
+                if (cursor >= toColumnIndex) {
+                    rows = null;
+                }
+
+                return result;
             }
 
             @Override
@@ -4534,13 +5134,19 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
                     return;
                 }
 
-                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
+                if (n < toColumnIndex - cursor) {
+                    cursor += (int) n;
+                } else {
+                    cursor = toColumnIndex;
+                    rows = null;
+                }
             }
 
             @Override
             public long count() {
-                final long remaining = toIndex - cursor;
-                cursor = toIndex;
+                final long remaining = toColumnIndex - cursor;
+                cursor = toColumnIndex;
+                rows = null;
                 return remaining;
             }
 
@@ -4553,14 +5159,237 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             @SuppressWarnings("unchecked")
             @Override
             public <A> A[] toArray(A[] c) throws NullPointerException, ArrayStoreException {
-                final int len = toIndex - cursor;
+                final int len = toColumnIndex - cursor;
+                c = prepareStreamArray(c, len, Stream.class, () -> columnStream(rows, rowCount, cursor));
+
+                if (len > 0) {
+                    final boolean[][] localRows = rows;
+
+                    for (int k = 0; k < len; k++) {
+                        c[k] = (A) columnStream(localRows, rowCount, cursor);
+                        cursor++;
+                    }
+
+                    rows = null;
+                }
+
+                if (c.length > len) {
+                    c[len] = null;
+                }
+
+                return c;
+            }
+
+            @Override
+            public List<Stream<Boolean>> toList() {
+                final int len = toColumnIndex - cursor;
+                final List<Stream<Boolean>> list = new ArrayList<>(len);
+
+                if (len > 0) {
+                    final boolean[][] localRows = rows;
+
+                    for (int idx = cursor; idx < toColumnIndex; idx++) {
+                        list.add(columnStream(localRows, rowCount, idx));
+                    }
+
+                    cursor = toColumnIndex;
+                    rows = null;
+                }
+
+                return list;
+            }
+        });
+    }
+
+    /**
+     * Creates a static single-column stream iterator backed directly by {@code backingRows}, hoisted
+     * out of {@link #columnStreams(int, int)} to avoid retaining the outer iterator or enclosing matrix
+     * and to release {@code backingRows} on exhaustion.
+     *
+     * @param backingRows the matrix's backing row array
+     * @param rowCount the row count
+     * @param columnIndex the column index to stream
+     * @return a {@code Stream<Boolean>} over the specified column
+     */
+    private static Stream<Boolean> columnStream(final boolean[][] backingRows, final int rowCount, final int columnIndex) {
+        if (rowCount == 0) {
+            return Stream.empty();
+        }
+
+        return Stream.of(new RowsBackedObjIterator<>(backingRows) {
+            private int cursor = 0;
+
+            @Override
+            public boolean hasNext() {
+                return cursor < rowCount;
+            }
+
+            /**
+             * {@inheritDoc}
+             *
+             * @throws NoSuchElementException if no elements remain in this iterator
+             */
+            @Override
+            public Boolean next() throws NoSuchElementException {
+                if (cursor >= rowCount) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                final Boolean result = rows[cursor++][columnIndex];
+
+                if (cursor >= rowCount) {
+                    rows = null;
+                }
+
+                return result;
+            }
+
+            @Override
+            public void advance(final long n) {
+                if (n <= 0) {
+                    return;
+                }
+
+                if (n < rowCount - cursor) {
+                    cursor += (int) n;
+                } else {
+                    cursor = rowCount;
+                    rows = null;
+                }
+            }
+
+            @Override
+            public long count() {
+                final long remaining = rowCount - cursor;
+                cursor = rowCount;
+                rows = null;
+                return remaining;
+            }
+
+            /**
+             * {@inheritDoc}
+             *
+             * @throws NullPointerException if {@code c} is {@code null}; no elements are consumed
+             * @throws ArrayStoreException if a value cannot be stored in {@code c}; that value remains unconsumed
+             */
+            @SuppressWarnings("unchecked")
+            @Override
+            public <A> A[] toArray(A[] c) throws NullPointerException, ArrayStoreException {
+                if (c == null) {
+                    throw new NullPointerException();
+                }
+
+                final int len = rowCount - cursor;
+
+                if (len > 0 && !c.getClass().getComponentType().isAssignableFrom(Boolean.class)) {
+                    throw new ArrayStoreException("Cannot store " + Boolean.class.getName() + " in " + c.getClass().getName());
+                }
 
                 if (c.length < len) {
                     c = newDestinationArray(c, len);
                 }
 
+                if (len > 0) {
+                    // Boolean is final and component assignability was pre-verified above, so stores cannot fail;
+                    // hoist cursors into locals and commit the exhausted state once after the loop.
+                    final boolean[][] localRows = rows;
+
+                    for (int k = 0, idx = cursor; k < len; k++, idx++) {
+                        c[k] = (A) (Boolean) localRows[idx][columnIndex];
+                    }
+
+                    cursor = rowCount;
+                    rows = null;
+                }
+
+                if (c.length > len) {
+                    c[len] = null;
+                }
+
+                return c;
+            }
+
+            @Override
+            public List<Boolean> toList() {
+                final int len = rowCount - cursor;
+                final List<Boolean> list = new ArrayList<>(len);
+
+                if (len > 0) {
+                    final boolean[][] localRows = rows;
+
+                    for (int idx = cursor; idx < rowCount; idx++) {
+                        list.add(localRows[idx][columnIndex]);
+                    }
+
+                    cursor = rowCount;
+                    rows = null;
+                }
+
+                return list;
+            }
+        });
+    }
+
+    /**
+     * Yields {@code count} empty inner streams without retaining any matrix backing array.
+     *
+     * @param count the positive number of empty streams to yield
+     * @return a {@code Stream<Stream<Boolean>>} producing {@code count} empty streams
+     */
+    private static Stream<Stream<Boolean>> emptyStreams(final int count) {
+        return Stream.of(new ObjIteratorEx<>() {
+            private int cursor = 0;
+
+            @Override
+            public boolean hasNext() {
+                return cursor < count;
+            }
+
+            /**
+             * {@inheritDoc}
+             *
+             * @throws NoSuchElementException if no elements remain in this iterator
+             */
+            @Override
+            public Stream<Boolean> next() throws NoSuchElementException {
+                if (cursor >= count) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                cursor++;
+                return Stream.empty();
+            }
+
+            @Override
+            public void advance(final long n) {
+                if (n <= 0) {
+                    return;
+                }
+
+                cursor = n < count - cursor ? cursor + (int) n : count;
+            }
+
+            @Override
+            public long count() {
+                final long remaining = count - cursor;
+                cursor = count;
+                return remaining;
+            }
+
+            /**
+             * {@inheritDoc}
+             *
+             * @throws NullPointerException if {@code c} is {@code null}; no elements are consumed
+             * @throws ArrayStoreException if a value cannot be stored in {@code c}; that value remains unconsumed
+             */
+            @SuppressWarnings("unchecked")
+            @Override
+            public <A> A[] toArray(A[] c) throws NullPointerException, ArrayStoreException {
+                final int len = count - cursor;
+                c = prepareStreamArray(c, len, Stream.class, Stream::empty);
+
                 for (int k = 0; k < len; k++) {
-                    c[k] = (A) columnStream(cursor);
+                    c[k] = (A) Stream.empty();
                     cursor++;
                 }
 
@@ -4573,99 +5402,15 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
 
             @Override
             public List<Stream<Boolean>> toList() {
-                final int len = toIndex - cursor;
+                final int len = count - cursor;
                 final List<Stream<Boolean>> list = new ArrayList<>(len);
 
-                while (cursor < toIndex) {
-                    list.add(columnStream(cursor++));
+                for (int k = 0; k < len; k++) {
+                    list.add(Stream.empty());
                 }
 
+                cursor = count;
                 return list;
-            }
-
-            private Stream<Boolean> columnStream(final int columnIndex) {
-                if (rowCount == 0) {
-                    return Stream.empty();
-                }
-
-                return Stream.of(new ObjIteratorEx<>() {
-                    private final int toIndex2 = rowCount;
-                    private int cursor2 = 0;
-
-                    @Override
-                    public boolean hasNext() {
-                        return cursor2 < toIndex2;
-                    }
-
-                    /**
-                     * {@inheritDoc}
-                     *
-                     * @throws NoSuchElementException if no elements remain in this iterator
-                     */
-                    @Override
-                    public Boolean next() throws NoSuchElementException {
-                        if (cursor2 >= toIndex2) {
-                            throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                        }
-
-                        return a[cursor2++][columnIndex];
-                    }
-
-                    @Override
-                    public void advance(final long n) {
-                        if (n <= 0) {
-                            return;
-                        }
-
-                        cursor2 = n < toIndex2 - cursor2 ? cursor2 + (int) n : toIndex2;
-                    }
-
-                    @Override
-                    public long count() {
-                        final long remaining = toIndex2 - cursor2;
-                        cursor2 = toIndex2;
-                        return remaining;
-                    }
-
-                    /**
-                     * {@inheritDoc}
-                     *
-                     * @throws NullPointerException if {@code c} is {@code null}; no elements are consumed
-                     * @throws ArrayStoreException if a value cannot be stored in {@code c}; that value remains unconsumed
-                     */
-                    @SuppressWarnings("unchecked")
-                    @Override
-                    public <A> A[] toArray(A[] c) throws NullPointerException, ArrayStoreException {
-                        final int len = toIndex2 - cursor2;
-
-                        if (c.length < len) {
-                            c = newDestinationArray(c, len);
-                        }
-
-                        for (int k = 0; k < len; k++) {
-                            c[k] = (A) (Boolean) a[cursor2][columnIndex];
-                            cursor2++;
-                        }
-
-                        if (c.length > len) {
-                            c[len] = null;
-                        }
-
-                        return c;
-                    }
-
-                    @Override
-                    public List<Boolean> toList() {
-                        final int len = toIndex2 - cursor2;
-                        final List<Boolean> list = new ArrayList<>(len);
-
-                        while (cursor2 < toIndex2) {
-                            list.add(a[cursor2++][columnIndex]);
-                        }
-
-                        return list;
-                    }
-                });
             }
         });
     }
@@ -4875,6 +5620,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             return 961 + columnCount;
         }
 
+        if (columnCount == 0 && rowCount > 0) {
+            return emptyRowsHashCode(rowCount);
+        }
+
         int result = 1;
 
         for (final boolean[] row : a) {
@@ -4989,6 +5738,23 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             return sb.toString();
         } finally {
             Objectory.recycle(sb);
+        }
+    }
+
+    /**
+     * Base class for this class's stream iterators. The backing rows are passed to the constructor rather than captured by
+     * an anonymous subclass: javac keeps every captured local in a hidden final field, so an iterator that read
+     * {@code backingRows} directly (even only to initialize {@code rows}) kept the whole backing array reachable after it
+     * cleared {@code rows} on exhaustion. A superclass constructor argument is not captured.
+     *
+     * @param <T> the element type
+     */
+    private abstract static class RowsBackedObjIterator<T> extends ObjIteratorEx<T> {
+        /** The backing rows, or {@code null} once the iterator no longer needs them. */
+        boolean[][] rows;
+
+        RowsBackedObjIterator(final boolean[][] rows) {
+            this.rows = rows;
         }
     }
 }

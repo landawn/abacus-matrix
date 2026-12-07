@@ -36,7 +36,9 @@ package com.landawn.abacus.matrix;
  * <p>Because the setting is stored in a {@link ThreadLocal}, changing it on one thread does not affect
  * other threads. {@link #FORCE_OFF} is the default value for every thread, so automatic operations are
  * sequential and their callbacks run deterministically unless a caller opts in to {@link #AUTO} or
- * {@link #FORCE_ON}.</p>
+ * {@link #FORCE_ON}. On pooled or otherwise reused threads, prefer
+ * {@link Matrices#runWithParallelMode(ParallelMode, com.landawn.abacus.util.Throwables.Runnable)}
+ * so a modified parallel mode does not leak to subsequent tasks executed on the same thread.</p>
  *
  * @see Matrices#setParallelMode(ParallelMode)
  * @see Matrices#getParallelMode()
