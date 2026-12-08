@@ -28,6 +28,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntFunction;
+import java.util.function.IntPredicate;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.logging.Logger;
@@ -353,6 +354,41 @@ public final class Matrices {
         }
 
         return result;
+    }
+
+    /**
+     * Chooses the execution mode for an exact outer product (inner dimension 1), whose work is its non-zero left values
+     * times its result columns: a row of zero left values only gets a new zero row, which the sequential loop allocates
+     * faster than the parallel scheduler. Only {@link ParallelMode#AUTO} looks at the left values; the other modes, and a
+     * JVM without parallel streams, decide without them, so that a sequential product that overflows in its first row is
+     * not delayed by a pass over every row (counting all of a {@code 2000000 x 1} byte column took 2.6-2.9 ms where the
+     * product failed in 0.2-0.3). Even AUTO counts only a sample: the leading rows, enough to reach the parallel threshold
+     * four times over (at least 1,024 of them), stopping as soon as it is reached, and otherwise extrapolating the sample
+     * to every row. A column whose non-zero values all come after the sample may therefore run sequentially.
+     *
+     * @param m the left matrix, of one column
+     * @param resultColumnCount the number of result columns; positive
+     * @param isNonZeroLeft whether the left value of a row is not zero
+     * @return {@code true} if the product should use the parallel path
+     */
+    static boolean shouldRunOuterProductInParallel(final AbstractMatrix<?, ?, ?, ?, ?> m, final int resultColumnCount,
+            final IntPredicate isNonZeroLeft) {
+        if (!IS_PARALLEL_STREAM_SUPPORTED || getParallelMode() != ParallelMode.AUTO) {
+            return shouldRunInParallel(m, 0);
+        }
+
+        // AUTO runs in parallel once the work reaches MIN_COUNT_FOR_PARALLEL, that is once this many left values are non-zero.
+        final int needed = (MIN_COUNT_FOR_PARALLEL - 1) / resultColumnCount + 1;
+        final int sampleRows = Math.min(m.rowCount, Math.max(1024, 4 * needed));
+        int count = 0;
+
+        for (int i = 0; i < sampleRows; i++) {
+            if (isNonZeroLeft.test(i) && ++count >= needed) {
+                return true;
+            }
+        }
+
+        return (long) count * m.rowCount / sampleRows >= needed;
     }
 
     /**

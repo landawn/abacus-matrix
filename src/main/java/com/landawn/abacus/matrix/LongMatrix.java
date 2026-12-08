@@ -4874,7 +4874,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
         final long[] lo = scratch.lo;
         final long[] hi = scratch.hi;
         final int[] carry = scratch.carry;
-        long[] resultRow = null;
+        long[] dstRow = null;
 
         // Stop between chunks once another worker has failed, before computing or allocating more of this band.
         for (int from = fromColumnIndex, width; from < toColumnIndex && !failed.get(); from += width) {
@@ -4893,12 +4893,17 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
                 }
             }
 
-            if (resultRow == null) {
-                resultRow = fromColumnIndex == 0 && toColumnIndex == resultColumnCount ? (result[rowIndex] = new long[resultColumnCount])
-                        : sharedResultRow(result, rowIndex, resultColumnCount);
+            if (dstRow == null) {
+                // Allocate the row only while no worker has failed: one may have failed while this chunk was computed,
+                // or while this band waited for the row's lock.
+                dstRow = resultRow(result, rowIndex, resultColumnCount, fromColumnIndex == 0 && toColumnIndex == resultColumnCount, failed);
+
+                if (dstRow == null) {
+                    return;
+                }
             }
 
-            System.arraycopy(lo, 0, resultRow, from, width);
+            System.arraycopy(lo, 0, dstRow, from, width);
         }
     }
 
@@ -4944,7 +4949,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
         for (int i = fromRowIndex; i < toRowIndex; i++) {
             final long[] row = left[i];
             final long[] otherRow = right[i];
-            final long[] dstRow = wholeRows ? (result[i] = new long[columnCount]) : sharedResultRow(result, i, columnCount);
+            final long[] dstRow = resultRow(result, i, columnCount, wholeRows, null);
 
             if (subtract) {
                 for (int j = fromColumnIndex; j < toColumnIndex; j++) {
@@ -4959,16 +4964,31 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns row {@code i} of the result of a parallel exact product, sum or difference for a task covering only part
-     * of the row, allocating it on first use. The bands of one row share it, so the first band to need it allocates it
-     * under a lock; a task covering the whole row is its only writer and allocates it without one.
+     * Returns row {@code i} of the result of a parallel exact product, sum or difference, allocating it on first use, or
+     * {@code null} once {@code failed} is set, so that a band of a failed product allocates and writes nothing more. A
+     * task covering the whole row is its only writer and allocates it without a lock; the bands of a shared row allocate
+     * it under one, and check {@code failed} again under it, since a band may have waited for the lock while another
+     * worker failed.
      *
      * @param result the result rows, {@code null} until allocated
      * @param i the row index
      * @param resultColumnCount the number of result columns
-     * @return row {@code i}
+     * @param wholeRow whether the calling task covers the whole row
+     * @param failed set once a worker has failed, or {@code null} for a task that never stops early
+     * @return row {@code i}, or {@code null} if {@code failed} is set
      */
-    private static long[] sharedResultRow(final long[][] result, final int i, final int resultColumnCount) {
+    private static long[] resultRow(final long[][] result, final int i, final int resultColumnCount, final boolean wholeRow,
+            final java.util.concurrent.atomic.AtomicBoolean failed) {
+        if (failed != null && failed.get()) {
+            return null;
+        }
+
+        if (wholeRow) {
+            final long[] row = new long[resultColumnCount];
+            result[i] = row;
+            return row;
+        }
+
         // Most calls find the row allocated, so they skip the lock: a row read without it is the published one or null,
         // and its zeroed elements are visible either way (default values are visible to every thread).
         final long[] allocated = result[i];
@@ -4978,6 +4998,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
         }
 
         synchronized (result) {
+            if (failed != null && failed.get()) {
+                return null;
+            }
+
             long[] row = result[i];
 
             if (row == null) {

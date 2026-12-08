@@ -4356,14 +4356,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         }
 
         if (firstNonZero == innerCount) {
-            // A row of zero left values has a zero result row, as a new row already is: clearing, checking and writing it
-            // chunk by chunk made a parallel product with many such rows slower than the sequential one.
-            if (fromColumnIndex == 0 && toColumnIndex == resultColumnCount) {
-                result[rowIndex] = new char[resultColumnCount];
-            } else {
-                sharedResultRow(result, rowIndex, resultColumnCount);
-            }
-
+            // A row of zero left values has a zero result row, as a new row already is (unless a worker has failed, when it
+            // gets none): clearing, checking and writing it chunk by chunk made a parallel product with many such rows
+            // slower than the sequential one.
+            resultRow(result, rowIndex, resultColumnCount, fromColumnIndex == 0 && toColumnIndex == resultColumnCount, failed);
             return;
         }
 
@@ -4372,7 +4368,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             width = Math.min(accChunk.length, toColumnIndex - from);
             java.util.Arrays.fill(accChunk, 0, width, 0L);
 
-            for (int k = 0; k < innerCount; k++) {
+            // The left values before firstNonZero are zero and add nothing.
+            for (int k = firstNonZero; k < innerCount; k++) {
                 final long aik = leftRow[k];
 
                 if (aik == 0L) {
@@ -4396,8 +4393,13 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             }
 
             if (dstRow == null) {
-                dstRow = fromColumnIndex == 0 && toColumnIndex == resultColumnCount ? (result[rowIndex] = new char[resultColumnCount])
-                        : sharedResultRow(result, rowIndex, resultColumnCount);
+                // Allocate the row only while no worker has failed: one may have failed while this chunk was computed,
+                // or while this band waited for the row's lock.
+                dstRow = resultRow(result, rowIndex, resultColumnCount, fromColumnIndex == 0 && toColumnIndex == resultColumnCount, failed);
+
+                if (dstRow == null) {
+                    return;
+                }
             }
 
             for (int b = 0; b < width; b++) {
@@ -4430,7 +4432,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         for (int i = fromRowIndex; i < toRowIndex; i++) {
             final char[] row = left[i];
             final char[] otherRow = right[i];
-            final char[] dstRow = wholeRows ? (result[i] = new char[columnCount]) : sharedResultRow(result, i, columnCount);
+            final char[] dstRow = resultRow(result, i, columnCount, wholeRows, null);
 
             if (subtract) {
                 for (int j = fromColumnIndex; j < toColumnIndex; j++) {
@@ -4457,16 +4459,31 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns row {@code i} of the result of a parallel exact product, sum or difference for a task covering only part
-     * of the row, allocating it on first use. The bands of one row share it, so the first band to need it allocates it
-     * under a lock; a task covering the whole row is its only writer and allocates it without one.
+     * Returns row {@code i} of the result of a parallel exact product, sum or difference, allocating it on first use, or
+     * {@code null} once {@code failed} is set, so that a band of a failed product allocates and writes nothing more. A
+     * task covering the whole row is its only writer and allocates it without a lock; the bands of a shared row allocate
+     * it under one, and check {@code failed} again under it, since a band may have waited for the lock while another
+     * worker failed.
      *
      * @param result the result rows, {@code null} until allocated
      * @param i the row index
      * @param resultColumnCount the number of result columns
-     * @return row {@code i}
+     * @param wholeRow whether the calling task covers the whole row
+     * @param failed set once a worker has failed, or {@code null} for a task that never stops early
+     * @return row {@code i}, or {@code null} if {@code failed} is set
      */
-    private static char[] sharedResultRow(final char[][] result, final int i, final int resultColumnCount) {
+    private static char[] resultRow(final char[][] result, final int i, final int resultColumnCount, final boolean wholeRow,
+            final java.util.concurrent.atomic.AtomicBoolean failed) {
+        if (failed != null && failed.get()) {
+            return null;
+        }
+
+        if (wholeRow) {
+            final char[] row = new char[resultColumnCount];
+            result[i] = row;
+            return row;
+        }
+
         // Most calls find the row allocated, so they skip the lock: a row read without it is the published one or null,
         // and its zeroed elements are visible either way (default values are visible to every thread).
         final char[] allocated = result[i];
@@ -4476,6 +4493,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         }
 
         synchronized (result) {
+            if (failed != null && failed.get()) {
+                return null;
+            }
+
             char[] row = result[i];
 
             if (row == null) {

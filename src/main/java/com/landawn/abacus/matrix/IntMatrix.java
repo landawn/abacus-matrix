@@ -5297,7 +5297,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
             final java.util.concurrent.atomic.AtomicBoolean failed) throws ArithmeticException {
         final long[] sums = scratch.sums;
         final int[] carries = scratch.carries;
-        long[] resultRow = null;
+        long[] dstRow = null;
 
         // Stop between chunks once another worker has failed, before computing or allocating more of this band.
         for (int from = fromColumnIndex, width; from < toColumnIndex && !failed.get(); from += width) {
@@ -5313,12 +5313,17 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
                 }
             }
 
-            if (resultRow == null) {
-                resultRow = fromColumnIndex == 0 && toColumnIndex == resultColumnCount ? (result[rowIndex] = new long[resultColumnCount])
-                        : sharedResultRow(result, rowIndex, resultColumnCount);
+            if (dstRow == null) {
+                // Allocate the row only while no worker has failed: one may have failed while this chunk was computed,
+                // or while this band waited for the row's lock.
+                dstRow = resultRow(result, rowIndex, resultColumnCount, fromColumnIndex == 0 && toColumnIndex == resultColumnCount, failed);
+
+                if (dstRow == null) {
+                    return;
+                }
             }
 
-            System.arraycopy(sums, 0, resultRow, from, width);
+            System.arraycopy(sums, 0, dstRow, from, width);
         }
     }
 
@@ -5343,7 +5348,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
     private static void multiplyExactFromLongRowBand(final int[] leftRow, final int[][] rightRows, final long[] sums, final int innerCount,
             final int[][] result, final int rowIndex, final int resultColumnCount, final int fromColumnIndex, final int toColumnIndex,
             final java.util.concurrent.atomic.AtomicBoolean failed) throws ArithmeticException {
-        int[] resultRow = null;
+        int[] dstRow = null;
 
         int firstNonZero = 0;
 
@@ -5352,14 +5357,10 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
         }
 
         if (firstNonZero == innerCount) {
-            // A row of zero left values has a zero result row, as a new row already is: clearing, checking and writing it
-            // chunk by chunk made a parallel product with many such rows slower than the sequential one.
-            if (fromColumnIndex == 0 && toColumnIndex == resultColumnCount) {
-                result[rowIndex] = new int[resultColumnCount];
-            } else {
-                sharedResultRow(result, rowIndex, resultColumnCount);
-            }
-
+            // A row of zero left values has a zero result row, as a new row already is (unless a worker has failed, when it
+            // gets none): clearing, checking and writing it chunk by chunk made a parallel product with many such rows
+            // slower than the sequential one.
+            resultRow(result, rowIndex, resultColumnCount, fromColumnIndex == 0 && toColumnIndex == resultColumnCount, failed);
             return;
         }
 
@@ -5368,7 +5369,8 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
             width = Math.min(sums.length, toColumnIndex - from);
             java.util.Arrays.fill(sums, 0, width, 0L);
 
-            for (int k = 0; k < innerCount; k++) {
+            // The left values before firstNonZero are zero and add nothing.
+            for (int k = firstNonZero; k < innerCount; k++) {
                 final long left = leftRow[k];
 
                 if (left == 0L) {
@@ -5391,13 +5393,18 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
                 }
             }
 
-            if (resultRow == null) {
-                resultRow = fromColumnIndex == 0 && toColumnIndex == resultColumnCount ? (result[rowIndex] = new int[resultColumnCount])
-                        : sharedResultRow(result, rowIndex, resultColumnCount);
+            if (dstRow == null) {
+                // Allocate the row only while no worker has failed: one may have failed while this chunk was computed,
+                // or while this band waited for the row's lock.
+                dstRow = resultRow(result, rowIndex, resultColumnCount, fromColumnIndex == 0 && toColumnIndex == resultColumnCount, failed);
+
+                if (dstRow == null) {
+                    return;
+                }
             }
 
             for (int b = 0; b < width; b++) {
-                resultRow[from + b] = (int) sums[b];
+                dstRow[from + b] = (int) sums[b];
             }
         }
     }
@@ -5428,7 +5435,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
             throws ArithmeticException {
         final long[] sums = scratch.sums;
         final int[] carries = scratch.carries;
-        int[] resultRow = null;
+        int[] dstRow = null;
 
         // Stop between chunks once another worker has failed, before computing or allocating more of this band.
         for (int from = fromColumnIndex, width; from < toColumnIndex && !longOverflow.get(); from += width) {
@@ -5459,13 +5466,18 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
                 continue;
             }
 
-            if (resultRow == null) {
-                resultRow = fromColumnIndex == 0 && toColumnIndex == resultColumnCount ? (result[rowIndex] = new int[resultColumnCount])
-                        : sharedResultRow(result, rowIndex, resultColumnCount);
+            if (dstRow == null) {
+                // Allocate the row only while no worker has failed: one may have failed while this chunk was computed,
+                // or while this band waited for the row's lock.
+                dstRow = resultRow(result, rowIndex, resultColumnCount, fromColumnIndex == 0 && toColumnIndex == resultColumnCount, longOverflow);
+
+                if (dstRow == null) {
+                    return;
+                }
             }
 
             for (int b = 0; b < width; b++) {
-                resultRow[from + b] = (int) sums[b];
+                dstRow[from + b] = (int) sums[b];
             }
         }
     }
@@ -5510,7 +5522,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
         for (int i = fromRowIndex; i < toRowIndex; i++) {
             final int[] row = left[i];
             final int[] otherRow = right[i];
-            final int[] dstRow = wholeRows ? (result[i] = new int[columnCount]) : sharedResultRow(result, i, columnCount);
+            final int[] dstRow = resultRow(result, i, columnCount, wholeRows, null);
 
             if (subtract) {
                 for (int j = fromColumnIndex; j < toColumnIndex; j++) {
@@ -5525,16 +5537,31 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
     }
 
     /**
-     * Returns row {@code i} of the result of a parallel exact product, sum or difference for a task covering only part
-     * of the row, allocating it on first use. The bands of one row share it, so the first band to need it allocates it
-     * under a lock; a task covering the whole row is its only writer and allocates it without one.
+     * Returns row {@code i} of the result of a parallel exact product, sum or difference, allocating it on first use, or
+     * {@code null} once {@code failed} is set, so that a band of a failed product allocates and writes nothing more. A
+     * task covering the whole row is its only writer and allocates it without a lock; the bands of a shared row allocate
+     * it under one, and check {@code failed} again under it, since a band may have waited for the lock while another
+     * worker failed.
      *
      * @param result the result rows, {@code null} until allocated
      * @param i the row index
      * @param resultColumnCount the number of result columns
-     * @return row {@code i}
+     * @param wholeRow whether the calling task covers the whole row
+     * @param failed set once a worker has failed, or {@code null} for a task that never stops early
+     * @return row {@code i}, or {@code null} if {@code failed} is set
      */
-    private static int[] sharedResultRow(final int[][] result, final int i, final int resultColumnCount) {
+    private static int[] resultRow(final int[][] result, final int i, final int resultColumnCount, final boolean wholeRow,
+            final java.util.concurrent.atomic.AtomicBoolean failed) {
+        if (failed != null && failed.get()) {
+            return null;
+        }
+
+        if (wholeRow) {
+            final int[] row = new int[resultColumnCount];
+            result[i] = row;
+            return row;
+        }
+
         // Most calls find the row allocated, so they skip the lock: a row read without it is the published one or null,
         // and its zeroed elements are visible either way (default values are visible to every thread).
         final int[] allocated = result[i];
@@ -5544,6 +5571,10 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
         }
 
         synchronized (result) {
+            if (failed != null && failed.get()) {
+                return null;
+            }
+
             int[] row = result[i];
 
             if (row == null) {
@@ -5556,15 +5587,31 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
     }
 
     /**
-     * Returns row {@code i} of a parallel widened exact product's result for a task covering only part of the row,
-     * allocating it on first use, as {@link #sharedResultRow(int[][], int, int)} does.
+     * Returns row {@code i} of the result of a parallel exact product, sum or difference, allocating it on first use, or
+     * {@code null} once {@code failed} is set, so that a band of a failed product allocates and writes nothing more. A
+     * task covering the whole row is its only writer and allocates it without a lock; the bands of a shared row allocate
+     * it under one, and check {@code failed} again under it, since a band may have waited for the lock while another
+     * worker failed.
      *
      * @param result the result rows, {@code null} until allocated
      * @param i the row index
      * @param resultColumnCount the number of result columns
-     * @return row {@code i}
+     * @param wholeRow whether the calling task covers the whole row
+     * @param failed set once a worker has failed, or {@code null} for a task that never stops early
+     * @return row {@code i}, or {@code null} if {@code failed} is set
      */
-    private static long[] sharedResultRow(final long[][] result, final int i, final int resultColumnCount) {
+    private static long[] resultRow(final long[][] result, final int i, final int resultColumnCount, final boolean wholeRow,
+            final java.util.concurrent.atomic.AtomicBoolean failed) {
+        if (failed != null && failed.get()) {
+            return null;
+        }
+
+        if (wholeRow) {
+            final long[] row = new long[resultColumnCount];
+            result[i] = row;
+            return row;
+        }
+
         // Most calls find the row allocated, so they skip the lock: a row read without it is the published one or null,
         // and its zeroed elements are visible either way (default values are visible to every thread).
         final long[] allocated = result[i];
@@ -5574,6 +5621,10 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
         }
 
         synchronized (result) {
+            if (failed != null && failed.get()) {
+                return null;
+            }
+
             long[] row = result[i];
 
             if (row == null) {

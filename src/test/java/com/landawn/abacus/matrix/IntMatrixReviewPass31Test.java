@@ -144,7 +144,9 @@ class IntMatrixReviewPass31Test extends MatrixTestSupport {
         right[1][0] = 1;
         final IntMatrix a = IntMatrix.wrap(left);
         final IntMatrix b = IntMatrix.wrap(right);
-        final long budget = (long) CHUNK * Integer.BYTES + (1 << 20);
+        // About halfway between the chunk and a whole-column copy (4 MB), so that what other threads of the JVM allocate
+        // meanwhile cannot fail it.
+        final long budget = (long) CHUNK * Integer.BYTES + (2 << 20);
 
         for (final ParallelMode mode : MODES) {
             // Warm up so that class loading and compilation are not counted.

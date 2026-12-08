@@ -4340,7 +4340,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
         // gets a new zero row, which the sequential loop made twice as fast as the parallel scheduler (a 128 x 1 by
         // 1 x 65536 short product of zero left values took 0.7-0.8 ms sequentially and 1.4-1.7 ms on four processors),
         // so AUTO sizes an outer product by those values.
-        final boolean inParallel = columnCount == 1 ? Matrices.shouldRunInParallel(this, (long) countNonZeroFirstColumn(a) * newColumnCount)
+        final boolean inParallel = columnCount == 1 ? Matrices.shouldRunOuterProductInParallel(this, newColumnCount, i -> a[i][0] != 0)
                 : Matrices.shouldRunMatrixMultiplyInParallel(this, newColumnCount);
 
         if (inParallel) {
@@ -4478,14 +4478,10 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
         }
 
         if (firstNonZero == innerCount) {
-            // A row of zero left values has a zero result row, as a new row already is: clearing, checking and writing it
-            // chunk by chunk made a parallel product with many such rows slower than the sequential one.
-            if (fromColumnIndex == 0 && toColumnIndex == resultColumnCount) {
-                result[rowIndex] = new byte[resultColumnCount];
-            } else {
-                sharedResultRow(result, rowIndex, resultColumnCount);
-            }
-
+            // A row of zero left values has a zero result row, as a new row already is (unless a worker has failed, when it
+            // gets none): clearing, checking and writing it chunk by chunk made a parallel product with many such rows
+            // slower than the sequential one.
+            resultRow(result, rowIndex, resultColumnCount, fromColumnIndex == 0 && toColumnIndex == resultColumnCount, failed);
             return;
         }
 
@@ -4494,7 +4490,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             width = Math.min(sums.length, toColumnIndex - from);
             java.util.Arrays.fill(sums, 0, width, 0L);
 
-            for (int k = 0; k < innerCount; k++) {
+            // The left values before firstNonZero are zero and add nothing.
+            for (int k = firstNonZero; k < innerCount; k++) {
                 final long left = leftRow[k];
 
                 if (left == 0) {
@@ -4519,8 +4516,13 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             }
 
             if (dstRow == null) {
-                dstRow = fromColumnIndex == 0 && toColumnIndex == resultColumnCount ? (result[rowIndex] = new byte[resultColumnCount])
-                        : sharedResultRow(result, rowIndex, resultColumnCount);
+                // Allocate the row only while no worker has failed: one may have failed while this chunk was computed,
+                // or while this band waited for the row's lock.
+                dstRow = resultRow(result, rowIndex, resultColumnCount, fromColumnIndex == 0 && toColumnIndex == resultColumnCount, failed);
+
+                if (dstRow == null) {
+                    return;
+                }
             }
 
             for (int b = 0; b < width; b++) {
@@ -4553,7 +4555,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
         for (int i = fromRowIndex; i < toRowIndex; i++) {
             final byte[] row = left[i];
             final byte[] otherRow = right[i];
-            final byte[] dstRow = wholeRows ? (result[i] = new byte[columnCount]) : sharedResultRow(result, i, columnCount);
+            final byte[] dstRow = resultRow(result, i, columnCount, wholeRows, null);
 
             if (subtract) {
                 for (int j = fromColumnIndex; j < toColumnIndex; j++) {
@@ -4568,16 +4570,31 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
     }
 
     /**
-     * Returns row {@code i} of the result of a parallel exact product, sum or difference for a task covering only part
-     * of the row, allocating it on first use. The bands of one row share it, so the first band to need it allocates it
-     * under a lock; a task covering the whole row is its only writer and allocates it without one.
+     * Returns row {@code i} of the result of a parallel exact product, sum or difference, allocating it on first use, or
+     * {@code null} once {@code failed} is set, so that a band of a failed product allocates and writes nothing more. A
+     * task covering the whole row is its only writer and allocates it without a lock; the bands of a shared row allocate
+     * it under one, and check {@code failed} again under it, since a band may have waited for the lock while another
+     * worker failed.
      *
      * @param result the result rows, {@code null} until allocated
      * @param i the row index
      * @param resultColumnCount the number of result columns
-     * @return row {@code i}
+     * @param wholeRow whether the calling task covers the whole row
+     * @param failed set once a worker has failed, or {@code null} for a task that never stops early
+     * @return row {@code i}, or {@code null} if {@code failed} is set
      */
-    private static byte[] sharedResultRow(final byte[][] result, final int i, final int resultColumnCount) {
+    private static byte[] resultRow(final byte[][] result, final int i, final int resultColumnCount, final boolean wholeRow,
+            final java.util.concurrent.atomic.AtomicBoolean failed) {
+        if (failed != null && failed.get()) {
+            return null;
+        }
+
+        if (wholeRow) {
+            final byte[] row = new byte[resultColumnCount];
+            result[i] = row;
+            return row;
+        }
+
         // Most calls find the row allocated, so they skip the lock: a row read without it is the published one or null,
         // and its zeroed elements are visible either way (default values are visible to every thread).
         final byte[] allocated = result[i];
@@ -4587,6 +4604,10 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
         }
 
         synchronized (result) {
+            if (failed != null && failed.get()) {
+                return null;
+            }
+
             byte[] row = result[i];
 
             if (row == null) {
@@ -4596,24 +4617,6 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
             return row;
         }
-    }
-
-    /**
-     * Counts the rows whose first element is not zero: the left values of an outer product that do any work.
-     *
-     * @param rows the rows, each with at least one element
-     * @return the number of rows whose first element is not zero
-     */
-    private static int countNonZeroFirstColumn(final byte[][] rows) {
-        int count = 0;
-
-        for (final byte[] row : rows) {
-            if (row[0] != 0) {
-                count++;
-            }
-        }
-
-        return count;
     }
 
     /**
