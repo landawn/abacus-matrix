@@ -29,9 +29,55 @@ abstract class MatrixTestSupport extends TestBase {
         return Matrices.IS_PARALLEL_STREAM_SUPPORTED && Runtime.getRuntime().availableProcessors() > 1;
     }
 
+    /** Whether {@link #workerNamePrefix} has been looked for. */
+    private static boolean workerNamePrefixFound;
+
+    /** The name prefix of the library's parallel-stream threads, or {@code null}; see {@link #workerNamePrefix()}. */
+    private static String workerNamePrefix;
+
     /**
-     * Runs {@code action} and returns the bytes that every thread, and every thread but the caller, allocated meanwhile.
-     * The action runs whether or not the JVM can measure that; if it cannot, the result is {@code null}.
+     * Returns the name prefix of the threads the library's parallel streams run on (such as {@code "abacus-stream-"}),
+     * found by running one, or {@code null} if there are none. It is looked for on first use, not while this class is
+     * initialized: the stream's workers would wait for that initialization to call its lambda, while it waited for them.
+     */
+    private static synchronized String workerNamePrefix() {
+        if (!workerNamePrefixFound) {
+            workerNamePrefix = findWorkerNamePrefix();
+            workerNamePrefixFound = true;
+        }
+
+        return workerNamePrefix;
+    }
+
+    private static String findWorkerNamePrefix() {
+        if (!Matrices.IS_PARALLEL_STREAM_SUPPORTED) {
+            return null;
+        }
+
+        final Thread caller = Thread.currentThread();
+        final java.util.Set<String> names = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        com.landawn.abacus.util.stream.IntStream.range(0, 4096).parallel().forEach(i -> {
+            if (Thread.currentThread() != caller) {
+                names.add(Thread.currentThread().getName());
+            }
+        });
+
+        for (final String name : names) {
+            final String prefix = name.replaceAll("\\d+$", "");
+
+            if (!prefix.isEmpty() && !prefix.equals(name)) {
+                return prefix;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Runs {@code action} and returns the bytes that the calling thread and the library's parallel-stream workers together,
+     * and the workers alone, allocated meanwhile. Other threads of the JVM are left out: they may allocate at any time, and
+     * counting them failed budget checks with background threads that allocated a few MB. The action runs whether or not
+     * the JVM can measure that; if it cannot, the result is {@code null}.
      */
     static long[] allocatedBy(final Runnable action) {
         final java.lang.management.ThreadMXBean bean = java.lang.management.ManagementFactory.getThreadMXBean();
@@ -42,15 +88,24 @@ abstract class MatrixTestSupport extends TestBase {
             return null;
         }
 
+        final String workerPrefix = workerNamePrefix();
         final long caller = Thread.currentThread().threadId();
         final long[] idsBefore = threads.getAllThreadIds();
         final long[] bytesBefore = threads.getThreadAllocatedBytes(idsBefore);
         action.run();
         final long[] idsAfter = threads.getAllThreadIds();
         final long[] bytesAfter = threads.getThreadAllocatedBytes(idsAfter);
+        final java.lang.management.ThreadInfo[] infos = threads.getThreadInfo(idsAfter);
         final long[] allocated = new long[2];
 
         for (int i = 0; i < idsAfter.length; i++) {
+            final boolean isCaller = idsAfter[i] == caller;
+            final boolean isWorker = !isCaller && workerPrefix != null && infos[i] != null && infos[i].getThreadName().startsWith(workerPrefix);
+
+            if (!isCaller && !isWorker) {
+                continue;
+            }
+
             long before = 0;
 
             for (int k = 0; k < idsBefore.length; k++) {
@@ -63,7 +118,7 @@ abstract class MatrixTestSupport extends TestBase {
             final long delta = Math.max(0, bytesAfter[i] - before);
             allocated[0] += delta;
 
-            if (idsAfter[i] != caller) {
+            if (isWorker) {
                 allocated[1] += delta;
             }
         }

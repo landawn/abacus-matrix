@@ -371,8 +371,7 @@ public final class Matrices {
      * @param isNonZeroLeft whether the left value of a row is not zero
      * @return {@code true} if the product should use the parallel path
      */
-    static boolean shouldRunOuterProductInParallel(final AbstractMatrix<?, ?, ?, ?, ?> m, final int resultColumnCount,
-            final IntPredicate isNonZeroLeft) {
+    static boolean shouldRunOuterProductInParallel(final AbstractMatrix<?, ?, ?, ?, ?> m, final int resultColumnCount, final IntPredicate isNonZeroLeft) {
         if (!IS_PARALLEL_STREAM_SUPPORTED || getParallelMode() != ParallelMode.AUTO) {
             return shouldRunInParallel(m, 0);
         }

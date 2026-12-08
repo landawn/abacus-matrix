@@ -4460,10 +4460,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
 
     /**
      * Returns row {@code i} of the result of a parallel exact product, sum or difference, allocating it on first use, or
-     * {@code null} once {@code failed} is set, so that a band of a failed product allocates and writes nothing more. A
-     * task covering the whole row is its only writer and allocates it without a lock; the bands of a shared row allocate
-     * it under one, and check {@code failed} again under it, since a band may have waited for the lock while another
-     * worker failed.
+     * {@code null} once {@code failed} is set, so that a band that has seen a failure allocates no row. A task covering
+     * the whole row is its only writer and allocates it without a lock; the bands of a shared row allocate it under one,
+     * and check {@code failed} again under it, since a band may have waited for the lock while another worker failed. A
+     * band that already has its row checks the flag only before each chunk, so after a failure it may still write the
+     * chunk it was computing; its result is discarded with the rest.
      *
      * @param result the result rows, {@code null} until allocated
      * @param i the row index

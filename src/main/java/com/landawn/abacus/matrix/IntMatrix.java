@@ -5412,9 +5412,10 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
     /**
      * Computes columns {@code [fromColumnIndex, toColumnIndex)} of row {@code rowIndex} of a parallel
      * {@link #matrixMultiplyExact(IntMatrix)} whose dot products may exceed a {@code long}, a chunk of {@code scratch} at
-     * a time. A chunk is stored once its cells are known to fit in an {@code int}; once some cell does not, nothing more is
-     * stored, but the cells are still computed, since a {@code long} overflow is reported first. It lives in a method of
-     * its own, as {@link #multiplyWidenedExactRowBand} does.
+     * a time. A chunk is stored once its cells are known to fit in an {@code int}; once some cell of any band does not,
+     * nothing more is stored, not even by a band that was waiting for its row's lock, but the cells are still computed,
+     * since a {@code long} overflow is reported first. It lives in a method of its own, as
+     * {@link #multiplyWidenedExactRowBand} does.
      *
      * @param leftRow the left-hand row
      * @param rightRows the right-hand rows
@@ -5425,8 +5426,9 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      * @param resultColumnCount the number of result columns
      * @param fromColumnIndex the first column, inclusive
      * @param toColumnIndex the last column, exclusive
-     * @param longOverflow set before a {@code long} overflow is thrown
-     * @param narrowingOverflow set once a cell is found not to fit in an {@code int}
+     * @param longOverflow set before a {@code long} overflow is thrown; every band then stops
+     * @param narrowingOverflow set once a cell is found not to fit in an {@code int}, and before a {@code long} overflow is
+     *        thrown; every band then stores nothing more
      * @throws ArithmeticException if a cell does not fit in a {@code long}
      */
     private static void multiplyExactRowBand(final int[] leftRow, final int[][] rightRows, final ExactChunkScratch scratch, final int innerCount,
@@ -5447,6 +5449,9 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
             // A chunk with a non-zero carry throws, so every carry is still zero for the next chunk.
             for (int b = 0; b < width; b++) {
                 if (carries[b] != 0) {
+                    // A cell beyond long does not fit in an int either: setting both flags stops every band's stores as well
+                    // as its work, and this exception is still the one reported.
+                    narrowingOverflow.set(true);
                     longOverflow.set(true);
                     throw new ArithmeticException("long overflow");
                 }
@@ -5467,12 +5472,13 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
             }
 
             if (dstRow == null) {
-                // Allocate the row only while no worker has failed: one may have failed while this chunk was computed,
-                // or while this band waited for the row's lock.
-                dstRow = resultRow(result, rowIndex, resultColumnCount, fromColumnIndex == 0 && toColumnIndex == resultColumnCount, longOverflow);
+                // Allocate the row only while no cell has failed to fit: one may have failed while this chunk was computed,
+                // or while this band waited for the row's lock. The narrowing flag is the guard, since a long overflow sets
+                // it too; without a row, keep computing, since a long overflow is reported first.
+                dstRow = resultRow(result, rowIndex, resultColumnCount, fromColumnIndex == 0 && toColumnIndex == resultColumnCount, narrowingOverflow);
 
                 if (dstRow == null) {
-                    return;
+                    continue;
                 }
             }
 
@@ -5538,10 +5544,11 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
 
     /**
      * Returns row {@code i} of the result of a parallel exact product, sum or difference, allocating it on first use, or
-     * {@code null} once {@code failed} is set, so that a band of a failed product allocates and writes nothing more. A
-     * task covering the whole row is its only writer and allocates it without a lock; the bands of a shared row allocate
-     * it under one, and check {@code failed} again under it, since a band may have waited for the lock while another
-     * worker failed.
+     * {@code null} once {@code failed} is set, so that a band that has seen a failure allocates no row. A task covering
+     * the whole row is its only writer and allocates it without a lock; the bands of a shared row allocate it under one,
+     * and check {@code failed} again under it, since a band may have waited for the lock while another worker failed. A
+     * band that already has its row checks the flag only before each chunk, so after a failure it may still write the
+     * chunk it was computing; its result is discarded with the rest.
      *
      * @param result the result rows, {@code null} until allocated
      * @param i the row index
@@ -5588,10 +5595,11 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
 
     /**
      * Returns row {@code i} of the result of a parallel exact product, sum or difference, allocating it on first use, or
-     * {@code null} once {@code failed} is set, so that a band of a failed product allocates and writes nothing more. A
-     * task covering the whole row is its only writer and allocates it without a lock; the bands of a shared row allocate
-     * it under one, and check {@code failed} again under it, since a band may have waited for the lock while another
-     * worker failed.
+     * {@code null} once {@code failed} is set, so that a band that has seen a failure allocates no row. A task covering
+     * the whole row is its only writer and allocates it without a lock; the bands of a shared row allocate it under one,
+     * and check {@code failed} again under it, since a band may have waited for the lock while another worker failed. A
+     * band that already has its row checks the flag only before each chunk, so after a failure it may still write the
+     * chunk it was computing; its result is discarded with the rest.
      *
      * @param result the result rows, {@code null} until allocated
      * @param i the row index

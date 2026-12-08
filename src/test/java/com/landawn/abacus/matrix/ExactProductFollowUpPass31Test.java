@@ -98,6 +98,8 @@ class ExactProductFollowUpPass31Test extends MatrixTestSupport {
         final Object result;
         final Object scratch;
         final AtomicBoolean failed;
+        /** Int's may-overflow-long kernel's second flag, set once a cell does not fit in an int; otherwise {@code null}. */
+        final AtomicBoolean narrowingOverflow;
         private final Object[] args;
 
         BandCall(final Method band, final int columns, final int leftValue, final int fromColumn, final int toColumn, final boolean failedAlready)
@@ -131,10 +133,23 @@ class ExactProductFollowUpPass31Test extends MatrixTestSupport {
             args[7] = fromColumn;
             args[8] = toColumn;
             args[9] = failed;
+            narrowingOverflow = types.length > 10 ? new AtomicBoolean() : null;
 
-            for (int p = 10; p < types.length; p++) {
-                args[p] = new AtomicBoolean();
+            if (narrowingOverflow != null) {
+                args[10] = narrowingOverflow;
             }
+        }
+
+        /**
+         * Signals that another worker failed, as the kernels do: Int's may-overflow-long kernel sets its narrowing flag as
+         * well as its long one before it throws a long overflow, since such a cell does not fit in an int either.
+         */
+        void fail() {
+            if (narrowingOverflow != null) {
+                narrowingOverflow.set(true);
+            }
+
+            failed.set(true);
         }
 
         /** Runs the kernel and returns the result row it left, or {@code null}. */
@@ -156,8 +171,7 @@ class ExactProductFollowUpPass31Test extends MatrixTestSupport {
             final String label = labelOf(band);
 
             for (final int leftValue : new int[] { 1, 0 }) {
-                assertNull(new BandCall(band, columns, leftValue, 0, columns, true).run(),
-                        label + ", left " + leftValue + ", with the failure flag set");
+                assertNull(new BandCall(band, columns, leftValue, 0, columns, true).run(), label + ", left " + leftValue + ", with the failure flag set");
 
                 final Object row = new BandCall(band, columns, leftValue, 0, columns, false).run();
                 assertNotNull(row, label + ", left " + leftValue);
@@ -168,6 +182,60 @@ class ExactProductFollowUpPass31Test extends MatrixTestSupport {
                 }
             }
         }
+    }
+
+    /** Runs a band, reflectively. */
+    @FunctionalInterface
+    private interface BandRun {
+        void run() throws Exception;
+    }
+
+    /** What a band left after the race for its row's lock: its row, or {@code null}, and what it threw, or {@code null}. */
+    private record RaceOutcome(Object row, Throwable thrown) {
+    }
+
+    /**
+     * Runs {@code band}, a band of half a shared row of {@code result}, on a thread of its own while this thread holds the
+     * row's lock (the result array); once the band is blocked on that very lock, runs {@code failure} and releases the lock,
+     * and returns what the band left, after checking that it finished.
+     */
+    private static RaceOutcome raceForTheRowLock(final Object result, final BandRun band, final Runnable failure, final String label)
+            throws InterruptedException {
+        final Throwable[] thrown = new Throwable[1];
+        final Thread worker = new Thread(() -> {
+            try {
+                band.run();
+            } catch (final Throwable e) {
+                thrown[0] = e instanceof java.lang.reflect.InvocationTargetException ? e.getCause() : e;
+            }
+        }, "band " + label);
+        final java.lang.management.ThreadMXBean threads = java.lang.management.ManagementFactory.getThreadMXBean();
+        final int lockIdentity = System.identityHashCode(result);
+
+        synchronized (result) {
+            worker.start();
+            final long deadline = System.nanoTime() + 10_000_000_000L;
+
+            // Blocked on the row's lock, the result array, and not on any other monitor.
+            while (true) {
+                final java.lang.management.ThreadInfo info = threads.getThreadInfo(worker.threadId());
+
+                if (info != null && info.getThreadState() == Thread.State.BLOCKED && info.getLockInfo() != null
+                        && info.getLockInfo().getIdentityHashCode() == lockIdentity) {
+                    break;
+                }
+
+                assertTrue(worker.isAlive() && System.nanoTime() < deadline, label + ": the band never waited for the row's lock (" + worker.getState()
+                        + (info == null ? "" : ", lock " + info.getLockInfo()) + ")");
+                Thread.onSpinWait();
+            }
+
+            failure.run();
+        }
+
+        worker.join(10_000);
+        assertFalse(worker.isAlive(), label + ": the band did not finish once the lock was released");
+        return new RaceOutcome(Array.get(result, 0), thrown[0]);
     }
 
     @Test
@@ -183,32 +251,53 @@ class ExactProductFollowUpPass31Test extends MatrixTestSupport {
             new BandCall(band, columns, 1, 0, columns, false).run();
 
             final BandCall call = new BandCall(band, columns, 1, 0, columns / 2, false);
-            final Throwable[] thrown = new Throwable[1];
-            final Thread worker = new Thread(() -> {
-                try {
-                    call.run();
-                } catch (final Throwable e) {
-                    thrown[0] = e;
-                }
-            }, "band " + label);
+            final RaceOutcome failed = raceForTheRowLock(call.result, call::run, call::fail, label);
+            assertNull(failed.thrown(), label);
+            assertNull(failed.row(), label + ": allocated its row after another worker had failed");
 
-            synchronized (call.result) {
-                worker.start();
-                final long deadline = System.nanoTime() + 10_000_000_000L;
-
-                while (worker.getState() != Thread.State.BLOCKED) {
-                    assertTrue(worker.isAlive() && System.nanoTime() < deadline,
-                            label + ": the band never waited for the row's lock (" + worker.getState() + ")");
-                    Thread.onSpinWait();
-                }
-
-                call.failed.set(true);
+            // Int's may-overflow-long kernel also stores nothing once another band finds a cell that does not fit in an int,
+            // though it keeps computing, since a long overflow is reported first.
+            if (call.narrowingOverflow != null) {
+                final BandCall narrowing = new BandCall(band, columns, 1, 0, columns / 2, false);
+                final RaceOutcome outcome = raceForTheRowLock(narrowing.result, narrowing::run, () -> narrowing.narrowingOverflow.set(true),
+                        label + " (narrowing)");
+                assertNull(outcome.thrown(), label);
+                assertNull(outcome.row(), label + ": allocated its row after another band's cell did not fit in an int");
             }
-
-            worker.join(10_000);
-            assertNull(thrown[0], label);
-            assertNull(Array.get(call.result, 0), label + ": allocated its row after another worker had failed");
         }
+    }
+
+    @Test
+    void anIntBandThatLosesItsRowToANarrowingOverflowStillReportsALaterLongOverflow() throws Exception {
+        // A long overflow is reported before an int one, so once another band's cell does not fit in an int, a band stores
+        // nothing more but keeps computing. Here the band's first chunk fits (zero right values), so it waits for the shared
+        // row's lock; meanwhile another band's narrowing overflow is signalled; its second chunk then sums
+        // MIN_VALUE * MIN_VALUE twice, 2^63, past long. The band must allocate nothing and still throw the long overflow.
+        final Method band = kernel(IntMatrix.class, "multiplyExactRowBand", 11);
+        final int chunk = 1024;
+        final int[] leftRow = { Integer.MIN_VALUE, Integer.MIN_VALUE };
+        final int[][] rightRows = new int[2][4 * chunk];
+
+        for (final int[] row : rightRows) {
+            Arrays.fill(row, chunk, 2 * chunk, Integer.MIN_VALUE);
+        }
+
+        final Constructor<?> scratchConstructor = band.getParameterTypes()[2].getDeclaredConstructor(int.class);
+        scratchConstructor.setAccessible(true);
+        final Object scratch = scratchConstructor.newInstance(chunk);
+        final int[][] result = new int[1][];
+        final AtomicBoolean longOverflow = new AtomicBoolean();
+        final AtomicBoolean narrowingOverflow = new AtomicBoolean();
+
+        // Half of a four-chunk row, so the row is shared and allocated under its lock.
+        final RaceOutcome outcome = raceForTheRowLock(result,
+                () -> band.invoke(null, leftRow, rightRows, scratch, 2, result, 0, 4 * chunk, 0, 2 * chunk, longOverflow, narrowingOverflow),
+                () -> narrowingOverflow.set(true), "IntMatrix.multiplyExactRowBand (long after narrowing)");
+
+        assertNull(outcome.row(), "allocated its row after another band's cell did not fit in an int");
+        assertTrue(outcome.thrown() instanceof ArithmeticException, String.valueOf(outcome.thrown()));
+        assertEquals("long overflow", outcome.thrown().getMessage());
+        assertTrue(longOverflow.get());
     }
 
     @Test
@@ -319,8 +408,8 @@ class ExactProductFollowUpPass31Test extends MatrixTestSupport {
     void autoRunsAnOuterProductOfZeroLeftValuesOnTheCallingThread() {
         // A 128 x 1 by 1 x 65536 product of zero left values only allocates zero rows, which the sequential loop did twice
         // as fast as the parallel scheduler, so AUTO now sizes an outer product by its non-zero left values. A parallel run
-        // would allocate the whole result on the workers; other threads of the JVM may allocate meanwhile too (a few
-        // hundred KB were seen), so the check is against half of the result, far above that and far below a parallel run.
+        // would allocate the whole result on the workers, and a sequential one on the calling thread (allocatedBy counts no
+        // other thread of the JVM).
         final int rows = 128;
         final int columns = 1 << 16;
         final short[] rightRow = new short[columns];
@@ -347,8 +436,13 @@ class ExactProductFollowUpPass31Test extends MatrixTestSupport {
         }
 
         if (shortAllocated != null) {
+            // A sequential run allocates the whole result on the calling thread; a parallel one, on the workers.
             assertTrue(shortAllocated[1] < (long) rows * columns * Short.BYTES / 2, "short: the workers allocated " + shortAllocated[1] + " bytes");
             assertTrue(byteAllocated[1] < (long) rows * columns / 2, "byte: the workers allocated " + byteAllocated[1] + " bytes");
+            assertTrue(shortAllocated[0] - shortAllocated[1] >= (long) rows * columns * Short.BYTES,
+                    "short: the calling thread allocated " + (shortAllocated[0] - shortAllocated[1]) + " bytes");
+            assertTrue(byteAllocated[0] - byteAllocated[1] >= (long) rows * columns,
+                    "byte: the calling thread allocated " + (byteAllocated[0] - byteAllocated[1]) + " bytes");
         }
 
         // With non-zero left values, the same product still runs, and gives every cell.
