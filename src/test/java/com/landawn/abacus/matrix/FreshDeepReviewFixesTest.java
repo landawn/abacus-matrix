@@ -9,6 +9,8 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
+import java.io.Serializable;
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
@@ -26,6 +28,7 @@ import java.util.List;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.function.Supplier;
 
@@ -543,7 +546,8 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
         // Deprecated ofDiagonals(T[], T[]) returns fresh 0x0 outer array.
         final Matrix<String> e1 = Matrix.ofDiagonals(new String[0], new String[0]);
         final Matrix<String> e2 = Matrix.ofDiagonals(new String[0], new String[0]);
-        assertNotSame(e1.unsafeBackingArray(), e2.unsafeBackingArray());
+        // Compare the real backing arrays: unsafeBackingArray() returns a fresh clone on every call.
+        assertNotSame(e1.a, e2.a);
         assertEquals(String.class, e1.elementType());
     }
 
@@ -2150,5 +2154,607 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
         final IntIteratorEx ints = (IntIteratorEx) Matrices.mapIndicesToInt(1, 3, seesInt, false).iterator();
         self[0] = ints;
         assertArrayEquals(new int[] { 1, 1, 0 }, ints.toArray());
+    }
+
+    // ---- 7. Fresh deep line-by-line review fixes and API additions ----
+
+    @Test
+    void shouldTileMatrixMultiplyAvoidsSigned64BitOverflowOnHugeDimensions() {
+        // Previously innerCount * resultColumnCount * elementBytes overflowed signed 64-bit long to a negative value.
+        assertTrue(AbstractMatrix.shouldTileMatrixMultiply(2_000_000_000, 2_000_000_000, 2_000_000_000, 64, Long.BYTES, 256L * 1024));
+        assertTrue(AbstractMatrix.shouldTileMatrixMultiply(64, 64, 512, 64, Long.BYTES, 256L * 1024));
+        assertFalse(AbstractMatrix.shouldTileMatrixMultiply(64, 64, 511, 64, Long.BYTES, 256L * 1024));
+        assertFalse(AbstractMatrix.shouldTileMatrixMultiply(63, 2_000_000_000, 2_000_000_000, 64, Long.BYTES, 256L * 1024));
+        assertTrue(AbstractMatrix.shouldTileMatrixMultiply(64, 64, 64, 64, Long.BYTES, 0L));
+    }
+
+    @Test
+    void crossTypeIsSameShapeForEachIndicesContravarianceAdjacentPointsAndNullableApplyWork() throws Exception {
+        final IntMatrix ints = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
+        final DoubleMatrix doubles = DoubleMatrix.wrap(new double[][] { { 1, 2, 3 }, { 4, 5, 6 } });
+        final Matrix<String> strings = Matrix.wrap(String.class, new String[][] { { "a", "b", "c" }, { "d", "e", "f" } });
+        final Matrix<Integer> zeroByFour = Matrix.empty(Integer.class, 4);
+        final LongMatrix longZeroByFour = LongMatrix.random(0, 4, new Random(1));
+
+        assertTrue(ints.isSameShape(doubles));
+        assertTrue(doubles.isSameShape(strings));
+        assertTrue(zeroByFour.isSameShape(longZeroByFour));
+        assertFalse(ints.isSameShape(zeroByFour));
+        assertThrows(IllegalArgumentException.class, () -> ints.isSameShape(null));
+
+        assertTrue(Matrices.isSameShape(ints, doubles));
+        assertTrue(Matrices.isSameShape(ints, doubles, strings));
+        assertFalse(Matrices.isSameShape(ints, doubles, zeroByFour));
+        assertThrows(IllegalArgumentException.class, () -> Matrices.isSameShape(ints, null));
+        assertThrows(IllegalArgumentException.class, () -> Matrices.isSameShape(ints, doubles, null));
+
+        // Contravariant BiIntObjConsumer<? super M, E> on full and bounded forEachIndices in sequential and parallel modes.
+        for (final ParallelMode mode : new ParallelMode[] { ParallelMode.FORCE_OFF, ParallelMode.FORCE_ON }) {
+            final AtomicInteger fullSum = new AtomicInteger();
+            final Throwables.BiIntObjConsumer<AbstractMatrix<?, ?, ?, ?, ?>, IOException> baseConsumer = (r, c, m) -> fullSum
+                    .addAndGet(m.rowCount() * 10 + r + c);
+            Matrices.runWithParallelMode(mode, () -> ints.forEachIndices(baseConsumer));
+            assertEquals(6 * 20 + (0 + 1 + 2 + 1 + 2 + 3), fullSum.get());
+
+            final AtomicInteger subSum = new AtomicInteger();
+            final Throwables.BiIntObjConsumer<Object, IOException> objectConsumer = (r, c, obj) -> {
+                assertSame(strings, obj);
+                subSum.addAndGet(r * 10 + c);
+            };
+            Matrices.runWithParallelMode(mode, () -> strings.forEachIndices(0, 2, 1, 3, objectConsumer));
+            assertEquals(1 + 2 + 11 + 12, subSum.get());
+        }
+
+        // 1x1 matrix adjacent4Points and adjacent8Points return empty without allocation hazards, and apply permits null return.
+        final Matrix<String> single = Matrix.wrap(String.class, new String[][] { { "only" } });
+        assertEquals(0L, single.adjacent4Points(0, 0).count());
+        assertEquals(0L, single.adjacent8Points(0, 0).count());
+        assertNull(single.apply(m -> null));
+    }
+
+    @Test
+    void cyclicObjectArrayCellsRenderSafelyWithoutStackOverflow() throws IOException {
+        final Object[] cyclic = new Object[2];
+        cyclic[0] = "self";
+        cyclic[1] = cyclic;
+
+        final Matrix<Object> matrix = Matrix.wrap(Object.class, new Object[][] { { cyclic, "tail" } });
+        final String multiline = matrix.toMultilineString();
+        assertEquals("[[self, [...]], tail]", multiline);
+
+        final StringBuilder sb = new StringBuilder();
+        matrix.appendTo(sb);
+        assertEquals(multiline, sb.toString());
+
+        final StringBuilder cellOut = new StringBuilder();
+        matrix.appendElementForOutput(cellOut, cyclic);
+        assertEquals("[self, [...]]", cellOut.toString());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void pointStreamsProvideFastBulkIteratorsFreshEmptyInnerStreamsAndFailFastToArray() throws IllegalAccessException {
+        final IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
+
+        final ObjIteratorEx<Point> mainIt = (ObjIteratorEx<Point>) matrix.mainDiagonalPoints().iterator();
+        assertEquals(List.of(Point.of(0, 0), Point.of(1, 1)), mainIt.toList());
+        assertFalse(mainIt.hasNext());
+
+        final ObjIteratorEx<Point> antiIt = (ObjIteratorEx<Point>) matrix.antiDiagonalPoints().iterator();
+        antiIt.advance(1);
+        assertEquals(1L, antiIt.count());
+
+        // Incompatible destination array fails fast without consuming elements or allocating huge destination storage.
+        final IntMatrix tall = IntMatrix.wrap(new int[1000][2]);
+        final ObjIteratorEx<Point> diagFailIt = (ObjIteratorEx<Point>) tall.mainDiagonalPoints().iterator();
+        assertThrows(ArrayStoreException.class, () -> diagFailIt.toArray(new String[0]));
+        assertEquals(Point.of(0, 0), diagFailIt.next());
+
+        // rowPoints and columnPoints ranges validate bounds and yield independent closeable inner streams on degenerate shapes.
+        assertEquals(List.of(List.of(Point.of(1, 0), Point.of(1, 1), Point.of(1, 2))), matrix.rowPoints(1, 2).map(Stream::toList).toList());
+        assertEquals(List.of(List.of(Point.of(0, 1), Point.of(1, 1)), List.of(Point.of(0, 2), Point.of(1, 2))),
+                matrix.columnPoints(1, 3).map(Stream::toList).toList());
+
+        final IntMatrix nx0 = IntMatrix.wrap(new int[3][0]);
+        final Stream<Stream<Point>> emptyRowPointStreams = nx0.rowPoints(0, 3);
+        assertFalse(retains(emptyRowPointStreams, nx0));
+        final List<Stream<Point>> rowStreamList = emptyRowPointStreams.toList();
+        assertEquals(3, rowStreamList.size());
+        for (final Stream<Point> inner : rowStreamList) {
+            assertEquals(0L, inner.count());
+        }
+
+        final Matrix<String> zx3 = Matrix.empty(String.class, 3);
+        final Stream<Stream<Point>> emptyColPointStreams = zx3.columnPoints(0, 3);
+        assertFalse(retains(emptyColPointStreams, zx3));
+        final Stream<Point>[] colStreamArr = ((ObjIteratorEx<Stream<Point>>) emptyColPointStreams.iterator()).toArray(new Stream[0]);
+        assertEquals(3, colStreamArr.length);
+        for (final Stream<Point> inner : colStreamArr) {
+            assertEquals(0L, inner.count());
+        }
+    }
+
+    @Test
+    void mutateViaFlatArrayDeclaresIllegalStateExceptionAndHandlesDegenerateShapesInConstantSpace() throws NoSuchMethodException {
+        for (final Class<?> type : List.of(AbstractMatrix.class, BooleanMatrix.class, ByteMatrix.class, CharMatrix.class, ShortMatrix.class, IntMatrix.class,
+                LongMatrix.class, FloatMatrix.class, DoubleMatrix.class, Matrix.class)) {
+            final Method method = type.getDeclaredMethod("mutateViaFlatArray", Throwables.Consumer.class);
+            final List<Class<?>> thrown = Arrays.asList(method.getExceptionTypes());
+            assertTrue(thrown.contains(IllegalStateException.class), type.getSimpleName());
+            assertFalse(thrown.contains(ArithmeticException.class), type.getSimpleName());
+        }
+
+        final AtomicInteger calls = new AtomicInteger();
+        BooleanMatrix.wrap(new boolean[5][0]).mutateViaFlatArray(arr -> {
+            assertEquals(0, arr.length);
+            calls.incrementAndGet();
+        });
+        ByteMatrix.wrap(new byte[5][0]).mutateViaFlatArray(arr -> {
+            assertEquals(0, arr.length);
+            calls.incrementAndGet();
+        });
+        CharMatrix.wrap(new char[5][0]).mutateViaFlatArray(arr -> {
+            assertEquals(0, arr.length);
+            calls.incrementAndGet();
+        });
+        ShortMatrix.wrap(new short[5][0]).mutateViaFlatArray(arr -> {
+            assertEquals(0, arr.length);
+            calls.incrementAndGet();
+        });
+        IntMatrix.wrap(new int[5][0]).mutateViaFlatArray(arr -> {
+            assertEquals(0, arr.length);
+            calls.incrementAndGet();
+        });
+        LongMatrix.wrap(new long[5][0]).mutateViaFlatArray(arr -> {
+            assertEquals(0, arr.length);
+            calls.incrementAndGet();
+        });
+        FloatMatrix.wrap(new float[5][0]).mutateViaFlatArray(arr -> {
+            assertEquals(0, arr.length);
+            calls.incrementAndGet();
+        });
+        DoubleMatrix.wrap(new double[5][0]).mutateViaFlatArray(arr -> {
+            assertEquals(0, arr.length);
+            calls.incrementAndGet();
+        });
+        Matrix.wrap(String.class, new String[5][0]).mutateViaFlatArray(arr -> {
+            assertEquals(0, arr.length);
+            calls.incrementAndGet();
+        });
+        assertEquals(9, calls.get());
+
+        // Zero-row 0 x N matrices must not invoke action.
+        Matrix.empty(String.class, 5).mutateViaFlatArray(arr -> calls.incrementAndGet());
+        assertEquals(9, calls.get());
+    }
+
+    @Test
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    void matricesCallWithParallelModeCrossTypeCartesianMapIndicesAndHeterogeneousZipWork() throws Exception {
+        // callWithParallelMode returns values (including null), propagates checked exceptions, and always restores prior mode.
+        assertEquals(ParallelMode.FORCE_OFF, Matrices.getParallelMode());
+        final String modeResult = Matrices.callWithParallelMode(ParallelMode.FORCE_ON, () -> Matrices.getParallelMode().name());
+        assertEquals("FORCE_ON", modeResult);
+        assertEquals(ParallelMode.FORCE_OFF, Matrices.getParallelMode());
+        assertNull(Matrices.callWithParallelMode(ParallelMode.AUTO, () -> null));
+        assertThrows(IOException.class, () -> Matrices.callWithParallelMode(ParallelMode.FORCE_ON, () -> {
+            assertEquals(ParallelMode.FORCE_ON, Matrices.getParallelMode());
+            throw new IOException("expected");
+        }));
+        assertEquals(ParallelMode.FORCE_OFF, Matrices.getParallelMode());
+
+        // Cross-type forEachCartesianIndices with checked exception support and parallel contiguous slicing.
+        final IntMatrix left = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
+        final DoubleMatrix right = DoubleMatrix.wrap(new double[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
+        final AtomicInteger seqCartesian = new AtomicInteger();
+        final AtomicInteger parCartesian = new AtomicInteger();
+        Matrices.forEachCartesianIndices(left, right, (i, j, k) -> seqCartesian.addAndGet((i + 1) * 100 + (j + 1) * 10 + (k + 1)), false);
+        Matrices.forEachCartesianIndices(left, right, (i, j, k) -> parCartesian.addAndGet((i + 1) * 100 + (j + 1) * 10 + (k + 1)), true);
+        assertEquals(seqCartesian.get(), parCartesian.get());
+        assertEquals(seqCartesian.get(), Matrices.callWithParallelMode(ParallelMode.FORCE_ON, () -> {
+            final AtomicInteger auto = new AtomicInteger();
+            Matrices.forEachCartesianIndices(left, right, (i, j, k) -> auto.addAndGet((i + 1) * 100 + (j + 1) * 10 + (k + 1)));
+            return auto.get();
+        }));
+
+        // mapIndices toArray(String[]) fails before allocating a 10,000,000-element destination array, and releases closures on exhaustion.
+        final com.sun.management.ThreadMXBean threads = allocationBeanOrNull();
+        if (threads != null) {
+            final long bytes = allocatedBytes(threads, () -> assertThrows(ArrayStoreException.class,
+                    () -> ((ObjIteratorEx<Integer>) Matrices.mapIndices(1, 10_000_000, (i, j) -> i + j, false).iterator()).toArray(new String[0])));
+            assertTrue(bytes < 512_000, "mapIndices.toArray(String[]) allocated " + bytes + " bytes before checking compatibility");
+        }
+
+        final Object payload = new Object();
+        final ObjIteratorEx<Object> exhaustedMapIt = (ObjIteratorEx<Object>) Matrices.mapIndices(1, 2, (i, j) -> payload, false).iterator();
+        assertTrue(retains(exhaustedMapIt, payload));
+        assertEquals(2L, exhaustedMapIt.count());
+        assertFalse(retains(exhaustedMapIt, payload));
+
+        final IntIteratorEx exhaustedIntIt = (IntIteratorEx) Matrices.mapIndicesToInt(1, 2, (i, j) -> payload.hashCode(), false).iterator();
+        assertTrue(retains(exhaustedIntIt, payload));
+        assertEquals(2, exhaustedIntIt.toArray().length);
+        assertFalse(retains(exhaustedIntIt, payload));
+
+        // Raw mixed-type n-ary stack throws descriptive IllegalArgumentException rather than synthetic bridge ClassCastException.
+        final List mixed = List.of(IntMatrix.wrap(new int[][] { { 1 } }), LongMatrix.wrap(new long[][] { { 2L } }));
+        assertThrows(IllegalArgumentException.class, () -> Matrices.stackVertically(mixed));
+        assertThrows(IllegalArgumentException.class, () -> Matrices.stackHorizontally(mixed));
+
+        // Heterogeneous Collection<Matrix<? extends Number>> zip and covariant return types.
+        final Matrix<Integer> mInts = Matrix.wrap(Integer.class, new Integer[][] { { 1, 2 }, { 3, 4 } });
+        final Matrix<Double> mDoubles = Matrix.wrap(Double.class, new Double[][] { { 0.5, 1.5 }, { 2.5, 3.5 } });
+        final List<Matrix<? extends Number>> numMatrices = List.of(mInts, mDoubles);
+        final Matrix<Double> zipped = Matrices.zip(numMatrices, arr -> arr[0].doubleValue() + arr[1].doubleValue(), true, Number.class, Double.class);
+        assertEquals(Double.valueOf(1.5), zipped.get(0, 0));
+        assertEquals(Double.valueOf(7.5), zipped.get(1, 1));
+        final Matrix<Number> zippedAsNum = Matrices.zip(numMatrices, (a, b) -> Double.valueOf(a.doubleValue() + b.doubleValue()), Number.class);
+        assertEquals(Double.valueOf(7.5), zippedAsNum.get(1, 1));
+    }
+
+    @Test
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    void matrixOverDeepElementTypesRowValidationOrderHeterogeneousStackingAndFastObjectContractsWork() {
+        final Class dims254 = Array.newInstance(Integer.class, new int[254]).getClass();
+        assertThrows(IllegalArgumentException.class, () -> Matrix.empty(dims254));
+        assertThrows(IllegalArgumentException.class, () -> Matrix.ofMainDiagonal(dims254, new Object[] { "x" }));
+        assertThrows(IllegalArgumentException.class, () -> Matrix.ofAntiDiagonal(dims254, new Object[] { "x" }));
+        // normalizeElementType rejects >253-D elementType before checking null diagonals.
+        final IllegalArgumentException overDeepDiag = assertThrows(IllegalArgumentException.class, () -> Matrix.ofDiagonals(dims254, null, null));
+        assertTrue(overDeepDiag.getMessage().contains("255"), overDeepDiag.getMessage());
+        assertThrows(IllegalArgumentException.class, () -> Matrix.wrap(dims254, new Object[0][0]));
+        assertThrows(IllegalArgumentException.class, () -> Matrix.copyOf(dims254, new Object[0][0]));
+
+        // Single-pass row validation reports row 1 rectangularity failure before row 2 type mismatch.
+        final Object[][] rows = { new String[] { "a", "b" }, new String[] { "short" }, new Integer[] { 1, 2 } };
+        final IllegalArgumentException rowOrderEx = assertThrows(IllegalArgumentException.class, () -> Matrix.wrap((Class) String.class, rows));
+        assertTrue(rowOrderEx.getMessage().contains("row 1"), rowOrderEx.getMessage());
+
+        // Heterogeneous stackVertically / stackHorizontally with explicit wider targetElementType.
+        final Matrix<Integer> ints = Matrix.wrap(Integer.class, new Integer[][] { { 1, 2 } });
+        final Matrix<Double> doubles = Matrix.wrap(Double.class, new Double[][] { { 3.5, 4.5 } });
+        final Matrix<Number> vStacked = ints.stackVertically(doubles, Number.class);
+        assertSame(Number.class, vStacked.elementType());
+        assertEquals(List.of(1, 2, 3.5, 4.5), vStacked.flatten());
+        final Matrix<Number> hStacked = ints.stackHorizontally(doubles, Number.class);
+        assertSame(Number.class, hStacked.elementType());
+        assertEquals(List.of(1, 2, 3.5, 4.5), hStacked.flatten());
+
+        // Covariant zipWith return bounds and map return bounds.
+        final Matrix<Number> mappedNums = ints.map(x -> Integer.valueOf(x + 10), Number.class);
+        final Matrix<Number> zippedNums = mappedNums.zipWith(doubles, (a, b) -> Double.valueOf(a.doubleValue() + b));
+        assertEquals(Double.valueOf(14.5), zippedNums.get(0, 0));
+
+        // Non-array element fast paths in hashCode, equals, and toString match deep array semantics.
+        final String[][] strBacking = { { "alpha", null, "gamma" }, { "delta", "epsilon", null } };
+        final Matrix<String> strMatrix = Matrix.wrap(String.class, strBacking);
+        final Matrix<Object> objMatrix = Matrix.copyOf(Object.class, (Object[][]) strBacking);
+        assertEquals(Arrays.deepHashCode(strBacking), strMatrix.hashCode());
+        assertEquals(objMatrix.hashCode(), strMatrix.hashCode());
+        assertEquals(strMatrix, objMatrix);
+        assertEquals(objMatrix, strMatrix);
+        assertEquals(Arrays.deepToString(strBacking), strMatrix.toString());
+        assertEquals("[[], []]", Matrix.wrap(String.class, new String[2][0]).toString());
+
+        // Array-capable interfaces (Cloneable, Serializable) still compare array elements deeply.
+        final Matrix<Serializable> ser1 = Matrix.wrap(Serializable.class, new Serializable[][] { { new int[] { 1, 2 } } });
+        final Matrix<Serializable> ser2 = Matrix.wrap(Serializable.class, new Serializable[][] { { new int[] { 1, 2 } } });
+        assertEquals(ser1, ser2);
+        assertEquals(ser1.hashCode(), ser2.hashCode());
+        assertEquals("[[[1, 2]]]", ser1.toString());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void matrixStreamsNeverCaptureOuterInstanceReleaseRowsOnExhaustionAndTileColumnMajorToArray() throws IllegalAccessException {
+        final Integer[][] backing = new Integer[80][80];
+        for (int i = 0; i < 80; i++) {
+            for (int j = 0; j < 80; j++) {
+                backing[i][j] = i * 100 + j;
+            }
+        }
+        final Matrix<Integer> matrix = Matrix.wrap(Integer.class, backing);
+        // The real backing array: unsafeBackingArray() returns a fresh clone that no iterator could hold.
+        final Object rawBacking = matrix.a;
+
+        final List<Stream<?>> streams = List.of(matrix.mainDiagonalStream(), matrix.antiDiagonalStream(), matrix.rowMajorStream(), matrix.columnMajorStream(),
+                matrix.rowStreams(), matrix.columnStreams());
+
+        for (final Stream<?> s : streams) {
+            assertFalse(retains(s, matrix), "stream captured Matrix.this");
+        }
+
+        // Exhausting each iterator clears its rows reference.
+        for (final Supplier<Stream<?>> factory : List.<Supplier<Stream<?>>> of(matrix::mainDiagonalStream, matrix::antiDiagonalStream, matrix::rowMajorStream,
+                matrix::columnMajorStream, matrix::rowStreams, matrix::columnStreams)) {
+            final ObjIteratorEx<?> byCount = (ObjIteratorEx<?>) factory.get().iterator();
+            assertTrue(byCount.count() > 0);
+            assertFalse(retains(byCount, rawBacking));
+
+            final ObjIteratorEx<?> byList = (ObjIteratorEx<?>) factory.get().iterator();
+            assertFalse(byList.toList().isEmpty());
+            assertFalse(retains(byList, rawBacking));
+
+            final ObjIteratorEx<?> byArray = (ObjIteratorEx<?>) factory.get().iterator();
+            assertTrue(byArray.toArray(new Object[0]).length > 0);
+            assertFalse(retains(byArray, rawBacking));
+        }
+
+        // Tiled columnMajorStream.toArray matches element-by-element column-major order (both full and partially consumed).
+        final ObjIteratorEx<Integer> colIt = (ObjIteratorEx<Integer>) matrix.columnMajorStream().iterator();
+        assertEquals(Integer.valueOf(0), colIt.next());
+        assertEquals(Integer.valueOf(100), colIt.next());
+        final Integer[] remainingCols = colIt.toArray(new Integer[0]);
+        assertFalse(retains(colIt, rawBacking));
+        final List<Integer> expectedColMajor = matrix.columnMajorStream().skip(2).toList();
+        assertArrayEquals(expectedColMajor.toArray(new Integer[0]), remainingCols);
+
+        // Single-row columnMajorStream.toArray fast path and fail-fast ArrayStoreException before large allocation.
+        final Matrix<Integer> oneRow = Matrix.copyOf(Integer.class, new Integer[][] { backing[0] });
+        final ObjIteratorEx<Integer> oneRowColIt = (ObjIteratorEx<Integer>) oneRow.columnMajorStream().iterator();
+        assertThrows(ArrayStoreException.class, () -> oneRowColIt.toArray(new String[0]));
+        assertArrayEquals(backing[0], oneRowColIt.toArray(new Integer[0]));
+
+        // Degenerate N x 0 rowStreams and 0 x N columnStreams across all 9 matrix classes retain neither matrix nor backing rows.
+        final List<AbstractMatrix<?, ?, ?, ?, ?>> nx0All = List.of(BooleanMatrix.wrap(new boolean[3][0]), ByteMatrix.wrap(new byte[3][0]),
+                CharMatrix.wrap(new char[3][0]), ShortMatrix.wrap(new short[3][0]), IntMatrix.wrap(new int[3][0]), LongMatrix.wrap(new long[3][0]),
+                FloatMatrix.wrap(new float[3][0]), DoubleMatrix.wrap(new double[3][0]), Matrix.wrap(String.class, new String[3][0]));
+        for (final AbstractMatrix<?, ?, ?, ?, ?> m : nx0All) {
+            final Object rs = m.rowStreams();
+            assertFalse(retains(rs, m), m.getClass().getSimpleName() + " rowStreams retained matrix");
+            // Keep the transposed instance: each transpose() call returns a new matrix.
+            final AbstractMatrix<?, ?, ?, ?, ?> transposed = m.transpose();
+            final Object cs = transposed.columnStreams();
+            assertFalse(retains(cs, transposed), m.getClass().getSimpleName() + " columnStreams retained matrix");
+        }
+    }
+
+    @Test
+    void rangeAndRangeClosedReportStepParameterNameWhenZeroAcrossAllFiveTypes() {
+        final List<Supplier<?>> zeroStepCalls = List.of(() -> ByteMatrix.range((byte) 0, (byte) 4, (byte) 0),
+                () -> ByteMatrix.rangeClosed((byte) 0, (byte) 4, (byte) 0), () -> ShortMatrix.range((short) 0, (short) 4, (short) 0),
+                () -> ShortMatrix.rangeClosed((short) 0, (short) 4, (short) 0), () -> CharMatrix.range('a', 'e', 0), () -> CharMatrix.rangeClosed('a', 'e', 0),
+                () -> IntMatrix.range(0, 4, 0), () -> IntMatrix.rangeClosed(0, 4, 0), () -> LongMatrix.range(0L, 4L, 0L),
+                () -> LongMatrix.rangeClosed(0L, 4L, 0L));
+
+        for (final Supplier<?> call : zeroStepCalls) {
+            final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, call::get);
+            assertTrue(ex.getMessage().contains("step"), ex.getMessage());
+            assertFalse(ex.getMessage().contains("'by'"), ex.getMessage());
+        }
+    }
+
+    @Test
+    void booleanMatrixNotNotInPlaceCountFalseNoneTrueToIntMatrixAndParallelPredicatesWork() {
+        assertSame(BooleanMatrix.empty(), BooleanMatrix.empty().not());
+        assertSame(IntMatrix.empty(), BooleanMatrix.empty().toIntMatrix());
+
+        final BooleanMatrix zx3 = BooleanMatrix.random(0, 3, new Random(1));
+        assertEquals(0, zx3.not().rowCount());
+        assertEquals(3, zx3.not().columnCount());
+        assertEquals(0, zx3.toIntMatrix().rowCount());
+        assertEquals(3, zx3.toIntMatrix().columnCount());
+        assertEquals(0L, zx3.countFalse());
+        assertTrue(zx3.noneTrue());
+
+        final BooleanMatrix small = BooleanMatrix.wrap(new boolean[][] { { true, false, true }, { false, false, true } });
+        assertEquals(3L, small.countTrue());
+        assertEquals(3L, small.countFalse());
+        assertFalse(small.noneTrue());
+        assertTrue(BooleanMatrix.wrap(new boolean[2][2]).noneTrue());
+        assertEquals(BooleanMatrix.wrap(new boolean[][] { { false, true, false }, { true, true, false } }), small.not());
+        assertEquals(IntMatrix.wrap(new int[][] { { 1, 0, 1 }, { 0, 0, 1 } }), small.toIntMatrix());
+
+        final BooleanMatrix inPlace = small.copy();
+        inPlace.notInPlace();
+        assertEquals(small.not(), inPlace);
+
+        // Parallel execution parity across FORCE_OFF, AUTO, and FORCE_ON.
+        final BooleanMatrix large = BooleanMatrix.random(400, 400, new Random(7));
+        final BooleanMatrix expectedNot = under(ParallelMode.FORCE_OFF, large::not);
+        final IntMatrix expectedInts = under(ParallelMode.FORCE_OFF, large::toIntMatrix);
+        assertEquals(expectedNot, under(ParallelMode.FORCE_ON, large::not));
+        assertEquals(expectedInts, under(ParallelMode.FORCE_ON, large::toIntMatrix));
+
+        final BooleanMatrix largeInPlace = large.copy();
+        Matrices.runWithParallelMode(ParallelMode.FORCE_ON, largeInPlace::notInPlace);
+        assertEquals(expectedNot, largeInPlace);
+
+        final boolean[][] allOnes = new boolean[300][300];
+        for (final boolean[] row : allOnes) {
+            Arrays.fill(row, true);
+        }
+        final BooleanMatrix allTrueMat = BooleanMatrix.wrap(allOnes);
+        assertTrue(under(ParallelMode.FORCE_ON, allTrueMat::allTrue));
+        assertTrue(under(ParallelMode.FORCE_ON, allTrueMat::anyTrue));
+        assertFalse(under(ParallelMode.FORCE_ON, allTrueMat::noneTrue));
+        allOnes[250][250] = false;
+        assertFalse(under(ParallelMode.FORCE_ON, allTrueMat::allTrue));
+        assertTrue(under(ParallelMode.FORCE_ON, allTrueMat::anyTrue));
+
+        final BooleanMatrix allFalseMat = BooleanMatrix.wrap(new boolean[300][300]);
+        assertFalse(under(ParallelMode.FORCE_ON, allFalseMat::anyTrue));
+        assertTrue(under(ParallelMode.FORCE_ON, allFalseMat::noneTrue));
+    }
+
+    @Test
+    void charMatrixWidenedAndExactArithmeticAndWideTiledMultiplicationsWork() {
+        final CharMatrix a = CharMatrix.wrap(new char[][] { { (char) 40_000, (char) 10 }, { (char) 5, (char) 60_000 } });
+        final CharMatrix b = CharMatrix.wrap(new char[][] { { (char) 30_000, (char) 20 }, { (char) 5, (char) 5_535 } });
+
+        assertEquals(IntMatrix.wrap(new int[][] { { 70_000, 30 }, { 10, 65_535 } }), a.addWidened(b));
+        assertEquals(IntMatrix.wrap(new int[][] { { 10_000, -10 }, { 0, 54_465 } }), a.subtractWidened(b));
+        assertThrows(ArithmeticException.class, () -> a.addExact(b));
+        assertThrows(ArithmeticException.class, () -> a.subtractExact(b));
+
+        final CharMatrix exactLeft = CharMatrix.wrap(new char[][] { { (char) 100, (char) 200 }, { (char) 300, (char) 400 } });
+        final CharMatrix exactRight = CharMatrix.wrap(new char[][] { { (char) 10, (char) 20 }, { (char) 30, (char) 40 } });
+        for (final ParallelMode mode : new ParallelMode[] { ParallelMode.FORCE_OFF, ParallelMode.FORCE_ON }) {
+            assertEquals(CharMatrix.wrap(new char[][] { { (char) 110, (char) 220 }, { (char) 330, (char) 440 } }),
+                    under(mode, () -> exactLeft.addExact(exactRight)));
+            assertEquals(CharMatrix.wrap(new char[][] { { (char) 90, (char) 180 }, { (char) 270, (char) 360 } }),
+                    under(mode, () -> exactLeft.subtractExact(exactRight)));
+            assertEquals(CharMatrix.wrap(new char[][] { { (char) 7_000, (char) 10_000 }, { (char) 15_000, (char) 22_000 } }),
+                    under(mode, () -> exactLeft.matrixMultiplyExact(exactRight)));
+            assertEquals(LongMatrix.wrap(new long[][] { { 7_000L, 10_000L }, { 15_000L, 22_000L } }),
+                    under(mode, () -> exactLeft.matrixMultiplyWidened(exactRight)));
+        }
+
+        final CharMatrix maxChars = CharMatrix.wrap(new char[][] { { '\uFFFF', '\uFFFF' } });
+        final CharMatrix maxCol = CharMatrix.wrap(new char[][] { { '\uFFFF' }, { '\uFFFF' } });
+        assertEquals(2L * 65_535L * 65_535L, under(ParallelMode.FORCE_ON, () -> maxChars.matrixMultiplyWidened(maxCol)).get(0, 0));
+        assertThrows(ArithmeticException.class, () -> maxChars.matrixMultiplyExact(maxCol));
+        assertSame(CharMatrix.empty(), CharMatrix.empty().addExact(CharMatrix.empty()));
+        assertSame(IntMatrix.empty(), CharMatrix.empty().addWidened(CharMatrix.empty()));
+        assertSame(LongMatrix.empty(), CharMatrix.empty().matrixMultiplyWidened(CharMatrix.empty()));
+        assertSame(CharMatrix.empty(), CharMatrix.empty().matrixMultiplyExact(CharMatrix.empty()));
+
+        // Wide multiplications crossing MATRIX_MULTIPLY_CHAR_TILE_J (8192) and MATRIX_MULTIPLY_BYTE_TILE_J (16384).
+        final char[][] wideCharRight = new char[2][8_300];
+        Arrays.fill(wideCharRight[0], (char) 2);
+        Arrays.fill(wideCharRight[1], (char) 3);
+        final CharMatrix wideCharProduct = CharMatrix.wrap(new char[][] { { (char) 5, (char) 7 } }).matrixMultiply(CharMatrix.wrap(wideCharRight));
+        assertEquals((char) 31, wideCharProduct.get(0, 0));
+        assertEquals((char) 31, wideCharProduct.get(0, 8_299));
+
+        final byte[][] wideByteRight = new byte[2][16_500];
+        Arrays.fill(wideByteRight[0], (byte) 2);
+        Arrays.fill(wideByteRight[1], (byte) 3);
+        final ByteMatrix wideByteProduct = ByteMatrix.wrap(new byte[][] { { 5, 7 } }).matrixMultiply(ByteMatrix.wrap(wideByteRight));
+        assertEquals((byte) 31, wideByteProduct.get(0, 0));
+        assertEquals((byte) 31, wideByteProduct.get(0, 16_499));
+    }
+
+    @Test
+    void longAndIntMatrixExact160BitAccumulationVectorFastPathsAndWideningFactoriesWork() {
+        // LongMatrix.from(byte[][], short[][], char[][]) lossless widening (signed byte/short, unsigned char).
+        assertEquals(LongMatrix.wrap(new long[][] { { -128L, 0L, 127L } }), LongMatrix.from(new byte[][] { { Byte.MIN_VALUE, 0, Byte.MAX_VALUE } }));
+        assertEquals(LongMatrix.wrap(new long[][] { { -32_768L, 0L, 32_767L } }), LongMatrix.from(new short[][] { { Short.MIN_VALUE, 0, Short.MAX_VALUE } }));
+        assertEquals(LongMatrix.wrap(new long[][] { { 0L, 65L, 65_535L } }), LongMatrix.from(new char[][] { { '\0', 'A', '\uFFFF' } }));
+        assertSame(LongMatrix.empty(), LongMatrix.from(new byte[0][0]));
+        assertSame(LongMatrix.empty(), LongMatrix.from(new short[0][0]));
+        assertSame(LongMatrix.empty(), LongMatrix.from(new char[0][0]));
+
+        // LongMatrix.toIntMatrix parallel execution parity.
+        final LongMatrix bigLongs = LongMatrix.random(300, 300, new Random(19));
+        assertEquals(under(ParallelMode.FORCE_OFF, bigLongs::toIntMatrix), under(ParallelMode.FORCE_ON, bigLongs::toIntMatrix));
+
+        // 160-bit signed carry accumulation in LongMatrix.matrixMultiplyExact across multi-column & single-column shapes:
+        // 5 * (Long.MIN_VALUE * Long.MIN_VALUE) = +5 * 2^126 = 2^128 + 2^126 (spills past 128 bits into the high carry word),
+        // and 10 * ((1L << 62) * Long.MIN_VALUE) = -10 * 2^125 = -5 * 2^126 cancels it back to 42L.
+        final long[] row0 = new long[16];
+        Arrays.fill(row0, 0, 5, Long.MIN_VALUE);
+        Arrays.fill(row0, 5, 15, 1L << 62);
+        row0[15] = 42L;
+        final long[] row1 = new long[16];
+        row1[0] = 1L;
+        row1[1] = -1L;
+        row1[15] = Long.MIN_VALUE;
+        final long[][] rightRows = new long[16][2];
+        for (int k = 0; k < 15; k++) {
+            rightRows[k][0] = Long.MIN_VALUE;
+            rightRows[k][1] = 1L;
+        }
+        rightRows[15][0] = 1L;
+        rightRows[15][1] = 1L;
+        final LongMatrix left160 = LongMatrix.wrap(new long[][] { row0, row1 });
+        final LongMatrix right160 = LongMatrix.wrap(rightRows);
+
+        for (final ParallelMode mode : new ParallelMode[] { ParallelMode.FORCE_OFF, ParallelMode.FORCE_ON }) {
+            final LongMatrix col0Only = right160.copyRegion(0, 16, 0, 1);
+            final LongMatrix exactVec = under(mode, () -> left160.matrixMultiplyExact(col0Only));
+            assertEquals(42L, exactVec.get(0, 0));
+            assertEquals(Long.MIN_VALUE, exactVec.get(1, 0));
+
+            final LongMatrix twoCols = col0Only.stackHorizontally(col0Only);
+            final LongMatrix exactMat = under(mode, () -> left160.matrixMultiplyExact(twoCols));
+            assertEquals(42L, exactMat.get(0, 0));
+            assertEquals(42L, exactMat.get(0, 1));
+            assertEquals(Long.MIN_VALUE, exactMat.get(1, 0));
+
+            // Column 1 has 5 * (-2^63) + 10 * 2^62 + 42 = -42 + 42? Wait: 10 * 2^62 = 5 * 2^63, which cancels 5 * (-2^63),
+            // whereas row 1 column 1 has 1 + (-1) + Long.MIN_VALUE = Long.MIN_VALUE; make row0[15] * right[15][1] overflow column 1:
+            rightRows[0][1] = -1L; // flips one Long.MIN_VALUE term by +2 * 2^63 -> +2^64 + 42, overflowing long!
+            final LongMatrix overflowingRight = LongMatrix.wrap(rightRows);
+            assertThrows(ArithmeticException.class, () -> under(mode, () -> left160.matrixMultiplyExact(overflowingRight)));
+            rightRows[0][1] = 1L;
+        }
+
+        // IntMatrix packed K x 1 matrix-vector multiply past MATRIX_VECTOR_CHUNK (65,536) in sequential and parallel modes.
+        final int inner = 70_000;
+        final int[][] iLeft = new int[3][inner];
+        final int[][] iRight = new int[inner][1];
+        final Random rnd = new Random(53);
+        final long[] expectedWidened = new long[3];
+        for (int k = 0; k < inner; k++) {
+            final int rv = rnd.nextInt(41) - 20;
+            iRight[k][0] = rv;
+            for (int i = 0; i < 3; i++) {
+                final int lv = rnd.nextInt(41) - 20;
+                iLeft[i][k] = lv;
+                expectedWidened[i] += (long) lv * rv;
+            }
+        }
+        final IntMatrix il = IntMatrix.wrap(iLeft);
+        final IntMatrix ir = IntMatrix.wrap(iRight);
+        for (final ParallelMode mode : new ParallelMode[] { ParallelMode.FORCE_OFF, ParallelMode.FORCE_ON }) {
+            final IntMatrix prod = under(mode, () -> il.matrixMultiply(ir));
+            final LongMatrix wideProd = under(mode, () -> il.matrixMultiplyWidened(ir));
+            final IntMatrix exactProd = under(mode, () -> il.matrixMultiplyExact(ir));
+            final LongMatrix wideExactProd = under(mode, () -> il.matrixMultiplyWidenedExact(ir));
+            for (int i = 0; i < 3; i++) {
+                assertEquals((int) expectedWidened[i], prod.get(i, 0));
+                assertEquals(expectedWidened[i], wideProd.get(i, 0));
+                assertEquals((int) expectedWidened[i], exactProd.get(i, 0));
+                assertEquals(expectedWidened[i], wideExactProd.get(i, 0));
+            }
+        }
+    }
+
+    @Test
+    void floatMatrixWideningFromFactoriesUnseededRandomAndAdaptiveTiledTransposeRotationsWork() {
+        assertEquals(FloatMatrix.wrap(new float[][] { { -128.0f, 0.0f, 127.0f } }), FloatMatrix.from(new byte[][] { { Byte.MIN_VALUE, 0, Byte.MAX_VALUE } }));
+        assertEquals(FloatMatrix.wrap(new float[][] { { -32_768.0f, 0.0f, 32_767.0f } }),
+                FloatMatrix.from(new short[][] { { Short.MIN_VALUE, 0, Short.MAX_VALUE } }));
+        assertEquals(FloatMatrix.wrap(new float[][] { { 0.0f, 65.0f, 65_535.0f } }), FloatMatrix.from(new char[][] { { '\0', 'A', '\uFFFF' } }));
+        assertEquals(FloatMatrix.wrap(new float[][] { { -1_000_000_000_000L, (float) Long.MAX_VALUE } }),
+                under(ParallelMode.FORCE_ON, () -> FloatMatrix.from(new long[][] { { -1_000_000_000_000L, Long.MAX_VALUE } })));
+        assertSame(FloatMatrix.empty(), FloatMatrix.from(new long[0][0]));
+        assertSame(FloatMatrix.empty(), FloatMatrix.from(new byte[0][0]));
+        assertSame(FloatMatrix.empty(), FloatMatrix.from(new short[0][0]));
+        assertSame(FloatMatrix.empty(), FloatMatrix.from(new char[0][0]));
+
+        // Unseeded ShortMatrix.random and CharMatrix.random with odd column count carry leftover 16-bit chunks across rows.
+        final ShortMatrix randShorts = ShortMatrix.random(7, 3);
+        assertEquals(7, randShorts.rowCount());
+        assertEquals(3, randShorts.columnCount());
+        final CharMatrix randChars = CharMatrix.random(7, 3);
+        assertEquals(7, randChars.rowCount());
+        assertEquals(3, randChars.columnCount());
+
+        // Adaptive outer-tile loop order on both tall (96 x 12) and wide (12 x 96) matrices across transpose, rotate90, rotate270.
+        for (final int[] shape : new int[][] { { 96, 12 }, { 12, 96 } }) {
+            final int r = shape[0];
+            final int c = shape[1];
+            final Random random = new Random(101);
+            final List<AbstractMatrix<?, ?, ?, ?, ?>> samples = List.of(BooleanMatrix.random(r, c, random), ByteMatrix.random(r, c, random),
+                    CharMatrix.random(r, c, random), ShortMatrix.random(r, c, random), IntMatrix.random(r, c, random), LongMatrix.random(r, c, random),
+                    FloatMatrix.random(r, c, random), DoubleMatrix.random(r, c, random), IntMatrix.random(r, c, random).boxed());
+
+            for (final AbstractMatrix<?, ?, ?, ?, ?> m : samples) {
+                assertEquals(m, m.transpose().transpose(), m.getClass().getSimpleName());
+                assertEquals(m, m.rotate90().rotate270(), m.getClass().getSimpleName());
+                assertEquals(m.rotate180(), m.rotate90().rotate90(), m.getClass().getSimpleName());
+            }
+        }
+
+        // Tiled columnMajorStream.toArray on FloatMatrix and CharMatrix (80 x 80 and 1 x 80).
+        final FloatMatrix fm = FloatMatrix.random(80, 80, new Random(77));
+        assertArrayEquals(fm.transpose().flatten().toArray(), fm.columnMajorStream().toArray());
+        final FloatMatrix fmRow = FloatMatrix.random(1, 80, new Random(78));
+        assertArrayEquals(fmRow.rowCopy(0), fmRow.columnMajorStream().toArray());
+
+        final CharMatrix cm = CharMatrix.random(80, 80, new Random(79));
+        assertArrayEquals(cm.transpose().flatten().toArray(), cm.columnMajorStream().toArray());
     }
 }

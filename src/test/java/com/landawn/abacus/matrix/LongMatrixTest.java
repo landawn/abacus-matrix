@@ -4894,22 +4894,23 @@ class LongMatrixTest extends MatrixTestSupport {
     class MatrixMultiplyExactTests {
 
         @Test
-        public void testMatrixMultiplyExact_IntermediateOverflowThrowsEvenWhenTermsCancel() {
+        public void testMatrixMultiplyExact_AcceptsIntermediateOverflowWhenTermsCancel() {
             final LongMatrix column = LongMatrix.wrap(new long[][] { { 1L }, { 1L }, { 1L } });
 
-            // The documented limitation: the running sum MAX + 1 overflows before the -1 term cancels it.
+            // Intermediate running sum MAX + 1 exceeds Long.MAX_VALUE, but the -1 term brings the exact dot product back into long range.
             final LongMatrix cancellingSum = LongMatrix.wrap(new long[][] { { Long.MAX_VALUE, 1L, -1L } });
-            assertThrows(ArithmeticException.class, () -> cancellingSum.matrixMultiplyExact(column));
+            assertEquals(Long.MAX_VALUE, cancellingSum.matrixMultiplyExact(column).get(0, 0));
             assertEquals(Long.MAX_VALUE, cancellingSum.matrixMultiply(column).get(0, 0));
 
-            // The same terms in an order that never leaves the long range succeed.
+            // The same terms in any k order produce the identical exact result.
             final LongMatrix reordered = LongMatrix.wrap(new long[][] { { Long.MAX_VALUE, -1L, 1L } });
             assertEquals(Long.MAX_VALUE, reordered.matrixMultiplyExact(column).get(0, 0));
 
-            // A single overflowing product throws even if a later product would cancel it.
+            // Individual 128-bit products (+2^64 and -2^64) that cancel to 0 succeed, whereas an uncancelled +2^63 overflows.
             final LongMatrix bigTerms = LongMatrix.wrap(new long[][] { { 1L << 62, -(1L << 62) } });
             final LongMatrix fours = LongMatrix.wrap(new long[][] { { 4L }, { 4L } });
-            assertThrows(ArithmeticException.class, () -> bigTerms.matrixMultiplyExact(fours));
+            assertEquals(0L, bigTerms.matrixMultiplyExact(fours).get(0, 0));
+            assertThrows(ArithmeticException.class, () -> bigTerms.matrixMultiplyExact(LongMatrix.wrap(new long[][] { { 4L }, { 2L } })));
 
             // Degenerate shapes keep the exact product's shape.
             final LongMatrix nx0 = LongMatrix.wrap(new long[][] { {}, {} });

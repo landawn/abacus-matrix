@@ -21,7 +21,6 @@ import java.util.NoSuchElementException;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.util.Arrays;
-import com.landawn.abacus.util.Arrays.ff;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.InternalUtil;
@@ -82,6 +81,8 @@ import com.landawn.abacus.util.stream.Stream;
  * @see ByteMatrix
  * @see CharMatrix
  * @see BooleanMatrix
+ * @see AbstractMatrix
+ * @see Matrices
  */
 public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Stream<Stream<T>>, Matrix<T>> {
 
@@ -278,12 +279,13 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Validates an element token and boxes primitive scalar types.
+     * Validates an element token, rejects array types that would exceed the JVM 255-dimension array limit
+     * once placed inside a two-dimensional matrix array, and boxes primitive scalar types.
      *
      * @param <T> the element type
      * @param elementType the requested element type
      * @return the normalized type
-     * @throws IllegalArgumentException if {@code elementType} is {@code null} or {@code void.class}
+     * @throws IllegalArgumentException if {@code elementType} is {@code null}, {@code void.class}, or an array type with more than 253 dimensions
      */
     @SuppressWarnings("unchecked")
     private static <T> Class<T> normalizeElementType(final Class<T> elementType) throws IllegalArgumentException {
@@ -291,6 +293,24 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
         // void.class is primitive but ClassUtil.wrap leaves it unchanged and no array of it can exist, so
         // without this check it fails deep inside array allocation with a message-less exception.
         N.checkArgument(elementType != void.class, "Element type cannot be void.class");
+
+        if (elementType.isArray()) {
+            int dims = 0;
+
+            for (Class<?> type = elementType; type.isArray(); type = type.getComponentType()) {
+                dims++;
+            }
+
+            // Matrix storage adds two array dimensions (T[][]), so any element type above 253 dimensions
+            // cannot be represented by the JVM; reject upfront before inspecting data arguments.
+            if (dims > 253) {
+                throw new IllegalArgumentException(
+                        "Element type " + elementType.getTypeName() + " has too many array dimensions for a matrix array (the JVM limit is 255)");
+            }
+
+            return elementType;
+        }
+
         // Only a primitive SCALAR has a wrapper here. ClassUtil.wrap also rewrites primitive array
         // types (int[] -> Integer[]), which would break Matrix<int[]>: its rows really are int[][],
         // so a wrapped element type would no longer match the backing storage.
@@ -313,7 +333,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * @return a new, exactly typed outer array holding the validated rows
      * @throws IllegalArgumentException if the type is null or {@code void.class}, the rows are null, any row is null, a row has a different
      *         runtime component type, or the outer array has a different runtime element type (a proper supertype is accepted only with
-     *         {@code acceptErasedHolder}); or if a re-homed outer array would exceed the JVM limit of 255 array dimensions
+     *         {@code acceptErasedHolder}); or if adding two array dimensions to {@code elementType} would exceed the JVM limit of 255
      */
     @SuppressWarnings("unchecked")
     private static <T> T[][] requireExactStorage(final Class<T> elementType, final T[][] rows, final boolean acceptErasedHolder)
@@ -330,50 +350,58 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                             normalizedType.getTypeName(), actualElementType.getTypeName()));
         }
 
-        // Reflective allocation (not Class.arrayType()) keeps an over-255-dimension type an IllegalArgumentException.
-        final Class<?> expectedRowType = rehome ? java.lang.reflect.Array.newInstance(normalizedType, 0).getClass() : rows.getClass().getComponentType();
+        // normalizeElementType guarantees at most 253 dimensions on normalizedType, so arrayType() is at most 254.
+        final Class<?> expectedRowType = rehome ? normalizedType.arrayType() : rows.getClass().getComponentType();
         // Never validate the caller's live array: result is passed directly to the trusted constructor, so a
         // concurrent write between validation and storage could otherwise slip a null, mismatched, or covariant
         // row into this matrix. An exact holder is snapshotted with clone() and its snapshot validated; a
         // re-homed holder is copied into the exactly typed array, reading each caller row only once.
-        final T[][] result = rehome ? (T[][]) java.lang.reflect.Array.newInstance(expectedRowType, rows.length) : rows.clone();
+        final int len = rows.length;
+        final T[][] result = rehome ? (T[][]) java.lang.reflect.Array.newInstance(expectedRowType, len) : rows.clone();
 
-        for (int i = 0; i < result.length; i++) {
-            final T[] row = rehome ? rows[i] : result[i];
-            N.checkArgument(row != null, "Row {} cannot be null", i);
-            if (row.getClass() != expectedRowType) {
-                throw new IllegalArgumentException(
-                        formatMsg("Row {} must have exact runtime type {} but has {}. Use copyOf(Class, Object[][]) to canonicalize covariant rows", i,
-                                expectedRowType.getTypeName(), row.getClass().getTypeName()));
-            }
-
-            if (rehome) {
-                result[i] = row;
-            }
-        }
-
-        // Validate rectangularity and distinct row identities directly on the private snapshot so callers
-        // can pass result straight to the trusted constructor without cloning the outer array a second time.
-        final int len = result.length;
         if (len > 0) {
-            final int expectedColumns = result[0].length;
-            final RowIdentityIndex seenRows = len > SMALL_ROW_IDENTITY_SCAN_LIMIT ? new RowIdentityIndex(result, len) : null;
+            // Validate nullness, exact runtime row type, rectangularity, and distinct row identities in a single
+            // row-index-ordered pass so row i is validated completely before row i + 1 is inspected.
+            RowIdentityIndex seenRows = null;
+            int expectedColumns = 0;
 
             for (int i = 0; i < len; i++) {
-                final T[] row = result[i];
-                if (row.length != expectedColumns) {
-                    throw new IllegalArgumentException(formatMsg(MSG_NOT_RECTANGULAR, expectedColumns, i, row.length));
+                final T[] row = rehome ? rows[i] : result[i];
+                N.checkArgument(row != null, "Row {} cannot be null", i);
+
+                if (row.getClass() != expectedRowType) {
+                    throw new IllegalArgumentException(
+                            formatMsg("Row {} must have exact runtime type {} but has {}. Use copyOf(Class, Object[][]) to canonicalize covariant rows", i,
+                                    expectedRowType.getTypeName(), row.getClass().getTypeName()));
                 }
 
-                if (seenRows != null) {
-                    final int firstIndex = seenRows.add(i);
-                    if (firstIndex >= 0) {
-                        throw new IllegalArgumentException(formatMsg(MSG_DUPLICATE_ROW, i, firstIndex));
+                if (rehome) {
+                    result[i] = row;
+                }
+
+                if (i == 0) {
+                    expectedColumns = row.length;
+
+                    if (len > SMALL_ROW_IDENTITY_SCAN_LIMIT) {
+                        seenRows = new RowIdentityIndex(result, len);
+                        seenRows.add(0);
                     }
                 } else {
-                    for (int j = 0; j < i; j++) {
-                        if (result[j] == row) {
-                            throw new IllegalArgumentException(formatMsg(MSG_DUPLICATE_ROW, i, j));
+                    if (row.length != expectedColumns) {
+                        throw new IllegalArgumentException(formatMsg(MSG_NOT_RECTANGULAR, expectedColumns, i, row.length));
+                    }
+
+                    if (seenRows != null) {
+                        final int firstIndex = seenRows.add(i);
+
+                        if (firstIndex >= 0) {
+                            throw new IllegalArgumentException(formatMsg(MSG_DUPLICATE_ROW, i, firstIndex));
+                        }
+                    } else {
+                        for (int j = 0; j < i; j++) {
+                            if (result[j] == row) {
+                                throw new IllegalArgumentException(formatMsg(MSG_DUPLICATE_ROW, i, j));
+                            }
                         }
                     }
                 }
@@ -394,6 +422,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      */
     @SuppressWarnings("unchecked")
     private static <T> T[] newIndependentRow(final Class<T> elementType, final int length) {
+        if (elementType == Object.class) {
+            return (T[]) new Object[length];
+        }
+
         // N.newArray may reuse a cached zero-length array. Reflection always allocates a fresh
         // row, preserving the invariant that every logical row has independent storage.
         return length == 0 ? (T[]) java.lang.reflect.Array.newInstance(elementType, 0) : N.newArray(elementType, length);
@@ -671,6 +703,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * @throws ArrayStoreException if a source value is not assignable to {@code elementType}
      */
     @SafeVarargs
+    @SuppressWarnings("unchecked")
     public static <T> Matrix<T> copyOf(final Class<T> elementType, final T[]... a) throws IllegalArgumentException, ArrayStoreException {
         final Class<T> normalizedType = normalizeElementType(elementType);
         N.checkArgNotNull(a, "Matrix array cannot be null");
@@ -697,11 +730,24 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             }
         }
 
-        final T[][] copy = Matrices.newMatrixArray(rowCount, columnCount, normalizedType);
+        if (columnCount == 0) {
+            return newResult(Matrices.newMatrixArray(rowCount, 0, normalizedType), null, 0);
+        }
 
-        if (columnCount > 0) {
-            for (int i = 0; i < rowCount; i++) {
-                System.arraycopy(rows[i], 0, copy[i], 0, columnCount);
+        // Reuse the private outer snapshot when its component type already matches expectedRowType,
+        // replacing each slot in place with an independent clone or widened row copy.
+        final Class<T[]> expectedRowType = (Class<T[]>) normalizedType.arrayType();
+        final T[][] copy = rows.getClass().getComponentType() == expectedRowType ? rows : N.newArray(expectedRowType, rowCount);
+
+        for (int i = 0; i < rowCount; i++) {
+            final T[] src = rows[i];
+
+            if (src.getClass() == expectedRowType) {
+                copy[i] = src.clone();
+            } else {
+                final T[] dst = newIndependentRow(normalizedType, columnCount);
+                System.arraycopy(src, 0, dst, 0, columnCount);
+                copy[i] = dst;
             }
         }
 
@@ -1436,10 +1482,19 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
         checkColumnIndex(columnIndex);
         N.checkArgNotNull(column, cs.column);
         N.checkArgument(column.length == rowCount, MSG_COLUMN_LENGTH_MISMATCH, rowCount, column.length);
-        final T[] values = snapshotIfBackingRow(column);
 
-        for (int i = 0; i < rowCount; i++) {
-            a[i][columnIndex] = values[i];
+        if (rowCount == columnCount) {
+            // column can alias a backing row only on a square matrix, and only column[columnIndex] can be
+            // overwritten before step i = columnIndex reads it; saving that single cell avoids an O(rowCount) scan and copy.
+            final T saved = column[columnIndex];
+
+            for (int i = 0; i < rowCount; i++) {
+                a[i][columnIndex] = i == columnIndex ? saved : column[i];
+            }
+        } else {
+            for (int i = 0; i < rowCount; i++) {
+                a[i][columnIndex] = column[i];
+            }
         }
     }
 
@@ -1795,7 +1850,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
         final T[][] rows = a;
 
         if (Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachBlockInParallel(rowCount, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+            Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final T[] currentRow = rows[i];
 
@@ -1858,7 +1913,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
         final T[][] rows = a;
 
         if (Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachBlockInParallel(rowCount, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+            Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final T[] currentRow = rows[i];
 
@@ -1925,7 +1980,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
         final T[][] rows = a;
 
         if (Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachBlockInParallel(rowCount, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+            Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final T[] currentRow = rows[i];
 
@@ -1991,7 +2046,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
         final T[][] rows = a;
 
         if (Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachBlockInParallel(rowCount, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+            Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final T[] currentRow = rows[i];
 
@@ -2091,7 +2146,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * @throws ArrayStoreException if the {@code mapper} result for a visited cell is not assignable to {@code targetElementType} after primitive
      *         scalar normalization
      */
-    public <R, E extends Exception> Matrix<R> map(final Throwables.Function<? super T, R, E> mapper, final Class<R> targetElementType)
+    public <R, E extends Exception> Matrix<R> map(final Throwables.Function<? super T, ? extends R, E> mapper, final Class<R> targetElementType)
             throws IllegalArgumentException, E, ArrayStoreException {
         N.checkArgNotNull(mapper, cs.mapper);
         N.checkArgNotNull(targetElementType, cs.targetElementType);
@@ -2111,7 +2166,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * @throws E if {@code mapper} throws while processing a visited cell
      * @throws ArrayStoreException if the {@code mapper} result is not assignable to {@code resultElementType}
      */
-    private <R, E extends Exception> Matrix<R> mapInternal(final Throwables.Function<? super T, R, E> mapper, final Class<R> resultElementType)
+    private <R, E extends Exception> Matrix<R> mapInternal(final Throwables.Function<? super T, ? extends R, E> mapper, final Class<R> resultElementType)
             throws IllegalArgumentException, E, ArrayStoreException {
         final R[][] result = Matrices.newMatrixArray(rowCount, columnCount, resultElementType);
 
@@ -2122,7 +2177,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
         final T[][] rows = a;
 
         if (Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachBlockInParallel(rowCount, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+            Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final T[] row = rows[i];
                     final R[] resultRow = result[i];
@@ -3532,27 +3587,48 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
         final T[][] c = newRows(columnCount, rowCount);
 
         if (shouldTileTranspose(rowCount, columnCount)) {
-            // Tile whenever both axes have >= TRANSPOSE_TILE_MIN_SIDE elements and either axis is large so source and destination
-            // stripes stay cache-resident; keep destination row i outer inside each tile for sequential
-            // stores and coalesced GC card marking.
-            for (int bi = 0; bi < columnCount;) {
-                final int iEnd = columnCount - bi > TRANSPOSE_TILE_SIZE ? bi + TRANSPOSE_TILE_SIZE : columnCount;
+            // Put whichever matrix has more rows on the outer tile loop so its row headers are swept once,
+            // while keeping destination row i outer inside each tile for sequential stores and coalesced GC card marking.
+            if (rowCount <= columnCount) {
+                for (int bi = 0; bi < columnCount;) {
+                    final int iEnd = columnCount - bi > TRANSPOSE_TILE_SIZE ? bi + TRANSPOSE_TILE_SIZE : columnCount;
 
+                    for (int bj = 0; bj < rowCount;) {
+                        final int jEnd = rowCount - bj > TRANSPOSE_TILE_SIZE ? bj + TRANSPOSE_TILE_SIZE : rowCount;
+
+                        for (int i = bi; i < iEnd; i++) {
+                            final T[] dstRow = c[i];
+
+                            for (int j = bj; j < jEnd; j++) {
+                                dstRow[j] = a[rowCount - j - 1][i];
+                            }
+                        }
+
+                        bj = jEnd;
+                    }
+
+                    bi = iEnd;
+                }
+            } else {
                 for (int bj = 0; bj < rowCount;) {
                     final int jEnd = rowCount - bj > TRANSPOSE_TILE_SIZE ? bj + TRANSPOSE_TILE_SIZE : rowCount;
 
-                    for (int i = bi; i < iEnd; i++) {
-                        final T[] dstRow = c[i];
+                    for (int bi = 0; bi < columnCount;) {
+                        final int iEnd = columnCount - bi > TRANSPOSE_TILE_SIZE ? bi + TRANSPOSE_TILE_SIZE : columnCount;
 
-                        for (int j = bj; j < jEnd; j++) {
-                            dstRow[j] = a[rowCount - j - 1][i];
+                        for (int i = bi; i < iEnd; i++) {
+                            final T[] dstRow = c[i];
+
+                            for (int j = bj; j < jEnd; j++) {
+                                dstRow[j] = a[rowCount - j - 1][i];
+                            }
                         }
+
+                        bi = iEnd;
                     }
 
                     bj = jEnd;
                 }
-
-                bi = iEnd;
             }
         } else if (rowCount <= columnCount) {
             // Untiled (an axis below TRANSPOSE_TILE_MIN_SIDE, or both below TRANSPOSE_TILE_THRESHOLD): keep the longer axis
@@ -3664,28 +3740,50 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
         final T[][] c = newRows(columnCount, rowCount);
 
         if (shouldTileTranspose(rowCount, columnCount)) {
-            // Tile whenever both axes have >= TRANSPOSE_TILE_MIN_SIDE elements and either axis is large so source and destination
-            // stripes stay cache-resident; keep destination row i outer inside each tile for sequential
-            // stores and coalesced GC card marking.
-            for (int bi = 0; bi < columnCount;) {
-                final int iEnd = columnCount - bi > TRANSPOSE_TILE_SIZE ? bi + TRANSPOSE_TILE_SIZE : columnCount;
+            // Put whichever matrix has more rows on the outer tile loop so its row headers are swept once,
+            // while keeping destination row i outer inside each tile for sequential stores and coalesced GC card marking.
+            if (rowCount <= columnCount) {
+                for (int bi = 0; bi < columnCount;) {
+                    final int iEnd = columnCount - bi > TRANSPOSE_TILE_SIZE ? bi + TRANSPOSE_TILE_SIZE : columnCount;
 
+                    for (int bj = 0; bj < rowCount;) {
+                        final int jEnd = rowCount - bj > TRANSPOSE_TILE_SIZE ? bj + TRANSPOSE_TILE_SIZE : rowCount;
+
+                        for (int i = bi; i < iEnd; i++) {
+                            final T[] dstRow = c[i];
+                            final int srcCol = columnCount - i - 1;
+
+                            for (int j = bj; j < jEnd; j++) {
+                                dstRow[j] = a[j][srcCol];
+                            }
+                        }
+
+                        bj = jEnd;
+                    }
+
+                    bi = iEnd;
+                }
+            } else {
                 for (int bj = 0; bj < rowCount;) {
                     final int jEnd = rowCount - bj > TRANSPOSE_TILE_SIZE ? bj + TRANSPOSE_TILE_SIZE : rowCount;
 
-                    for (int i = bi; i < iEnd; i++) {
-                        final T[] dstRow = c[i];
-                        final int srcCol = columnCount - i - 1;
+                    for (int bi = 0; bi < columnCount;) {
+                        final int iEnd = columnCount - bi > TRANSPOSE_TILE_SIZE ? bi + TRANSPOSE_TILE_SIZE : columnCount;
 
-                        for (int j = bj; j < jEnd; j++) {
-                            dstRow[j] = a[j][srcCol];
+                        for (int i = bi; i < iEnd; i++) {
+                            final T[] dstRow = c[i];
+                            final int srcCol = columnCount - i - 1;
+
+                            for (int j = bj; j < jEnd; j++) {
+                                dstRow[j] = a[j][srcCol];
+                            }
                         }
+
+                        bi = iEnd;
                     }
 
                     bj = jEnd;
                 }
-
-                bi = iEnd;
             }
         } else if (rowCount <= columnCount) {
             // Untiled (an axis below TRANSPOSE_TILE_MIN_SIDE, or both below TRANSPOSE_TILE_THRESHOLD): keep the longer axis
@@ -3746,27 +3844,48 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
         final T[][] c = newRows(columnCount, rowCount);
 
         if (shouldTileTranspose(rowCount, columnCount)) {
-            // Tile whenever both axes have >= TRANSPOSE_TILE_MIN_SIDE elements and either axis is large so source and destination
-            // stripes stay cache-resident; keep destination row i outer inside each tile for sequential
-            // stores and coalesced GC card marking.
-            for (int bi = 0; bi < columnCount;) {
-                final int iEnd = columnCount - bi > TRANSPOSE_TILE_SIZE ? bi + TRANSPOSE_TILE_SIZE : columnCount;
+            // Put whichever matrix has more rows on the outer tile loop so its row headers are swept once,
+            // while keeping destination row i outer inside each tile for sequential stores and coalesced GC card marking.
+            if (rowCount <= columnCount) {
+                for (int bi = 0; bi < columnCount;) {
+                    final int iEnd = columnCount - bi > TRANSPOSE_TILE_SIZE ? bi + TRANSPOSE_TILE_SIZE : columnCount;
 
+                    for (int bj = 0; bj < rowCount;) {
+                        final int jEnd = rowCount - bj > TRANSPOSE_TILE_SIZE ? bj + TRANSPOSE_TILE_SIZE : rowCount;
+
+                        for (int i = bi; i < iEnd; i++) {
+                            final T[] dstRow = c[i];
+
+                            for (int j = bj; j < jEnd; j++) {
+                                dstRow[j] = a[j][i];
+                            }
+                        }
+
+                        bj = jEnd;
+                    }
+
+                    bi = iEnd;
+                }
+            } else {
                 for (int bj = 0; bj < rowCount;) {
                     final int jEnd = rowCount - bj > TRANSPOSE_TILE_SIZE ? bj + TRANSPOSE_TILE_SIZE : rowCount;
 
-                    for (int i = bi; i < iEnd; i++) {
-                        final T[] dstRow = c[i];
+                    for (int bi = 0; bi < columnCount;) {
+                        final int iEnd = columnCount - bi > TRANSPOSE_TILE_SIZE ? bi + TRANSPOSE_TILE_SIZE : columnCount;
 
-                        for (int j = bj; j < jEnd; j++) {
-                            dstRow[j] = a[j][i];
+                        for (int i = bi; i < iEnd; i++) {
+                            final T[] dstRow = c[i];
+
+                            for (int j = bj; j < jEnd; j++) {
+                                dstRow[j] = a[j][i];
+                            }
                         }
+
+                        bi = iEnd;
                     }
 
                     bj = jEnd;
                 }
-
-                bi = iEnd;
             }
         } else if (rowCount <= columnCount) {
             // Untiled (an axis below TRANSPOSE_TILE_MIN_SIDE, or both below TRANSPOSE_TILE_THRESHOLD): keep the longer axis
@@ -3833,6 +3952,29 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             return newResult(Matrices.newMatrixArray(newRowCount, newColumnCount, elementType), elementType, newColumnCount);
         }
 
+        if (newColumnCount == columnCount) {
+            final T[][] c = N.newArray(arrayType, newRowCount);
+            final Class<T[]> rowType = arrayType;
+
+            for (int i = 0; i < rowCount; i++) {
+                final T[] row = a[i];
+
+                if (row.getClass() == rowType) {
+                    c[i] = row.clone();
+                } else {
+                    final T[] dst = newIndependentRow(elementType, columnCount);
+                    System.arraycopy(row, 0, dst, 0, columnCount);
+                    c[i] = dst;
+                }
+            }
+
+            for (int i = rowCount; i < newRowCount; i++) {
+                c[i] = newIndependentRow(elementType, columnCount);
+            }
+
+            return newResult(c, elementType, columnCount);
+        }
+
         final T[][] c = newRows(newRowCount, newColumnCount);
         final int rowLen = (int) N.min(newRowCount, ceilDiv(elementCount, newColumnCount));
 
@@ -3845,6 +3987,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             // contiguous-run copies tracked by a (srcRow, srcColumn) cursor.
             int srcRow = 0;
             int srcColumn = 0;
+            T[] src = a[0];
 
             for (int i = 0; i < rowLen; i++) {
                 final T[] dst = c[i];
@@ -3855,13 +3998,13 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                     final int chunk = N.min(columnCount - srcColumn, rowLength - copied);
                     // N.copy, not System.arraycopy: runs are as short as the source rows, and for 2-element runs
                     // System.arraycopy's call overhead made the relayout about 2x slower.
-                    N.copy(a[srcRow], srcColumn, dst, copied, chunk);
+                    N.copy(src, srcColumn, dst, copied, chunk);
                     copied += chunk;
                     srcColumn += chunk;
 
                     if (srcColumn == columnCount) {
                         srcColumn = 0;
-                        srcRow++;
+                        src = ++srcRow < rowCount ? a[srcRow] : null;
                     }
                 }
             }
@@ -4062,6 +4205,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             throw new IllegalStateException("Matrix too large to flatten: " + rowCount + " x " + columnCount);
         }
 
+        if (rowCount == 1 && columnCount <= MAX_BULK_ADD_ROW_LENGTH) {
+            return new ArrayList<>(java.util.Arrays.asList(a[0]));
+        }
+
         final List<T> result = new ArrayList<>((int) elementCount);
 
         if (columnCount >= MIN_ROW_ARRAYCOPY_LENGTH && columnCount <= MAX_BULK_ADD_ROW_LENGTH) {
@@ -4109,7 +4256,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * @param <E> the type of exception that the operation may throw
      * @param action the operation to apply to the flattened array
      * @throws IllegalArgumentException if {@code action} is {@code null}
-     * @throws ArithmeticException if {@code elementCount()} exceeds {@code Integer.MAX_VALUE} and therefore cannot be represented by one Java
+     * @throws IllegalStateException if {@code elementCount()} exceeds {@code Integer.MAX_VALUE} and therefore cannot be represented by one Java
      *         array
      * @throws E if {@code action} throws while modifying the temporary flat array
      * @throws ArrayStoreException if {@code action} stores a value incompatible with the temporary array, or a modified value cannot be stored
@@ -4119,10 +4266,34 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      */
     @Override
     public <E extends Exception> void mutateViaFlatArray(final Throwables.Consumer<? super T[], E> action)
-            throws IllegalArgumentException, ArithmeticException, E, ArrayStoreException {
+            throws IllegalArgumentException, IllegalStateException, E, ArrayStoreException {
         N.checkArgNotNull(action, cs.action);
 
-        ff.mutateViaFlatArray(a, action);
+        if (rowCount == 0) {
+            return;
+        }
+
+        if (elementCount > Integer.MAX_VALUE) {
+            throw new IllegalStateException("Matrix too large to flatten: " + rowCount + " x " + columnCount);
+        }
+
+        if (columnCount == 0) {
+            action.accept(newIndependentRow(elementType, 0));
+            return;
+        }
+
+        final int len = (int) elementCount;
+        final T[] flat = newIndependentRow(elementType, len);
+
+        for (int i = 0, offset = 0; i < rowCount; i++, offset += columnCount) {
+            System.arraycopy(a[i], 0, flat, offset, columnCount);
+        }
+
+        action.accept(flat);
+
+        for (int i = 0, offset = 0; i < rowCount; i++, offset += columnCount) {
+            System.arraycopy(flat, offset, a[i], 0, columnCount);
+        }
     }
 
     /**
@@ -4165,7 +4336,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * @deprecated Use {@link #stackVertically(Matrix, Class)} to make the writable runtime element
      *             type explicit.
      * @see #stackHorizontally(Matrix, Class)
-     * @see IntMatrix#stackVertically(IntMatrix)
+     * @see Matrices#stackVertically(Collection, Class)
      */
     @Override
     @Deprecated
@@ -4176,7 +4347,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
         @SuppressWarnings("unchecked")
         final Class<T> mergedElementType = (Class<T>) Matrices.resolveCommonAssignableType(elementType, other.elementType);
 
-        return stackVerticallyInternal(other, mergedRowCount, mergedElementType);
+        return stackVerticallyInternal(this, other, mergedRowCount, mergedElementType);
     }
 
     /**
@@ -4187,59 +4358,67 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Matrix<Integer> m1 = Matrix.wrap(Integer.class, new Integer[][] {{1, 2}, {3, 4}});
-     * Matrix<Integer> m2 = Matrix.wrap(Integer.class, new Integer[][] {{5, 6}, {7, 8}});
-     * Matrix<Integer> stacked = m1.stackVertically(m2, Integer.class);
-     * stacked.rowCount();    // returns 4
-     * stacked.rowCopy(2);    // returns [5, 6]
+     * Matrix<Double> m2 = Matrix.wrap(Double.class, new Double[][] {{5.5, 6.5}});
+     * Matrix<Number> stacked = m1.stackVertically(m2, Number.class);
+     * stacked.rowCount();    // returns 3
+     * stacked.rowCopy(2);    // returns [5.5, 6.5]
      * }</pre>
      *
+     * @param <R> the element type of the stacked result matrix
      * @param other the matrix to stack below this matrix
      * @param targetElementType the exact runtime element type for every result row; primitive scalar
      *        classes are normalized to their wrapper classes
      * @return a new vertically stacked matrix with dimensions (this.rowCount + other.rowCount) × columnCount
      * @throws IllegalArgumentException if {@code other} is {@code null}, has a different column count, or would make the merged row count
-     *         overflow {@code int}, or if {@code targetElementType} is {@code null}, {@code void.class}, or cannot safely store either operand's
-     *         runtime element type
+     *         overflow {@code int}, or if {@code targetElementType} is {@code null}, {@code void.class}, has more than 253 array dimensions, or
+     *         cannot safely store either operand's runtime element type
      * @see #stackHorizontally(Matrix, Class)
+     * @see Matrices#stackVertically(Collection, Class)
      */
-    public Matrix<T> stackVertically(final Matrix<T> other, final Class<T> targetElementType) throws IllegalArgumentException {
+    public <R> Matrix<R> stackVertically(final Matrix<? extends R> other, final Class<R> targetElementType) throws IllegalArgumentException {
         N.checkArgNotNull(other, cs.other);
         final int mergedRowCount = checkVerticalStackShape(other);
         N.checkArgNotNull(targetElementType, cs.targetElementType);
-        final Class<T> resultElementType = normalizeElementType(targetElementType);
+        final Class<R> resultElementType = normalizeElementType(targetElementType);
         checkStackElementType(resultElementType, other);
 
-        return stackVerticallyInternal(other, mergedRowCount, resultElementType);
+        return stackVerticallyInternal(this, other, mergedRowCount, resultElementType);
     }
 
     /**
      * Copies a vertical stack after the caller has validated {@code other}, {@code mergedRowCount},
      * and {@code resultElementType}.
      *
+     * @param <R> the result element type
+     * @param first the non-null top matrix
      * @param other the non-null matrix to append
      * @param mergedRowCount the validated merged row count
      * @param resultElementType the validated, normalized result element type assignable from both operands
      * @return the stacked matrix
      */
     @SuppressWarnings("unchecked")
-    private Matrix<T> stackVerticallyInternal(final Matrix<T> other, final int mergedRowCount, final Class<T> resultElementType) {
+    private static <R> Matrix<R> stackVerticallyInternal(final Matrix<?> first, final Matrix<?> other, final int mergedRowCount,
+            final Class<R> resultElementType) {
+        final int columnCount = first.columnCount;
+
         if (mergedRowCount == 0 || columnCount == 0) {
             return newResult(Matrices.newMatrixArray(mergedRowCount, columnCount, resultElementType), null, columnCount);
         }
 
-        // resultElementType is assignable from elementType (whose 2D array already exists), so it has at most
+        // resultElementType is assignable from first.elementType (whose 2D array already exists), so it has at most
         // 253 array dimensions and resultElementType.arrayType() cannot exceed the JVM 255-dimension limit.
-        final Class<T[]> resultArrayType = resultElementType == elementType ? arrayType : (Class<T[]>) resultElementType.arrayType();
-        final T[][] c = N.newArray(resultArrayType, mergedRowCount);
+        final Class<R[]> resultArrayType = resultElementType == first.elementType ? (Class<R[]>) (Class<?>) first.arrayType
+                : (Class<R[]>) resultElementType.arrayType();
+        final R[][] c = N.newArray(resultArrayType, mergedRowCount);
         int j = 0;
 
-        for (int i = 0; i < rowCount; i++) {
-            final T[] row = a[i];
+        for (int i = 0; i < first.rowCount; i++) {
+            final Object[] row = first.a[i];
 
             if (row.getClass() == resultArrayType) {
-                c[j] = row.clone();
+                c[j] = (R[]) row.clone();
             } else {
-                final T[] dst = newIndependentRow(resultElementType, columnCount);
+                final R[] dst = newIndependentRow(resultElementType, columnCount);
                 System.arraycopy(row, 0, dst, 0, columnCount);
                 c[j] = dst;
             }
@@ -4248,12 +4427,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
         }
 
         for (int i = 0; i < other.rowCount; i++) {
-            final T[] row = other.a[i];
+            final Object[] row = other.a[i];
 
             if (row.getClass() == resultArrayType) {
-                c[j] = row.clone();
+                c[j] = (R[]) row.clone();
             } else {
-                final T[] dst = newIndependentRow(resultElementType, columnCount);
+                final R[] dst = newIndependentRow(resultElementType, columnCount);
                 System.arraycopy(row, 0, dst, 0, columnCount);
                 c[j] = dst;
             }
@@ -4299,7 +4478,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * @deprecated Use {@link #stackHorizontally(Matrix, Class)} to make the writable runtime element
      *             type explicit.
      * @see #stackVertically(Matrix, Class)
-     * @see IntMatrix#stackHorizontally(IntMatrix)
+     * @see Matrices#stackHorizontally(Collection, Class)
      */
     @Override
     @Deprecated
@@ -4310,7 +4489,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
         @SuppressWarnings("unchecked")
         final Class<T> mergedElementType = (Class<T>) Matrices.resolveCommonAssignableType(elementType, other.elementType);
 
-        return stackHorizontallyInternal(other, mergedColumnCount, mergedElementType);
+        return stackHorizontallyInternal(this, other, mergedColumnCount, mergedElementType);
     }
 
     /**
@@ -4321,80 +4500,89 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Matrix<Integer> m1 = Matrix.wrap(Integer.class, new Integer[][] {{1, 2}, {3, 4}});
-     * Matrix<Integer> m2 = Matrix.wrap(Integer.class, new Integer[][] {{5}, {6}});
-     * Matrix<Integer> stacked = m1.stackHorizontally(m2, Integer.class);
+     * Matrix<Double> m2 = Matrix.wrap(Double.class, new Double[][] {{5.5}, {6.5}});
+     * Matrix<Number> stacked = m1.stackHorizontally(m2, Number.class);
      * stacked.columnCount();   // returns 3
-     * stacked.rowCopy(0);      // returns [1, 2, 5]
+     * stacked.rowCopy(0);      // returns [1, 2, 5.5]
      * }</pre>
      *
+     * @param <R> the element type of the stacked result matrix
      * @param other the matrix to stack to the right of this matrix
      * @param targetElementType the exact runtime element type for every result row; primitive scalar
      *        classes are normalized to their wrapper classes
      * @return a new horizontally stacked matrix with dimensions rowCount × (this.columnCount + other.columnCount)
      * @throws IllegalArgumentException if {@code other} is {@code null}, has a different row count, or would make the merged column count
-     *         overflow {@code int}, or if {@code targetElementType} is {@code null}, {@code void.class}, or cannot safely store either operand's
-     *         runtime element type
+     *         overflow {@code int}, or if {@code targetElementType} is {@code null}, {@code void.class}, has more than 253 array dimensions, or
+     *         cannot safely store either operand's runtime element type
      * @see #stackVertically(Matrix, Class)
+     * @see Matrices#stackHorizontally(Collection, Class)
      */
-    public Matrix<T> stackHorizontally(final Matrix<T> other, final Class<T> targetElementType) throws IllegalArgumentException {
+    public <R> Matrix<R> stackHorizontally(final Matrix<? extends R> other, final Class<R> targetElementType) throws IllegalArgumentException {
         N.checkArgNotNull(other, cs.other);
         final int mergedColumnCount = checkHorizontalStackShape(other);
         N.checkArgNotNull(targetElementType, cs.targetElementType);
-        final Class<T> resultElementType = normalizeElementType(targetElementType);
+        final Class<R> resultElementType = normalizeElementType(targetElementType);
         checkStackElementType(resultElementType, other);
 
-        return stackHorizontallyInternal(other, mergedColumnCount, resultElementType);
+        return stackHorizontallyInternal(this, other, mergedColumnCount, resultElementType);
     }
 
     /**
      * Copies a horizontal stack after the caller has validated {@code other}, {@code mergedColumnCount},
      * and {@code resultElementType}.
      *
+     * @param <R> the result element type
+     * @param first the non-null left matrix
      * @param other the non-null matrix to append
      * @param mergedColumnCount the validated merged column count
      * @param resultElementType the validated, normalized result element type assignable from both operands
      * @return the stacked matrix
      */
     @SuppressWarnings("unchecked")
-    private Matrix<T> stackHorizontallyInternal(final Matrix<T> other, final int mergedColumnCount, final Class<T> resultElementType) {
+    private static <R> Matrix<R> stackHorizontallyInternal(final Matrix<?> first, final Matrix<?> other, final int mergedColumnCount,
+            final Class<R> resultElementType) {
+        final int rowCount = first.rowCount;
+        final int leftCols = first.columnCount;
+
         if (rowCount == 0 || mergedColumnCount == 0) {
             return newResult(Matrices.newMatrixArray(rowCount, mergedColumnCount, resultElementType), null, mergedColumnCount);
         }
 
-        // resultElementType is assignable from elementType (whose 2D array already exists), so it has at most
+        // resultElementType is assignable from first.elementType (whose 2D array already exists), so it has at most
         // 253 array dimensions and resultElementType.arrayType() cannot exceed the JVM 255-dimension limit.
-        final Class<T[]> resultArrayType = resultElementType == elementType ? arrayType : (Class<T[]>) resultElementType.arrayType();
-        final T[][] c = N.newArray(resultArrayType, rowCount);
+        final Class<R[]> resultArrayType = resultElementType == first.elementType ? (Class<R[]>) (Class<?>) first.arrayType
+                : (Class<R[]>) resultElementType.arrayType();
+        final R[][] c = N.newArray(resultArrayType, rowCount);
 
         if (other.columnCount == 0) {
             for (int i = 0; i < rowCount; i++) {
-                final T[] row = a[i];
+                final Object[] row = first.a[i];
 
                 if (row.getClass() == resultArrayType) {
-                    c[i] = row.clone();
+                    c[i] = (R[]) row.clone();
                 } else {
-                    final T[] dst = newIndependentRow(resultElementType, mergedColumnCount);
-                    System.arraycopy(row, 0, dst, 0, columnCount);
+                    final R[] dst = newIndependentRow(resultElementType, mergedColumnCount);
+                    System.arraycopy(row, 0, dst, 0, leftCols);
                     c[i] = dst;
                 }
             }
-        } else if (columnCount == 0) {
+        } else if (leftCols == 0) {
             for (int i = 0; i < rowCount; i++) {
-                final T[] row = other.a[i];
+                final Object[] row = other.a[i];
 
                 if (row.getClass() == resultArrayType) {
-                    c[i] = row.clone();
+                    c[i] = (R[]) row.clone();
                 } else {
-                    final T[] dst = newIndependentRow(resultElementType, mergedColumnCount);
+                    final R[] dst = newIndependentRow(resultElementType, mergedColumnCount);
                     System.arraycopy(row, 0, dst, 0, other.columnCount);
                     c[i] = dst;
                 }
             }
         } else {
             for (int i = 0; i < rowCount; i++) {
-                final T[] dst = newIndependentRow(resultElementType, mergedColumnCount);
-                System.arraycopy(a[i], 0, dst, 0, columnCount);
-                System.arraycopy(other.a[i], 0, dst, columnCount, other.columnCount);
+                final R[] dst = newIndependentRow(resultElementType, mergedColumnCount);
+                System.arraycopy(first.a[i], 0, dst, 0, leftCols);
+                System.arraycopy(other.a[i], 0, dst, leftCols, other.columnCount);
                 c[i] = dst;
             }
         }
@@ -4438,7 +4626,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * @param other the non-null second matrix
      * @throws IllegalArgumentException if either matrix's runtime element type is not assignable to {@code resultElementType}
      */
-    private void checkStackElementType(final Class<T> resultElementType, final Matrix<T> other) throws IllegalArgumentException {
+    private void checkStackElementType(final Class<?> resultElementType, final Matrix<?> other) throws IllegalArgumentException {
         if (!resultElementType.isAssignableFrom(elementType)) {
             throw new IllegalArgumentException(formatMsg("Target element type {} cannot safely store this matrix's runtime element type {}",
                     resultElementType.getTypeName(), elementType.getTypeName()));
@@ -4483,7 +4671,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * @throws E if {@code zipFunction} throws while processing a visited cell
      * @throws ArrayStoreException if {@code zipFunction} returns a value that is not assignable to this matrix's runtime element type
      */
-    public <B, E extends Exception> Matrix<T> zipWith(final Matrix<B> other, final Throwables.BiFunction<? super T, ? super B, T, E> zipFunction)
+    public <B, E extends Exception> Matrix<T> zipWith(final Matrix<B> other, final Throwables.BiFunction<? super T, ? super B, ? extends T, E> zipFunction)
             throws IllegalArgumentException, E, ArrayStoreException {
         checkZipShape(other);
         N.checkArgNotNull(zipFunction, cs.zipFunction);
@@ -4525,7 +4713,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * @throws ArrayStoreException if the {@code zipFunction} result for a visited cell is not assignable to {@code targetElementType} after
      *         primitive scalar normalization
      */
-    public <B, R, E extends Exception> Matrix<R> zipWith(final Matrix<B> other, final Throwables.BiFunction<? super T, ? super B, R, E> zipFunction,
+    public <B, R, E extends Exception> Matrix<R> zipWith(final Matrix<B> other, final Throwables.BiFunction<? super T, ? super B, ? extends R, E> zipFunction,
             final Class<R> targetElementType) throws IllegalArgumentException, E, ArrayStoreException {
         checkZipShape(other);
         N.checkArgNotNull(zipFunction, cs.zipFunction);
@@ -4548,8 +4736,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * @throws E if {@code zipFunction} throws while processing a visited cell
      * @throws ArrayStoreException if {@code zipFunction} returns a value not assignable to {@code resultElementType}
      */
-    private <B, R, E extends Exception> Matrix<R> zipWithInternal(final Matrix<B> other, final Throwables.BiFunction<? super T, ? super B, R, E> zipFunction,
-            final Class<R> resultElementType) throws IllegalArgumentException, E, ArrayStoreException {
+    private <B, R, E extends Exception> Matrix<R> zipWithInternal(final Matrix<B> other,
+            final Throwables.BiFunction<? super T, ? super B, ? extends R, E> zipFunction, final Class<R> resultElementType)
+            throws IllegalArgumentException, E, ArrayStoreException {
         final B[][] b = other.a;
         final R[][] result = Matrices.newMatrixArray(rowCount, columnCount, resultElementType);
 
@@ -4560,7 +4749,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
         final T[][] rows = a;
 
         if (Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachBlockInParallel(rowCount, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+            Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final T[] row = rows[i];
                     final B[] otherRow = b[i];
@@ -4624,7 +4813,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      *         {@link #zipWith(Matrix, Matrix, Throwables.TriFunction, Class)} with an explicit target type to avoid this)
      */
     public <B, C, E extends Exception> Matrix<T> zipWith(final Matrix<B> other, final Matrix<C> third,
-            final Throwables.TriFunction<? super T, ? super B, ? super C, T, E> zipFunction) throws IllegalArgumentException, E, ArrayStoreException {
+            final Throwables.TriFunction<? super T, ? super B, ? super C, ? extends T, E> zipFunction) throws IllegalArgumentException, E, ArrayStoreException {
         checkZipShape(other, third);
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
@@ -4669,7 +4858,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      *         primitive scalar normalization
      */
     public <B, C, R, E extends Exception> Matrix<R> zipWith(final Matrix<B> other, final Matrix<C> third,
-            final Throwables.TriFunction<? super T, ? super B, ? super C, R, E> zipFunction, final Class<R> targetElementType)
+            final Throwables.TriFunction<? super T, ? super B, ? super C, ? extends R, E> zipFunction, final Class<R> targetElementType)
             throws IllegalArgumentException, E, ArrayStoreException {
         checkZipShape(other, third);
         N.checkArgNotNull(zipFunction, cs.zipFunction);
@@ -4695,7 +4884,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * @throws ArrayStoreException if {@code zipFunction} returns a value not assignable to {@code resultElementType}
      */
     private <B, C, R, E extends Exception> Matrix<R> zipWithInternal(final Matrix<B> other, final Matrix<C> third,
-            final Throwables.TriFunction<? super T, ? super B, ? super C, R, E> zipFunction, final Class<R> resultElementType)
+            final Throwables.TriFunction<? super T, ? super B, ? super C, ? extends R, E> zipFunction, final Class<R> resultElementType)
             throws IllegalArgumentException, E, ArrayStoreException {
         final B[][] b = other.a;
         final C[][] c = third.a;
@@ -4708,7 +4897,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
         final T[][] rows = a;
 
         if (Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachBlockInParallel(rowCount, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+            Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final T[] row = rows[i];
                     final B[] otherRow = b[i];
@@ -4789,8 +4978,15 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             return Stream.empty();
         }
 
-        return Stream.of(new ObjIteratorEx<>() {
-            private final int toIndex = diagonalLength();
+        return mainDiagonalStream(a, diagonalLength(), elementType);
+    }
+
+    /**
+     * Static helper for {@link #mainDiagonalStream()} so the returned iterator never captures {@code Matrix.this}
+     * and clears its backing-row reference once exhausted.
+     */
+    private static <T> Stream<T> mainDiagonalStream(final T[][] backingRows, final int toIndex, final Class<T> elementType) {
+        return Stream.of(new RowsBackedObjIterator<T, T>(backingRows) {
             private int cursor = 0;
 
             @Override
@@ -4808,8 +5004,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final T result = a[cursor][cursor];
-                cursor++;
+                final T result = rows[cursor][cursor];
+
+                if (++cursor >= toIndex) {
+                    rows = null;
+                }
+
                 return result;
             }
 
@@ -4819,13 +5019,38 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                     return;
                 }
 
-                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
+                if (n < toIndex - cursor) {
+                    cursor += (int) n;
+                } else {
+                    cursor = toIndex;
+                    rows = null;
+                }
+            }
+
+            @Override
+            protected boolean advanceReportingEnd(final long n) {
+                if (n <= 0) {
+                    return false;
+                }
+
+                final int remaining = toIndex - cursor;
+                final boolean pastEnd = n > remaining;
+
+                if (n < remaining) {
+                    cursor += (int) n;
+                } else {
+                    cursor = toIndex;
+                    rows = null;
+                }
+
+                return pastEnd;
             }
 
             @Override
             public long count() {
                 final long remaining = toIndex - cursor;
                 cursor = toIndex;
+                rows = null;
                 return remaining;
             }
 
@@ -4833,30 +5058,40 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             public List<T> toList() {
                 final int len = toIndex - cursor;
                 final List<T> list = new ArrayList<>(len);
+                final T[][] localRows = rows;
 
                 while (cursor < toIndex) {
-                    list.add(a[cursor][cursor]);
+                    list.add(localRows[cursor][cursor]);
                     cursor++;
                 }
 
+                rows = null;
                 return list;
             }
 
             @Override
             @SuppressWarnings("unchecked")
             public <A> A[] toArray(A[] c) throws NullPointerException, ArrayStoreException {
+                if (c == null) {
+                    throw new NullPointerException();
+                }
+
                 final int len = toIndex - cursor;
+                final T[][] localRows = rows;
 
                 if (c.length < len) {
+                    checkDestinationElementAssignable(c, elementType, localRows[cursor][cursor]);
                     c = newDestinationArray(c, len);
                 }
 
-                // If c aliases backing row a[r] (r >= startCursor), step k = r - startCursor <= r writes c[0..k - 1]
-                // before reading a[r][r] == c[r], so no unread diagonal element can be overwritten and no snapshot is needed.
+                // If c aliases backing row localRows[r] (r >= startCursor), step k = r - startCursor <= r writes c[0..k - 1]
+                // before reading localRows[r][r] == c[r], so no unread diagonal element can be overwritten and no snapshot is needed.
                 for (int k = 0; k < len; k++) {
-                    c[k] = (A) a[cursor][cursor];
+                    c[k] = (A) localRows[cursor][cursor];
                     cursor++;
                 }
+
+                rows = null;
 
                 if (c.length > len) {
                     c[len] = null;
@@ -4894,8 +5129,16 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             return Stream.empty();
         }
 
-        return Stream.of(new ObjIteratorEx<>() {
-            private final int toIndex = diagonalLength();
+        return antiDiagonalStream(a, diagonalLength(), columnCount, elementType, arrayType);
+    }
+
+    /**
+     * Static helper for {@link #antiDiagonalStream()} so the returned iterator never captures {@code Matrix.this}
+     * and clears its backing-row reference once exhausted.
+     */
+    private static <T> Stream<T> antiDiagonalStream(final T[][] backingRows, final int toIndex, final int cols, final Class<T> elementType,
+            final Class<T[]> rowType) {
+        return Stream.of(new RowsBackedObjIterator<T, T>(backingRows) {
             private int cursor = 0;
 
             @Override
@@ -4913,8 +5156,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final T result = a[cursor][columnCount - cursor - 1];
-                cursor++;
+                final T result = rows[cursor][cols - cursor - 1];
+
+                if (++cursor >= toIndex) {
+                    rows = null;
+                }
+
                 return result;
             }
 
@@ -4924,13 +5171,38 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                     return;
                 }
 
-                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
+                if (n < toIndex - cursor) {
+                    cursor += (int) n;
+                } else {
+                    cursor = toIndex;
+                    rows = null;
+                }
+            }
+
+            @Override
+            protected boolean advanceReportingEnd(final long n) {
+                if (n <= 0) {
+                    return false;
+                }
+
+                final int remaining = toIndex - cursor;
+                final boolean pastEnd = n > remaining;
+
+                if (n < remaining) {
+                    cursor += (int) n;
+                } else {
+                    cursor = toIndex;
+                    rows = null;
+                }
+
+                return pastEnd;
             }
 
             @Override
             public long count() {
                 final long remaining = toIndex - cursor;
                 cursor = toIndex;
+                rows = null;
                 return remaining;
             }
 
@@ -4938,36 +5210,44 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             public List<T> toList() {
                 final int len = toIndex - cursor;
                 final List<T> list = new ArrayList<>(len);
+                final T[][] localRows = rows;
 
                 while (cursor < toIndex) {
-                    list.add(a[cursor][columnCount - cursor - 1]);
+                    list.add(localRows[cursor][cols - cursor - 1]);
                     cursor++;
                 }
 
+                rows = null;
                 return list;
             }
 
             @Override
             @SuppressWarnings("unchecked")
             public <A> A[] toArray(A[] c) throws NullPointerException, ArrayStoreException {
+                if (c == null) {
+                    throw new NullPointerException();
+                }
+
                 final int len = toIndex - cursor;
+                final T[][] localRows = rows;
 
                 if (c.length < len) {
+                    checkDestinationElementAssignable(c, elementType, localRows[cursor][cols - cursor - 1]);
                     c = newDestinationArray(c, len);
-                } else if (len > 0 && c.length == columnCount && arrayType.isInstance(c)) {
+                } else if (len > 0 && c.length == cols && rowType.isInstance(c)) {
                     // Rows have distinct identities and each is read at most once along the anti-diagonal, so c can
-                    // alias at most one remaining row a[r] and read at most one cell from it (at step r - cursor).
+                    // alias at most one remaining row localRows[r] and read at most one cell from it (at step r - cursor).
                     // Save that single cell and split the copy around that step instead of allocating an O(len)
                     // snapshot, advancing cursor after each store so ArrayStoreException leaves cursor exact.
                     final int startCursor = cursor;
 
                     for (int r = startCursor; r < toIndex; r++) {
-                        if (a[r] == c) {
+                        if (localRows[r] == c) {
                             final int aliasStep = r - startCursor;
-                            final T saved = a[r][columnCount - r - 1];
+                            final T saved = localRows[r][cols - r - 1];
 
                             for (int k = 0; k < aliasStep; k++) {
-                                c[k] = (A) a[cursor][columnCount - cursor - 1];
+                                c[k] = (A) localRows[cursor][cols - cursor - 1];
                                 cursor++;
                             }
 
@@ -4975,9 +5255,11 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                             cursor++;
 
                             for (int k = aliasStep + 1; k < len; k++) {
-                                c[k] = (A) a[cursor][columnCount - cursor - 1];
+                                c[k] = (A) localRows[cursor][cols - cursor - 1];
                                 cursor++;
                             }
+
+                            rows = null;
 
                             if (c.length > len) {
                                 c[len] = null;
@@ -4989,9 +5271,11 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                 }
 
                 for (int k = 0; k < len; k++) {
-                    c[k] = (A) a[cursor][columnCount - cursor - 1];
+                    c[k] = (A) localRows[cursor][cols - cursor - 1];
                     cursor++;
                 }
+
+                rows = null;
 
                 if (c.length > len) {
                     c[len] = null;
@@ -5054,12 +5338,21 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             return Stream.empty();
         }
 
-        return Stream.of(new ObjIteratorEx<>() {
+        return rowMajorStream(a, fromRowIndex, toRowIndex, columnCount, elementType);
+    }
+
+    /**
+     * Static helper for {@link #rowMajorStream(int, int)} so the returned iterator never captures {@code Matrix.this}
+     * and clears its backing-row reference once exhausted.
+     */
+    private static <T> Stream<T> rowMajorStream(final T[][] backingRows, final int fromRowIndex, final int toRowIndex, final int cols,
+            final Class<T> elementType) {
+        return Stream.of(new RowsBackedObjIterator<T, T>(backingRows) {
             private int i = fromRowIndex;
             private int j = 0;
 
             private long remaining() {
-                return (long) (toRowIndex - i) * columnCount - j;
+                return (long) (toRowIndex - i) * cols - j;
             }
 
             @Override
@@ -5077,11 +5370,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final T result = a[i][j++];
+                final T result = rows[i][j++];
 
-                if (j >= columnCount) {
-                    i++;
+                if (j >= cols) {
                     j = 0;
+
+                    if (++i >= toRowIndex) {
+                        rows = null;
+                    }
                 }
 
                 return result;
@@ -5093,13 +5389,37 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                     return;
                 }
 
-                if (n >= (long) (toRowIndex - i) * columnCount - j) {
+                if (n >= (long) (toRowIndex - i) * cols - j) {
                     i = toRowIndex;
                     j = 0;
+                    rows = null;
                 } else {
-                    i += (int) ((n + j) / columnCount);
-                    j = (int) ((n + j) % columnCount);
+                    final long offset = n + j;
+                    i += (int) (offset / cols);
+                    j = (int) (offset % cols);
                 }
+            }
+
+            @Override
+            protected boolean advanceReportingEnd(final long n) {
+                if (n <= 0) {
+                    return false;
+                }
+
+                final long rem = remaining();
+                final boolean pastEnd = n > rem;
+
+                if (n >= rem) {
+                    i = toRowIndex;
+                    j = 0;
+                    rows = null;
+                } else {
+                    final long offset = n + j;
+                    i += (int) (offset / cols);
+                    j = (int) (offset % cols);
+                }
+
+                return pastEnd;
             }
 
             @Override
@@ -5107,6 +5427,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                 final long remaining = remaining();
                 i = toRowIndex;
                 j = 0;
+                rows = null;
                 return remaining;
             }
 
@@ -5120,12 +5441,13 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             public List<T> toList() throws IllegalStateException {
                 final int len = toArrayLength(remaining());
                 final List<T> list = new ArrayList<>(len);
+                final T[][] localRows = rows;
 
-                if (columnCount >= MIN_ROW_ARRAYCOPY_LENGTH && columnCount <= MAX_BULK_ADD_ROW_LENGTH) {
+                if (cols >= MIN_ROW_ARRAYCOPY_LENGTH && cols <= MAX_BULK_ADD_ROW_LENGTH) {
                     if (i < toRowIndex && j > 0) {
-                        final T[] row = a[i];
+                        final T[] row = localRows[i];
 
-                        for (int col = j; col < columnCount; col++) {
+                        for (int col = j; col < cols; col++) {
                             list.add(row[col]);
                         }
 
@@ -5134,14 +5456,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                     }
 
                     while (i < toRowIndex) {
-                        list.addAll(java.util.Arrays.asList(a[i]));
+                        list.addAll(java.util.Arrays.asList(localRows[i]));
                         i++;
                     }
                 } else {
                     while (i < toRowIndex) {
-                        final T[] row = a[i];
+                        final T[] row = localRows[i];
 
-                        for (int col = j; col < columnCount; col++) {
+                        for (int col = j; col < cols; col++) {
                             list.add(row[col]);
                         }
 
@@ -5150,6 +5472,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                     }
                 }
 
+                rows = null;
                 return list;
             }
 
@@ -5174,27 +5497,28 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                     throw new NullPointerException();
                 }
 
+                final T[][] localRows = rows;
+
                 if (c.length < len) {
+                    checkDestinationElementAssignable(c, elementType, localRows[i][j]);
                     c = newDestinationArray(c, len);
                 }
 
-                // If c aliases a backing row, c.length == columnCount >= len forces at most one row to remain
-                // (since 0 <= j < columnCount implies >= 2 remaining rows have > columnCount elements), so both
+                // If c aliases a backing row, c.length == cols >= len forces at most one row to remain
+                // (since 0 <= j < cols implies >= 2 remaining rows have > cols elements), so both
                 // System.arraycopy and the forward element loop (k <= j) are alias-safe without snapshotting.
                 // Narrow matrices: a flat element loop. A per-row isAssignableFrom + arraycopy measured ~7x slower
                 // on 2_000_000 x 1, and even a per-row element loop is ~1.5x slower there, because the per-row
                 // overhead is paid for every one or two elements. The local cursor advances only after each
                 // successful store and is written back in finally, so an ArrayStoreException leaves the failing
                 // element unconsumed.
-                if (columnCount < MIN_ROW_ARRAYCOPY_LENGTH) {
-                    final T[][] rows = a;
-                    final int cols = columnCount;
+                if (cols < MIN_ROW_ARRAYCOPY_LENGTH) {
                     int rowIndex = i;
                     int columnIndex = j;
 
                     try {
                         for (int k = 0; k < len; k++) {
-                            c[k] = (A) rows[rowIndex][columnIndex];
+                            c[k] = (A) localRows[rowIndex][columnIndex];
 
                             if (++columnIndex >= cols) {
                                 rowIndex++;
@@ -5204,6 +5528,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                     } finally {
                         i = rowIndex;
                         j = columnIndex;
+
+                        if (rowIndex >= toRowIndex) {
+                            rows = null;
+                        }
                     }
 
                     if (c.length > len) {
@@ -5219,8 +5547,8 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                 int k = 0;
 
                 while (i < toRowIndex) {
-                    final T[] row = a[i];
-                    final int count = columnCount - j;
+                    final T[] row = localRows[i];
+                    final int count = cols - j;
 
                     // Bulk-copy rows long enough to amortize the type check and arraycopy setup. The storability
                     // verdict is cached per row class, since rows normally share one runtime type.
@@ -5243,7 +5571,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
 
                     // Element loop: the cursor advances only after each successful store, so an
                     // ArrayStoreException leaves the failing element unconsumed.
-                    while (j < columnCount) {
+                    while (j < cols) {
                         c[k] = (A) row[j];
                         k++;
                         j++;
@@ -5252,6 +5580,8 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                     i++;
                     j = 0;
                 }
+
+                rows = null;
 
                 if (c.length > len) {
                     c[len] = null;
@@ -5315,12 +5645,21 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             return Stream.empty();
         }
 
-        return Stream.of(new ObjIteratorEx<>() {
+        return columnMajorStream(a, rowCount, columnCount, fromColumnIndex, toColumnIndex, elementType, arrayType);
+    }
+
+    /**
+     * Static helper for {@link #columnMajorStream(int, int)} so the returned iterator never captures {@code Matrix.this}
+     * and clears its backing-row reference once exhausted.
+     */
+    private static <T> Stream<T> columnMajorStream(final T[][] backingRows, final int rowsLen, final int cols, final int fromColumnIndex,
+            final int toColumnIndex, final Class<T> elementType, final Class<T[]> rowType) {
+        return Stream.of(new RowsBackedObjIterator<T, T>(backingRows) {
             private int i = 0;
             private int j = fromColumnIndex;
 
             private long remaining() {
-                return (long) (toColumnIndex - j) * Matrix.this.rowCount - i;
+                return (long) (toColumnIndex - j) * rowsLen - i;
             }
 
             @Override
@@ -5338,11 +5677,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final T result = a[i++][j];
+                final T result = rows[i++][j];
 
-                if (i >= rowCount) {
+                if (i >= rowsLen) {
                     i = 0;
-                    j++;
+
+                    if (++j >= toColumnIndex) {
+                        rows = null;
+                    }
                 }
 
                 return result;
@@ -5354,14 +5696,37 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                     return;
                 }
 
-                if (n >= (long) (toColumnIndex - j) * Matrix.this.rowCount - i) {
+                if (n >= (long) (toColumnIndex - j) * rowsLen - i) {
                     i = 0;
                     j = toColumnIndex;
+                    rows = null;
                 } else {
                     final long offset = n + i;
-                    i = (int) (offset % Matrix.this.rowCount);
-                    j += (int) (offset / Matrix.this.rowCount);
+                    i = (int) (offset % rowsLen);
+                    j += (int) (offset / rowsLen);
                 }
+            }
+
+            @Override
+            protected boolean advanceReportingEnd(final long n) {
+                if (n <= 0) {
+                    return false;
+                }
+
+                final long rem = remaining();
+                final boolean pastEnd = n > rem;
+
+                if (n >= rem) {
+                    i = 0;
+                    j = toColumnIndex;
+                    rows = null;
+                } else {
+                    final long offset = n + i;
+                    i = (int) (offset % rowsLen);
+                    j += (int) (offset / rowsLen);
+                }
+
+                return pastEnd;
             }
 
             @Override
@@ -5369,6 +5734,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                 final long remaining = remaining();
                 i = 0;
                 j = toColumnIndex;
+                rows = null;
                 return remaining;
             }
 
@@ -5382,15 +5748,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             public List<T> toList() throws IllegalStateException {
                 final int len = toArrayLength(remaining());
                 final List<T> list = new ArrayList<>(len);
-                final T[][] rows = a;
-                final int rowsLen = Matrix.this.rowCount;
+                final T[][] localRows = rows;
                 int rowIndex = i;
                 int colIndex = j;
 
                 try {
                     while (colIndex < toColumnIndex) {
                         for (int row = rowIndex; row < rowsLen; row++) {
-                            list.add(rows[row][colIndex]);
+                            list.add(localRows[row][colIndex]);
                         }
 
                         rowIndex = 0;
@@ -5399,6 +5764,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                 } finally {
                     i = rowIndex;
                     j = colIndex;
+
+                    if (colIndex >= toColumnIndex) {
+                        rows = null;
+                    }
                 }
 
                 return list;
@@ -5412,8 +5781,8 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
              *
              * @throws IllegalStateException if more than {@code Integer.MAX_VALUE} elements remain; no elements are consumed
              * @throws NullPointerException if {@code c} is {@code null}; no elements are consumed
-             * @throws ArrayStoreException if a remaining element cannot be stored in {@code c}; the iterator and destination may be partially
-             *         consumed or modified
+             * @throws ArrayStoreException if a remaining element cannot be stored in {@code c}; elements copied before the failure remain
+             *         consumed
              */
             @Override
             @SuppressWarnings("unchecked")
@@ -5427,24 +5796,25 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                 if (c == null) {
                     throw new NullPointerException();
                 }
-                final T[][] rows = a;
-                final int rowsLen = Matrix.this.rowCount;
+
+                final T[][] localRows = rows;
 
                 if (c.length < len) {
+                    checkDestinationElementAssignable(c, elementType, localRows[i][j]);
                     c = newDestinationArray(c, len);
-                } else if (len > 0 && c.length == columnCount && arrayType.isInstance(c)) {
+                } else if (len > 0 && c.length == cols && rowType.isInstance(c)) {
                     // When len < rowsLen, traversal is necessarily in the final column (rows [i, rowsLen));
                     // otherwise every row in [0, rowsLen) is visited. Scan only the visited row range.
                     final int aliasScanStart = len < rowsLen ? i : 0;
 
                     for (int r = aliasScanStart; r < rowsLen; r++) {
-                        if (rows[r] == c) {
+                        if (localRows[r] == c) {
                             final Object[] tmp = new Object[len];
                             int srcRow = i;
                             int srcCol = j;
 
                             for (int k = 0; k < len; k++) {
-                                tmp[k] = rows[srcRow][srcCol];
+                                tmp[k] = localRows[srcRow][srcCol];
 
                                 if (++srcRow >= rowsLen) {
                                     srcRow = 0;
@@ -5467,6 +5837,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                             } finally {
                                 i = rowIndex;
                                 j = colIndex;
+
+                                if (colIndex >= toColumnIndex) {
+                                    rows = null;
+                                }
                             }
 
                             if (c.length > len) {
@@ -5478,21 +5852,81 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                     }
                 }
 
-                int rowIndex = i;
-                int colIndex = j;
+                if (len > 0 && c.getClass().getComponentType().isAssignableFrom(elementType)) {
+                    // Every cell is an instance of elementType (or null), so ArrayStoreException cannot occur here.
+                    int k = 0;
+                    int colStart = j;
 
-                try {
-                    for (int k = 0; k < len; k++) {
-                        c[k] = (A) rows[rowIndex][colIndex];
+                    if (i > 0) {
+                        for (int row = i; row < rowsLen; row++) {
+                            c[k++] = (A) localRows[row][colStart];
+                        }
 
-                        if (++rowIndex >= rowsLen) {
-                            rowIndex = 0;
-                            colIndex++;
+                        colStart++;
+                    }
+
+                    final int fullCols = toColumnIndex - colStart;
+
+                    if (rowsLen == 1) {
+                        if (fullCols > 0) {
+                            System.arraycopy(localRows[0], colStart, c, k, fullCols);
+                        }
+                    } else if (shouldTileTranspose(rowsLen, fullCols)) {
+                        // Strip-mine columns outer and rows inner in 32x32 tiles so source row slices and the 32
+                        // active write cache lines in c stay L1-resident across wide or tall matrices.
+                        for (int col0 = colStart; col0 < toColumnIndex;) {
+                            final int colEnd = toColumnIndex - col0 > TRANSPOSE_TILE_SIZE ? col0 + TRANSPOSE_TILE_SIZE : toColumnIndex;
+
+                            for (int row0 = 0; row0 < rowsLen;) {
+                                final int rowEnd = rowsLen - row0 > TRANSPOSE_TILE_SIZE ? row0 + TRANSPOSE_TILE_SIZE : rowsLen;
+
+                                for (int row = row0; row < rowEnd; row++) {
+                                    final T[] srcRow = localRows[row];
+                                    int dstIdx = k + row;
+
+                                    for (int col = col0; col < colEnd; col++, dstIdx += rowsLen) {
+                                        c[dstIdx] = (A) srcRow[col];
+                                    }
+                                }
+
+                                row0 = rowEnd;
+                            }
+
+                            k += (colEnd - col0) * rowsLen;
+                            col0 = colEnd;
+                        }
+                    } else {
+                        for (int col = colStart; col < toColumnIndex; col++) {
+                            for (int row = 0; row < rowsLen; row++) {
+                                c[k++] = (A) localRows[row][col];
+                            }
                         }
                     }
-                } finally {
-                    i = rowIndex;
-                    j = colIndex;
+
+                    i = 0;
+                    j = toColumnIndex;
+                    rows = null;
+                } else {
+                    int rowIndex = i;
+                    int colIndex = j;
+
+                    try {
+                        for (int k = 0; k < len; k++) {
+                            c[k] = (A) localRows[rowIndex][colIndex];
+
+                            if (++rowIndex >= rowsLen) {
+                                rowIndex = 0;
+                                colIndex++;
+                            }
+                        }
+                    } finally {
+                        i = rowIndex;
+                        j = colIndex;
+
+                        if (colIndex >= toColumnIndex) {
+                            rows = null;
+                        }
+                    }
                 }
 
                 if (c.length > len) {
@@ -5565,13 +5999,26 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             return Stream.empty();
         }
 
-        return Stream.of(new ObjIteratorEx<>() {
-            private final int toIndex = toRowIndex;
+        if (columnCount == 0) {
+            @SuppressWarnings({ "rawtypes", "unchecked" })
+            final Class<Stream<T>> streamClass = (Class) Stream.class;
+            return emptyInnerStreams(toRowIndex - fromRowIndex, streamClass, Stream::empty);
+        }
+
+        return rowStreams(a, fromRowIndex, toRowIndex);
+    }
+
+    /**
+     * Static helper for {@link #rowStreams(int, int)} on positive-column matrices so the returned iterator
+     * never captures {@code Matrix.this} and clears its backing-row reference once exhausted.
+     */
+    private static <T> Stream<Stream<T>> rowStreams(final T[][] backingRows, final int fromRowIndex, final int toRowIndex) {
+        return Stream.of(new RowsBackedObjIterator<T, Stream<T>>(backingRows) {
             private int cursor = fromRowIndex;
 
             @Override
             public boolean hasNext() {
-                return cursor < toIndex;
+                return cursor < toRowIndex;
             }
 
             /**
@@ -5580,16 +6027,17 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
              */
             @Override
             public Stream<T> next() throws NoSuchElementException {
-                if (cursor >= toIndex) {
+                if (cursor >= toRowIndex) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                if (columnCount == 0) {
-                    cursor++;
-                    return Stream.empty();
+                final Stream<T> result = Stream.of(rows[cursor++]);
+
+                if (cursor >= toRowIndex) {
+                    rows = null;
                 }
 
-                return Stream.of(a[cursor++]);
+                return result;
             }
 
             @Override
@@ -5598,77 +6046,67 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                     return;
                 }
 
-                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
+                if (n < toRowIndex - cursor) {
+                    cursor += (int) n;
+                } else {
+                    cursor = toRowIndex;
+                    rows = null;
+                }
+            }
+
+            @Override
+            protected boolean advanceReportingEnd(final long n) {
+                if (n <= 0) {
+                    return false;
+                }
+
+                final int remaining = toRowIndex - cursor;
+                final boolean pastEnd = n > remaining;
+
+                if (n < remaining) {
+                    cursor += (int) n;
+                } else {
+                    cursor = toRowIndex;
+                    rows = null;
+                }
+
+                return pastEnd;
             }
 
             @Override
             public long count() {
-                final long remaining = toIndex - cursor;
-                cursor = toIndex;
+                final long remaining = toRowIndex - cursor;
+                cursor = toRowIndex;
+                rows = null;
                 return remaining;
             }
 
             @Override
             public List<Stream<T>> toList() {
-                final int len = toIndex - cursor;
+                final int len = toRowIndex - cursor;
                 final List<Stream<T>> list = new ArrayList<>(len);
+                final T[][] localRows = rows;
 
-                while (cursor < toIndex) {
-                    list.add(columnCount == 0 ? Stream.empty() : Stream.of(a[cursor]));
-                    cursor++;
+                while (cursor < toRowIndex) {
+                    list.add(Stream.of(localRows[cursor++]));
                 }
 
+                rows = null;
                 return list;
             }
 
             @Override
             @SuppressWarnings("unchecked")
             public <A> A[] toArray(A[] c) throws NullPointerException, ArrayStoreException {
-                if (c == null) {
-                    throw new NullPointerException();
+                final int len = toRowIndex - cursor;
+                final T[][] localRows = rows;
+                c = prepareStreamArray(c, len, Stream.class, () -> Stream.of(localRows[cursor]));
+
+                for (int k = 0; k < len; k++) {
+                    c[k] = (A) Stream.of(localRows[cursor++]);
                 }
 
-                final int len = toIndex - cursor;
-
-                if (len == 0) {
-                    if (c.length > 0) {
-                        c[0] = null;
-                    }
-
-                    return c;
-                }
-
-                final Class<?> destComponentType = c.getClass().getComponentType();
-
-                if (destComponentType.isAssignableFrom(Stream.class)) {
-                    if (c.length < len) {
-                        c = newDestinationArray(c, len);
-                    }
-
-                    for (int k = 0; k < len; k++) {
-                        c[k] = (A) (columnCount == 0 ? Stream.empty() : Stream.of(a[cursor]));
-                        cursor++;
-                    }
-                } else {
-                    // Fail fast before allocating a large destination array when c cannot hold Stream elements.
-                    final Stream<T> first = columnCount == 0 ? Stream.empty() : Stream.of(a[cursor]);
-
-                    if (!destComponentType.isInstance(first)) {
-                        throw new ArrayStoreException(first.getClass().getName());
-                    }
-
-                    if (c.length < len) {
-                        c = newDestinationArray(c, len);
-                    }
-
-                    c[0] = (A) first;
-                    cursor++;
-
-                    for (int k = 1; k < len; k++) {
-                        c[k] = (A) (columnCount == 0 ? Stream.empty() : Stream.of(a[cursor]));
-                        cursor++;
-                    }
-                }
+                rows = null;
 
                 if (c.length > len) {
                     c[len] = null;
@@ -5740,13 +6178,27 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             return Stream.empty();
         }
 
-        return Stream.of(new ObjIteratorEx<>() {
-            private final int toIndex = toColumnIndex;
+        if (rowCount == 0) {
+            @SuppressWarnings({ "rawtypes", "unchecked" })
+            final Class<Stream<T>> streamClass = (Class) Stream.class;
+            return emptyInnerStreams(toColumnIndex - fromColumnIndex, streamClass, Stream::empty);
+        }
+
+        return columnStreams(a, rowCount, columnCount, fromColumnIndex, toColumnIndex, elementType, arrayType);
+    }
+
+    /**
+     * Static helper for {@link #columnStreams(int, int)} on positive-row matrices so the returned iterator
+     * never captures {@code Matrix.this} and clears its backing-row reference once exhausted.
+     */
+    private static <T> Stream<Stream<T>> columnStreams(final T[][] backingRows, final int rowsLen, final int cols, final int fromColumnIndex,
+            final int toColumnIndex, final Class<T> elementType, final Class<T[]> rowType) {
+        return Stream.of(new RowsBackedObjIterator<T, Stream<T>>(backingRows) {
             private int cursor = fromColumnIndex;
 
             @Override
             public boolean hasNext() {
-                return cursor < toIndex;
+                return cursor < toColumnIndex;
             }
 
             /**
@@ -5755,16 +6207,17 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
              */
             @Override
             public Stream<T> next() throws NoSuchElementException {
-                if (cursor >= toIndex) {
+                if (cursor >= toColumnIndex) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                if (rowCount == 0) {
-                    cursor++;
-                    return Stream.empty();
+                final Stream<T> result = columnStream(rows, rowsLen, cols, cursor++, elementType, rowType);
+
+                if (cursor >= toColumnIndex) {
+                    rows = null;
                 }
 
-                return columnStream(cursor++);
+                return result;
             }
 
             @Override
@@ -5773,77 +6226,67 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                     return;
                 }
 
-                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
+                if (n < toColumnIndex - cursor) {
+                    cursor += (int) n;
+                } else {
+                    cursor = toColumnIndex;
+                    rows = null;
+                }
+            }
+
+            @Override
+            protected boolean advanceReportingEnd(final long n) {
+                if (n <= 0) {
+                    return false;
+                }
+
+                final int remaining = toColumnIndex - cursor;
+                final boolean pastEnd = n > remaining;
+
+                if (n < remaining) {
+                    cursor += (int) n;
+                } else {
+                    cursor = toColumnIndex;
+                    rows = null;
+                }
+
+                return pastEnd;
             }
 
             @Override
             public long count() {
-                final long remaining = toIndex - cursor;
-                cursor = toIndex;
+                final long remaining = toColumnIndex - cursor;
+                cursor = toColumnIndex;
+                rows = null;
                 return remaining;
             }
 
             @Override
             public List<Stream<T>> toList() {
-                final int len = toIndex - cursor;
+                final int len = toColumnIndex - cursor;
                 final List<Stream<T>> list = new ArrayList<>(len);
+                final T[][] localRows = rows;
 
-                while (cursor < toIndex) {
-                    list.add(rowCount == 0 ? Stream.empty() : columnStream(cursor));
-                    cursor++;
+                while (cursor < toColumnIndex) {
+                    list.add(columnStream(localRows, rowsLen, cols, cursor++, elementType, rowType));
                 }
 
+                rows = null;
                 return list;
             }
 
             @Override
             @SuppressWarnings("unchecked")
             public <A> A[] toArray(A[] c) throws NullPointerException, ArrayStoreException {
-                if (c == null) {
-                    throw new NullPointerException();
+                final int len = toColumnIndex - cursor;
+                final T[][] localRows = rows;
+                c = prepareStreamArray(c, len, Stream.class, () -> columnStream(localRows, rowsLen, cols, cursor, elementType, rowType));
+
+                for (int k = 0; k < len; k++) {
+                    c[k] = (A) columnStream(localRows, rowsLen, cols, cursor++, elementType, rowType);
                 }
 
-                final int len = toIndex - cursor;
-
-                if (len == 0) {
-                    if (c.length > 0) {
-                        c[0] = null;
-                    }
-
-                    return c;
-                }
-
-                final Class<?> destComponentType = c.getClass().getComponentType();
-
-                if (destComponentType.isAssignableFrom(Stream.class)) {
-                    if (c.length < len) {
-                        c = newDestinationArray(c, len);
-                    }
-
-                    for (int k = 0; k < len; k++) {
-                        c[k] = (A) (rowCount == 0 ? Stream.empty() : columnStream(cursor));
-                        cursor++;
-                    }
-                } else {
-                    // Fail fast before allocating a large destination array when c cannot hold Stream elements.
-                    final Stream<T> first = rowCount == 0 ? Stream.empty() : columnStream(cursor);
-
-                    if (!destComponentType.isInstance(first)) {
-                        throw new ArrayStoreException(first.getClass().getName());
-                    }
-
-                    if (c.length < len) {
-                        c = newDestinationArray(c, len);
-                    }
-
-                    c[0] = (A) first;
-                    cursor++;
-
-                    for (int k = 1; k < len; k++) {
-                        c[k] = (A) (rowCount == 0 ? Stream.empty() : columnStream(cursor));
-                        cursor++;
-                    }
-                }
+                rows = null;
 
                 if (c.length > len) {
                     c[len] = null;
@@ -5855,14 +6298,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns a live stream of the elements in a single non-empty column.
-     *
-     * @param columnIndex the validated column index
-     * @return a stream traversing rows {@code 0..rowCount - 1} at {@code columnIndex}
+     * Returns a live stream of the elements in a single non-empty column without capturing {@code Matrix.this},
+     * clearing its backing-row reference once exhausted.
      */
-    private Stream<T> columnStream(final int columnIndex) {
-        return Stream.of(new ObjIteratorEx<>() {
-            private final int toIndex2 = rowCount;
+    private static <T> Stream<T> columnStream(final T[][] backingRows, final int toIndex2, final int cols, final int columnIndex, final Class<T> elementType,
+            final Class<T[]> rowType) {
+        return Stream.of(new RowsBackedObjIterator<T, T>(backingRows) {
             private int cursor2 = 0;
 
             @Override
@@ -5880,7 +6321,13 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return a[cursor2++][columnIndex];
+                final T result = rows[cursor2++][columnIndex];
+
+                if (cursor2 >= toIndex2) {
+                    rows = null;
+                }
+
+                return result;
             }
 
             @Override
@@ -5889,13 +6336,38 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                     return;
                 }
 
-                cursor2 = n < toIndex2 - cursor2 ? cursor2 + (int) n : toIndex2;
+                if (n < toIndex2 - cursor2) {
+                    cursor2 += (int) n;
+                } else {
+                    cursor2 = toIndex2;
+                    rows = null;
+                }
+            }
+
+            @Override
+            protected boolean advanceReportingEnd(final long n) {
+                if (n <= 0) {
+                    return false;
+                }
+
+                final int remaining = toIndex2 - cursor2;
+                final boolean pastEnd = n > remaining;
+
+                if (n < remaining) {
+                    cursor2 += (int) n;
+                } else {
+                    cursor2 = toIndex2;
+                    rows = null;
+                }
+
+                return pastEnd;
             }
 
             @Override
             public long count() {
                 final long remaining = toIndex2 - cursor2;
                 cursor2 = toIndex2;
+                rows = null;
                 return remaining;
             }
 
@@ -5903,35 +6375,43 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             public List<T> toList() {
                 final int len = toIndex2 - cursor2;
                 final List<T> list = new ArrayList<>(len);
+                final T[][] localRows = rows;
 
                 while (cursor2 < toIndex2) {
-                    list.add(a[cursor2++][columnIndex]);
+                    list.add(localRows[cursor2++][columnIndex]);
                 }
 
+                rows = null;
                 return list;
             }
 
             @Override
             @SuppressWarnings("unchecked")
             public <A> A[] toArray(A[] c) throws NullPointerException, ArrayStoreException {
+                if (c == null) {
+                    throw new NullPointerException();
+                }
+
                 final int len = toIndex2 - cursor2;
+                final T[][] localRows = rows;
 
                 if (c.length < len) {
+                    checkDestinationElementAssignable(c, elementType, localRows[cursor2][columnIndex]);
                     c = newDestinationArray(c, len);
-                } else if (len > 0 && c.length == columnCount && arrayType.isInstance(c)) {
+                } else if (len > 0 && c.length == cols && rowType.isInstance(c)) {
                     // Rows have distinct identities and each is read at most once along a single column, so c can
-                    // alias at most one remaining row a[r] and read at most one cell from it (at step r - cursor2).
+                    // alias at most one remaining row localRows[r] and read at most one cell from it (at step r - cursor2).
                     // Save that single cell and split the copy around that step instead of allocating an O(len)
                     // snapshot, advancing cursor2 after each store so ArrayStoreException leaves cursor2 exact.
                     final int startCursor = cursor2;
 
                     for (int r = startCursor; r < toIndex2; r++) {
-                        if (a[r] == c) {
+                        if (localRows[r] == c) {
                             final int aliasStep = r - startCursor;
-                            final T saved = a[r][columnIndex];
+                            final T saved = localRows[r][columnIndex];
 
                             for (int k = 0; k < aliasStep; k++) {
-                                c[k] = (A) a[cursor2][columnIndex];
+                                c[k] = (A) localRows[cursor2][columnIndex];
                                 cursor2++;
                             }
 
@@ -5939,9 +6419,11 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                             cursor2++;
 
                             for (int k = aliasStep + 1; k < len; k++) {
-                                c[k] = (A) a[cursor2][columnIndex];
+                                c[k] = (A) localRows[cursor2][columnIndex];
                                 cursor2++;
                             }
+
+                            rows = null;
 
                             if (c.length > len) {
                                 c[len] = null;
@@ -5953,9 +6435,11 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                 }
 
                 for (int k = 0; k < len; k++) {
-                    c[k] = (A) a[cursor2][columnIndex];
+                    c[k] = (A) localRows[cursor2][columnIndex];
                     cursor2++;
                 }
+
+                rows = null;
 
                 if (c.length > len) {
                     c[len] = null;
@@ -5964,6 +6448,19 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                 return c;
             }
         });
+    }
+
+    /**
+     * Probes the first remaining element before allocating a resized destination array in {@code toArray(A[])}
+     * so an incompatible target array fails immediately without a large throwaway allocation or element consumption.
+     */
+    private static void checkDestinationElementAssignable(final Object[] target, final Class<?> elementType, final Object firstElement)
+            throws ArrayStoreException {
+        final Class<?> destComponentType = target.getClass().getComponentType();
+
+        if (!destComponentType.isAssignableFrom(elementType) && firstElement != null && !destComponentType.isInstance(firstElement)) {
+            throw new ArrayStoreException(firstElement.getClass().getName());
+        }
     }
 
     /**
@@ -5977,6 +6474,11 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     @Override
     protected int length(final T[] row) {
         return row == null ? 0 : row.length;
+    }
+
+    @Override
+    int elementBytes() {
+        return Integer.BYTES;
     }
 
     /**
@@ -6068,7 +6570,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
         final T[][] rows = a;
 
         if (Matrices.shouldRunInParallel(this, ((long) (toRowIndex - fromRowIndex)) * (toColumnIndex - fromColumnIndex))) {
-            Matrices.forEachBlockInParallel(fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+            Matrices.forEachBlockInParallel(fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final T[] aa = rows[i];
 
@@ -6256,6 +6758,15 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
+     * Returns whether an array of {@code type} can hold a nested array object as an element.
+     * In the Java type system, every array type extends only {@code Object} and implements only
+     * {@link Cloneable} and {@link java.io.Serializable}.
+     */
+    private static boolean canHoldArrayElement(final Class<?> type) {
+        return type.isArray() || type == Object.class || type == Cloneable.class || type == java.io.Serializable.class;
+    }
+
+    /**
      * Renders this matrix as a multi-line string (one row per line, e.g. {@code "[1, 2]\n[3, 4]"}); a
      * zero-row matrix renders {@code "[]"}. Supplies the rendering for {@link #println()}.
      *
@@ -6267,8 +6778,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
         if (a.length == 0) {
             return "[]";
         } else {
-            final StringBuilder sb = Objectory.createStringBuilder(estimateStringCapacity(rowCount, elementCount, 8));
+            // The rendering is at least minRenderedRowsLength() + rowCount - 1 characters long: see renderingCapacity.
+            final StringBuilder sb = Objectory.createStringBuilder(renderingCapacity(minRenderedRowsLength() + rowCount - 1));
             final int len = a.length;
+            final boolean flatElements = !canHoldArrayElement(elementType);
             final String str;
 
             try {
@@ -6280,12 +6793,24 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                     final T[] row = a[i];
                     sb.append('[');
 
-                    for (int j = 0, rowLen = row.length; j < rowLen; j++) {
-                        if (j > 0) {
-                            sb.append(", ");
-                        }
+                    if (flatElements) {
+                        // No cell can be an array, so the Object[] check in formatCellValue is skipped. N.toString,
+                        // not String.valueOf, keeps the rendering appendTo produces (a collection renders its elements).
+                        for (int j = 0, rowLen = row.length; j < rowLen; j++) {
+                            if (j > 0) {
+                                sb.append(", ");
+                            }
 
-                        sb.append(N.toString(row[j]));
+                            sb.append(N.toString(row[j]));
+                        }
+                    } else {
+                        for (int j = 0, rowLen = row.length; j < rowLen; j++) {
+                            if (j > 0) {
+                                sb.append(", ");
+                            }
+
+                            sb.append(formatCellValue(row[j]));
+                        }
                     }
 
                     sb.append(']');
@@ -6340,6 +6865,16 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             return emptyRowsHashCode(rowCount);
         }
 
+        if (!canHoldArrayElement(elementType)) {
+            int result = 1;
+
+            for (final T[] row : a) {
+                result = 31 * result + java.util.Arrays.hashCode(row);
+            }
+
+            return result;
+        }
+
         return N.deepHashCode(a);
     }
 
@@ -6378,10 +6913,26 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             return true;
         }
 
-        if (obj instanceof Matrix) {
-            final Matrix<?> another = (Matrix<?>) obj;
+        if (obj instanceof Matrix<?> another) {
+            if (columnCount != another.columnCount || rowCount != another.rowCount) {
+                return false;
+            }
 
-            return columnCount == another.columnCount && rowCount == another.rowCount && (elementCount == 0 || N.deepEquals(a, another.a));
+            if (elementCount == 0) {
+                return true;
+            }
+
+            if (!canHoldArrayElement(elementType) || !canHoldArrayElement(another.elementType)) {
+                for (int i = 0; i < rowCount; i++) {
+                    if (!java.util.Arrays.equals(a[i], another.a[i])) {
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+
+            return N.deepEquals(a, another.a);
         }
 
         return false;
@@ -6410,6 +6961,90 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      */
     @Override
     public String toString() throws RuntimeException {
+        if (rowCount == 0) {
+            return "[]";
+        }
+
+        if (!canHoldArrayElement(elementType) || columnCount == 0) {
+            // The rendering is at least minRenderedRowsLength() + 2 * rowCount characters long: see renderingCapacity.
+            final StringBuilder sb = Objectory.createStringBuilder(renderingCapacity(minRenderedRowsLength() + 2L * rowCount));
+            final String str;
+
+            try {
+                sb.append('[');
+
+                for (int i = 0; i < rowCount; i++) {
+                    if (i > 0) {
+                        sb.append(", ");
+                    }
+
+                    final T[] row = a[i];
+                    sb.append('[');
+
+                    for (int j = 0; j < columnCount; j++) {
+                        if (j > 0) {
+                            sb.append(", ");
+                        }
+
+                        sb.append(String.valueOf(row[j]));
+                    }
+
+                    sb.append(']');
+                }
+
+                sb.append(']');
+                str = sb.toString();
+            } finally {
+                Objectory.recycle(sb);
+            }
+
+            return str;
+        }
+
         return N.deepToString(a);
+    }
+
+    /**
+     * Returns the initial builder capacity for {@link #toString()} or {@link #toMultilineString()}, given a lower bound on
+     * the rendered length, capped at 16 Mi characters like {@code estimateStringCapacity}. A generic element may render as
+     * nothing ({@code ""}), so the bounds count only separators and brackets: the rows themselves (see
+     * {@link #minRenderedRowsLength()}), and between rows {@code ", "} in {@code toString()} (which also adds its outer
+     * brackets) or one line break in {@code toMultilineString()}. Any per-cell guess can reserve several times the final
+     * length: eight characters per cell reserved 16,000,000 characters for a row of 2,000,000 empty strings, which
+     * renders as 4,000,002.
+     *
+     * @param minRenderedLength a lower bound on the rendered length
+     * @return the initial capacity, no larger than the rendered length
+     */
+    private static int renderingCapacity(final long minRenderedLength) {
+        return (int) Math.min(1 << 24, minRenderedLength);
+    }
+
+    /**
+     * Returns the fewest characters the rows of this matrix render as, with every cell rendered as nothing: each row
+     * has its two brackets and two characters ({@code ", "}) between neighboring cells, so {@code 2 * columnCount}
+     * characters, or just its brackets ({@code "[]"}) when it has no cells.
+     *
+     * @return the length of the rendered rows when every cell renders as {@code ""}
+     */
+    private long minRenderedRowsLength() {
+        return rowCount * Math.max(2L, 2L * columnCount);
+    }
+
+    /**
+     * Base iterator over a matrix's row array that holds {@code rows} in a mutable superclass field rather than
+     * capturing {@code backingRows} in a synthetic {@code val$} field, allowing the backing array to be released
+     * for garbage collection as soon as the iterator is exhausted.
+     *
+     * @param <T> the matrix cell type
+     * @param <E> the iterator element type
+     */
+    private abstract static class RowsBackedObjIterator<T, E> extends ObjIteratorEx<E> {
+        /** The backing rows, or {@code null} once the iterator no longer needs them. */
+        T[][] rows;
+
+        RowsBackedObjIterator(final T[][] rows) {
+            this.rows = rows;
+        }
     }
 }

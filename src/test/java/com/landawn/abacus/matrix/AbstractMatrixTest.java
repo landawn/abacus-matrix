@@ -4543,13 +4543,15 @@ class AbstractMatrixTest extends MatrixTestSupport {
                 }
             }
 
+            assertEquals(IntMatrix.class, BooleanMatrix.class.getMethod("toIntMatrix").getReturnType(), "BooleanMatrix.toIntMatrix");
+
             for (final Class<?> source : List.of(BooleanMatrix.class, ByteMatrix.class, CharMatrix.class, ShortMatrix.class, IntMatrix.class, LongMatrix.class,
                     FloatMatrix.class, DoubleMatrix.class, Matrix.class)) {
                 for (final java.lang.reflect.Method method : source.getMethods()) {
                     assertFalse(omitted.contains(method.getName()), source.getSimpleName() + "." + method.getName());
 
-                    if (source == BooleanMatrix.class) {
-                        assertFalse(method.getName().matches("to[A-Z][a-z]+Matrix"), "BooleanMatrix." + method.getName());
+                    if (source == BooleanMatrix.class && method.getName().matches("to[A-Z][a-z]+Matrix")) {
+                        assertEquals("toIntMatrix", method.getName(), "BooleanMatrix." + method.getName());
                     }
                 }
             }

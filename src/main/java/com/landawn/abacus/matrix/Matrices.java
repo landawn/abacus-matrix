@@ -25,7 +25,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicIntegerArray;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.IntFunction;
 
+import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
 import com.landawn.abacus.util.ClassUtil;
@@ -46,7 +50,8 @@ import com.landawn.abacus.util.stream.Stream;
  * <li>Configuring and querying the per-thread {@link ParallelMode} that drives automatic
  *     parallelization decisions for matrix operations ({@link #getParallelMode()},
  *     {@link #setParallelMode(ParallelMode)},
- *     {@link #runWithParallelMode(ParallelMode, Throwables.Runnable)}, and
+ *     {@link #runWithParallelMode(ParallelMode, Throwables.Runnable)},
+ *     {@link #callWithParallelMode(ParallelMode, Throwables.Supplier)}, and
  *     {@link #shouldRunInParallel(AbstractMatrix, long)}).</li>
  * <li>Shape-checking utilities ({@link #isSameShape(AbstractMatrix, AbstractMatrix)} and overloads).</li>
  * <li>Index traversal helpers ({@link #forEachIndices(int, int, Throwables.IntBiConsumer, boolean) forEachIndices},
@@ -373,6 +378,36 @@ public final class Matrices {
     static final int MATRIX_MULTIPLY_MIN_BAND_BYTES = 128;
 
     /**
+     * The most scratch, in bytes, that the workers of
+     * {@link #matrixMultiplyExactInParallel(int, int, int, IntFunction, ExactBandKernel)} make in all, one chunk of at most
+     * 28 bytes a column each: see {@link #MATRIX_MULTIPLY_EXACT_CHUNK_WIDTH}.
+     */
+    static final long MATRIX_MULTIPLY_EXACT_SCRATCH_BYTES = 8L << 20;
+
+    /**
+     * The most result columns a parallel exact-product kernel accumulates at a time. Each worker of
+     * {@link #matrixMultiplyExactInParallel(int, int, int, IntFunction, ExactBandKernel)}, one per processor, makes scratch
+     * for one chunk (at most 28 bytes a column) and reuses it for every band it computes, so the chunk is as wide as keeps
+     * all of it within {@link #MATRIX_MULTIPLY_EXACT_SCRATCH_BYTES}, from 1,024 to 16,384 columns. With scratch as wide as
+     * a result row, a {@code 64 x 2} by {@code 2 x 1800000} int product held about 22 MB per running task and ran out of
+     * a 64 MB heap on four cores, where the sequential product reported its overflow; with fresh scratch per band, a
+     * product whose every cell had to be computed allocated about 64 times as much as the sequential product. Chunks of
+     * 2,048 columns ran about 1.6x slower than whole rows, and chunks of 16,384 as fast.
+     */
+    static final int MATRIX_MULTIPLY_EXACT_CHUNK_WIDTH = (int) Math.max(1 << 10,
+            Math.min(1 << 14, MATRIX_MULTIPLY_EXACT_SCRATCH_BYTES / (28L * Runtime.getRuntime().availableProcessors())));
+
+    /**
+     * The most result cells in the rows that {@link #matrixMultiplyExactInParallel(int, int, int, IntFunction, ExactBandKernel)}
+     * keeps in progress at once, unless one row has more, in which case rows are computed one at a time. An exact kernel
+     * allocates a result row once a chunk of it fits, so the rows in progress may be allocated in vain when a later chunk
+     * overflows. Bounding them by cells rather than by tasks keeps that independent of the processor count: bounded by a
+     * task count, four rows of 1,800,000 {@code long} cells were in progress at once on 128 processors and ran out of a
+     * 64 MB heap.
+     */
+    static final int MATRIX_MULTIPLY_EXACT_WINDOW_CELLS = 1 << 18;
+
+    /**
      * The least work, in cell operations (cells times the caller's per-cell cost), that
      * {@link #forEachBlockInParallel(int, int, int, int, int, int, BlockAction)} gives one task, except under the two-task floor
      * that method describes. Element-wise callbacks cost about one operation per cell, unlike a matrix-product cell, so smaller tasks
@@ -478,6 +513,210 @@ public final class Matrices {
             final long band = task % bandCount;
             kernel.multiply(rowIndex, rowIndex + 1, (int) (band * resultColumnCount / bandCount), (int) ((band + 1) * resultColumnCount / bandCount));
         });
+    }
+
+    /**
+     * Computes one block of an exact matrix product (a band of columns of a run of result rows) with the scratch of the
+     * worker running it.
+     *
+     * @param <S> the type of a worker's scratch
+     * @see #matrixMultiplyExactInParallel(int, int, int, IntFunction, ExactBandKernel)
+     */
+    @FunctionalInterface
+    interface ExactBandKernel<S> {
+        /**
+         * Computes the cells of result rows {@code [fromRowIndex, toRowIndex)} in columns
+         * {@code [fromColumnIndex, toColumnIndex)}.
+         *
+         * @param scratch the running worker's scratch, which no other block uses meanwhile
+         * @param fromRowIndex the first result row, inclusive
+         * @param toRowIndex the last result row, exclusive
+         * @param fromColumnIndex the first result column, inclusive
+         * @param toColumnIndex the last result column, exclusive
+         */
+        void multiply(S scratch, int fromRowIndex, int toRowIndex, int fromColumnIndex, int toColumnIndex);
+    }
+
+    /**
+     * Runs an exact matrix-product kernel in parallel over blocks of result cells, keeping both its working memory and the
+     * result rows it may allocate in vain before an overflow independent of the processor count.
+     *
+     * <p>Every result row is split into the same number of even bands: enough that the rows in progress hold about four
+     * per worker, but none narrower than {@link #MATRIX_MULTIPLY_MIN_BAND_BYTES}. Workers take blocks as they finish
+     * others, so that is enough to keep them busy, while wider bands cost less per column (each copies its slice of the
+     * right-hand rows). When a row is a single band, a block spans enough rows for about 4,096 cells (fewer if the window
+     * would then hold fewer than about four blocks per worker): a block per one-column row cost each cell two atomic
+     * updates and a lock, and ran ten times slower than the sequential product.</p>
+     *
+     * <p>Workers, one per processor, take the blocks in row order, and a worker waits before starting a block of rows
+     * beyond the window that starts at the oldest unfinished one. The window holds
+     * {@link #MATRIX_MULTIPLY_EXACT_WINDOW_CELLS} cells, or one row if a row has more. Each worker makes its scratch once,
+     * with {@code newScratch}, for chunks as wide as the narrower of {@link #MATRIX_MULTIPLY_EXACT_CHUNK_WIDTH} and a band,
+     * and passes it to the kernel for every block it computes.</p>
+     *
+     * <p>The inner dimension is never split, so a kernel that accumulates it in ascending order produces exactly the
+     * sequential result. An exception from the kernel or from {@code newScratch} stops every worker and is rethrown.</p>
+     *
+     * @param <S> the type of a worker's scratch
+     * @param rowCount the number of result rows; must not be negative
+     * @param resultColumnCount the number of result columns; must not be negative
+     * @param elementBytes the size in bytes of one result element, which sets the narrowest band; must be positive
+     * @param newScratch makes one worker's scratch, given the widest chunk the kernel is to accumulate at a time, or
+     *        returns {@code null} for a kernel that needs none; must not be {@code null}
+     * @param kernel the block kernel; must be safe to run concurrently on disjoint blocks; must not be {@code null}
+     * @throws IllegalArgumentException if {@code rowCount < 0}, {@code resultColumnCount < 0}, {@code elementBytes <= 0}, or
+     *         {@code newScratch} or {@code kernel} is {@code null}
+     */
+    static <S> void matrixMultiplyExactInParallel(final int rowCount, final int resultColumnCount, final int elementBytes,
+            final IntFunction<? extends S> newScratch, final ExactBandKernel<S> kernel) throws IllegalArgumentException {
+        N.checkArgument(rowCount >= 0, AbstractMatrix.MSG_NEGATIVE_DIMENSION, cs.rowCount, rowCount);
+        N.checkArgument(resultColumnCount >= 0, AbstractMatrix.MSG_NEGATIVE_DIMENSION, cs.resultColumnCount, resultColumnCount);
+        N.checkArgument(elementBytes > 0, "elementBytes must be positive: {}", elementBytes);
+        N.checkArgNotNull(newScratch, "newScratch");
+        N.checkArgNotNull(kernel, "kernel");
+
+        if (rowCount == 0 || resultColumnCount == 0) {
+            return;
+        }
+
+        final int processors = IS_PARALLEL_STREAM_SUPPORTED ? Runtime.getRuntime().availableProcessors() : 1;
+        final ExactBandScheduler<S> scheduler = new ExactBandScheduler<>(rowCount, resultColumnCount, elementBytes, processors, newScratch, kernel);
+        final int workerCount = (int) Math.min(scheduler.unitTotal, processors);
+
+        if (workerCount == 1) {
+            scheduler.work();
+        } else {
+            // A worker takes blocks until none is left, so one beyond the stream's threads finds none and makes no scratch.
+            //noinspection resource
+            IntStream.range(0, workerCount).parallel().forEach(worker -> scheduler.work());
+        }
+    }
+
+    /**
+     * Hands the blocks of an exact matrix product to workers in row order, within a window of rows.
+     *
+     * @param <S> the type of a worker's scratch
+     * @see #matrixMultiplyExactInParallel(int, int, int, IntFunction, ExactBandKernel)
+     */
+    private static final class ExactBandScheduler<S> {
+        /** The fewest cells a block of one-band rows spans, unless the window would then hold too few blocks. */
+        private static final int MIN_BLOCK_CELLS = 1 << 12;
+
+        private final int rowCount;
+        private final int resultColumnCount;
+        private final int bandCount;
+        /** The rows of one block; more than one only when a row is a single band. */
+        private final int blockRows;
+        /** The blocks of rows in the window, at least one. */
+        private final int windowBlocks;
+        /** The number of blocks: row blocks times bands. */
+        private final long unitTotal;
+        /** The widest chunk a kernel accumulates at a time: the narrower of the chunk limit and the widest band. */
+        private final int chunkWidth;
+        private final IntFunction<? extends S> newScratch;
+        private final ExactBandKernel<S> kernel;
+        private final AtomicLong nextUnit = new AtomicLong();
+        /** The finished bands of each row block in the window, at index {@code rowBlock % windowBlocks}. */
+        private final AtomicIntegerArray finishedBands;
+        /** Every row block before this one is finished; blocks from it on, up to the window, may run. */
+        private volatile int oldestUnfinishedRowBlock;
+        /** Set once a kernel or {@code newScratch} has thrown, so that every worker stops. */
+        private volatile boolean stopped;
+
+        ExactBandScheduler(final int rowCount, final int resultColumnCount, final int elementBytes, final int workerCount,
+                final IntFunction<? extends S> newScratch, final ExactBandKernel<S> kernel) {
+            this.rowCount = rowCount;
+            this.resultColumnCount = resultColumnCount;
+            this.newScratch = newScratch;
+            this.kernel = kernel;
+            final int windowRows = Math.min(rowCount, Math.max(1, MATRIX_MULTIPLY_EXACT_WINDOW_CELLS / resultColumnCount));
+            // Enough bands that a window holds about four per worker, none narrower than minBandWidth.
+            final int minBandWidth = Math.max(1, MATRIX_MULTIPLY_MIN_BAND_BYTES / elementBytes);
+            bandCount = Math.max(1, Math.min((4 * workerCount - 1) / windowRows + 1, resultColumnCount / minBandWidth));
+            // One-band rows go in blocks of about MIN_BLOCK_CELLS cells, while the window still holds about four per worker.
+            blockRows = bandCount > 1 ? 1 : Math.max(1, Math.min((MIN_BLOCK_CELLS - 1) / resultColumnCount + 1, windowRows / (4 * workerCount)));
+            windowBlocks = Math.max(1, windowRows / blockRows);
+            unitTotal = ((rowCount - 1L) / blockRows + 1) * bandCount;
+            chunkWidth = Math.min(MATRIX_MULTIPLY_EXACT_CHUNK_WIDTH, (resultColumnCount - 1) / bandCount + 1);
+            finishedBands = new AtomicIntegerArray(windowBlocks);
+        }
+
+        /** Takes and computes blocks until none is left or a worker has failed. */
+        void work() {
+            S scratch = null;
+
+            while (!stopped) {
+                final long unit = nextUnit.getAndIncrement();
+
+                if (unit >= unitTotal) {
+                    return;
+                }
+
+                final int rowBlock = (int) (unit / bandCount);
+                final long band = unit % bandCount;
+
+                // Everything from taking a block to counting it finished may fail (making scratch can run out of memory):
+                // a block that never finishes would keep the window from moving, so every other worker must stop too.
+                try {
+                    if (!awaitWindow(rowBlock)) {
+                        return;
+                    }
+
+                    if (scratch == null) {
+                        scratch = newScratch.apply(chunkWidth);
+                    }
+
+                    final int fromRowIndex = (int) ((long) rowBlock * blockRows);
+                    kernel.multiply(scratch, fromRowIndex, (int) Math.min(rowCount, (long) fromRowIndex + blockRows),
+                            (int) (band * resultColumnCount / bandCount), (int) ((band + 1) * resultColumnCount / bandCount));
+                    finishBand(rowBlock);
+                } catch (final RuntimeException | Error e) {
+                    stopped = true;
+                    throw e;
+                }
+            }
+        }
+
+        /**
+         * Waits until {@code rowBlock} is within the window. The blocks it waits for were all taken before this one, by
+         * workers now computing them, so it waits about a block's time.
+         *
+         * @return {@code false} if a worker failed meanwhile
+         */
+        private boolean awaitWindow(final int rowBlock) {
+            for (int spins = 0; rowBlock - oldestUnfinishedRowBlock >= windowBlocks; spins++) {
+                if (stopped) {
+                    return false;
+                }
+
+                if (spins < 100) {
+                    Thread.onSpinWait();
+                } else {
+                    Thread.yield();
+                }
+            }
+
+            return true;
+        }
+
+        /** Counts a finished band of {@code rowBlock}, and moves the window past every row block that is now finished. */
+        private void finishBand(final int rowBlock) {
+            if (finishedBands.incrementAndGet(rowBlock % windowBlocks) == bandCount) {
+                synchronized (this) {
+                    final int rowBlockCount = (int) ((rowCount - 1L) / blockRows + 1);
+                    int oldest = oldestUnfinishedRowBlock;
+
+                    // Row blocks finish in any order. A finished block's slot is emptied before the window moves past it,
+                    // so it is empty when the block windowBlocks later, which shares it, may start.
+                    while (oldest < rowBlockCount && finishedBands.get(oldest % windowBlocks) == bandCount) {
+                        finishedBands.set(oldest % windowBlocks, 0);
+                        oldest++;
+                    }
+
+                    oldestUnfinishedRowBlock = oldest;
+                }
+            }
+        }
     }
 
     /**
@@ -758,13 +997,12 @@ public final class Matrices {
      * Matrices.isSameShape(m1, (IntMatrix) null);          // throws IllegalArgumentException
      * }</pre>
      *
-     * @param <M> the type of matrix, must extend {@link AbstractMatrix}
      * @param a the first matrix to compare, must not be {@code null}
      * @param b the second matrix to compare, must not be {@code null}
      * @return {@code true} if both matrices have the same number of rows and columns; {@code false} otherwise
      * @throws IllegalArgumentException if {@code a} or {@code b} is {@code null}
      */
-    public static <M extends AbstractMatrix<?, ?, ?, ?, ?>> boolean isSameShape(final M a, final M b) throws IllegalArgumentException {
+    public static boolean isSameShape(final AbstractMatrix<?, ?, ?, ?, ?> a, final AbstractMatrix<?, ?, ?, ?, ?> b) throws IllegalArgumentException {
         N.checkArgNotNull(a, cs.a);
         N.checkArgNotNull(b, cs.b);
         return a.rowCount == b.rowCount && a.columnCount == b.columnCount;
@@ -790,14 +1028,14 @@ public final class Matrices {
      * Matrices.isSameShape(m1, m2, (IntMatrix) null);      // throws IllegalArgumentException
      * }</pre>
      *
-     * @param <M> the type of matrix, must extend {@link AbstractMatrix}
      * @param a the first matrix to compare, must not be {@code null}
      * @param b the second matrix to compare, must not be {@code null}
      * @param c the third matrix to compare, must not be {@code null}
      * @return {@code true} if all three matrices have the same number of rows and columns; {@code false} otherwise
      * @throws IllegalArgumentException if {@code a}, {@code b}, or {@code c} is {@code null}
      */
-    public static <M extends AbstractMatrix<?, ?, ?, ?, ?>> boolean isSameShape(final M a, final M b, final M c) throws IllegalArgumentException {
+    public static boolean isSameShape(final AbstractMatrix<?, ?, ?, ?, ?> a, final AbstractMatrix<?, ?, ?, ?, ?> b, final AbstractMatrix<?, ?, ?, ?, ?> c)
+            throws IllegalArgumentException {
         N.checkArgNotNull(a, cs.a);
         N.checkArgNotNull(b, cs.b);
         N.checkArgNotNull(c, cs.c);
@@ -933,22 +1171,32 @@ public final class Matrices {
                     AbstractMatrix.formatMsg("Element type {} has too many array dimensions for a matrix array (the JVM limit is 255)", eleType.getName()));
         }
 
-        if (rowCount < columnCount || rowCount == 0) {
+        if (eleType == Object.class) {
+            if (rowCount == 0 || rowCount <= 8) {
+                return (T[][]) new Object[rowCount][columnCount];
+            }
+
+            final Object[][] result = new Object[rowCount][];
+
+            for (int i = 0; i < rowCount; i++) {
+                result[i] = new Object[columnCount];
+            }
+
+            return (T[][]) result;
+        }
+
+        if (rowCount <= 8) {
             // Array.newInstance(eleType, rowCount, columnCount) always allocates a fresh outer array even when
             // rowCount == 0 (unlike N.newArray which can return a cached shared empty array), creates identity-distinct
-            // rows even when columnCount == 0, skips inner allocations when rowCount == 0, and validates total array
-            // dimensions <= 255 in one native call.
+            // rows even when columnCount == 0, and skips inner allocations when rowCount == 0.
             return (T[][]) java.lang.reflect.Array.newInstance(eleType, rowCount, columnCount);
         }
 
-        // Many short rows: the multi-dimensional native call allocates each row on a slow path, which made a
-        // 500000 x 2 allocation about 7x slower than one intrinsified one-dimensional allocation per row. The dimension
-        // limit was checked above, so neither call below can fail on it.
-        final T[] firstRow = (T[]) java.lang.reflect.Array.newInstance(eleType, columnCount);
-        final T[][] result = (T[][]) java.lang.reflect.Array.newInstance(firstRow.getClass(), rowCount);
-        result[0] = firstRow;
+        // Above a handful of rows, the multi-dimensional native call allocates each row on a C++ slow path,
+        // measuring up to 7x slower than one intrinsified one-dimensional allocation per row.
+        final T[][] result = (T[][]) java.lang.reflect.Array.newInstance(eleType.arrayType(), rowCount);
 
-        for (int i = 1; i < rowCount; i++) {
+        for (int i = 0; i < rowCount; i++) {
             result[i] = (T[]) java.lang.reflect.Array.newInstance(eleType, columnCount);
         }
 
@@ -1033,6 +1281,48 @@ public final class Matrices {
 
         try {
             action.run();
+        } finally {
+            Matrices.setParallelMode(original);
+        }
+    }
+
+    /**
+     * Evaluates the specified supplier with a temporary parallel processing setting, returns its
+     * result, and restores the original setting even if the supplier throws an exception.
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * IntMatrix a = IntMatrix.wrap(new int[][] {{1, 2}, {3, 4}});
+     * IntMatrix b = IntMatrix.wrap(new int[][] {{5, 6}, {7, 8}});
+     * IntMatrix product = Matrices.callWithParallelMode(ParallelMode.FORCE_ON,
+     *         () -> a.matrixMultiply(b));
+     * // product is [[19, 22], [43, 50]], and the caller's previous ParallelMode is restored
+     * }</pre>
+     *
+     * @param <R> the result type produced by {@code supplier}
+     * @param <E> the type of exception that {@code supplier} might throw
+     * @param parallelMode the temporary {@link ParallelMode} setting to use during evaluation, must not be {@code null}
+     * @param supplier the value-producing callback to execute, must not be {@code null}
+     * @return the value returned by {@code supplier.get()}, which may be {@code null}
+     * @throws IllegalArgumentException if {@code parallelMode} or {@code supplier} is {@code null}
+     * @throws E if {@code supplier.get()} throws while the requested parallel mode is active
+     * @see #runWithParallelMode(ParallelMode, Throwables.Runnable)
+     * @see #setParallelMode(ParallelMode)
+     * @see #getParallelMode()
+     */
+    @MayReturnNull
+    public static <R, E extends Exception> R callWithParallelMode(final ParallelMode parallelMode, final Throwables.Supplier<? extends R, E> supplier)
+            throws IllegalArgumentException, E {
+        N.checkArgNotNull(parallelMode, cs.parallelMode);
+        N.checkArgNotNull(supplier, cs.supplier);
+
+        final ParallelMode original = Matrices.getParallelMode();
+        if (parallelMode != original) {
+            Matrices.setParallelMode(parallelMode);
+        }
+
+        try {
+            return supplier.get();
         } finally {
             Matrices.setParallelMode(original);
         }
@@ -1288,7 +1578,28 @@ public final class Matrices {
             return inParallel && IS_PARALLEL_STREAM_SUPPORTED ? Stream.<T> empty().parallel() : Stream.empty();
         }
 
-        final ObjIteratorEx<T> iterator = new ObjIteratorEx<>() {
+        final ObjIteratorEx<T> iterator = createMapIndicesIterator(fromRowIndex, toColumnIndex, fromColumnIndex, columnCount, total, mapper);
+
+        final Stream<T> result = Stream.of(iterator);
+        return inParallel && IS_PARALLEL_STREAM_SUPPORTED ? result.parallel() : result;
+    }
+
+    /**
+     * Builds the {@link ObjIteratorEx} for {@link #mapIndices(int, int, int, int, Throwables.IntBiFunction, boolean)}
+     * without capturing {@code mapper} in a hidden {@code final} closure field, allowing the mapper reference
+     * to be cleared as soon as the iterator reaches exhaustion.
+     */
+    private static <T> ObjIteratorEx<T> createMapIndicesIterator(final int fromRowIndex, final int toColumnIndex, final int fromColumnIndex,
+            final int columnCount, final long total, final Throwables.IntBiFunction<? extends T, ? extends Exception> initialMapper) {
+        abstract class MapperBackedObjIterator extends ObjIteratorEx<T> {
+            Throwables.IntBiFunction<? extends T, ? extends Exception> fn;
+
+            MapperBackedObjIterator(final Throwables.IntBiFunction<? extends T, ? extends Exception> fn) {
+                this.fn = fn;
+            }
+        }
+
+        return new MapperBackedObjIterator(initialMapper) {
             private long cursor;
             private int row = fromRowIndex;
             private int col = fromColumnIndex;
@@ -1298,19 +1609,17 @@ public final class Matrices {
                 return cursor < total;
             }
 
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if no elements remain in this iterator
-             * @throws RuntimeException if the mapper throws while evaluating the next index pair; checked exceptions are converted by {@link
-             *         ExceptionUtil#toRuntimeException(Exception, boolean)}
-             */
             @Override
             public T next() throws NoSuchElementException, RuntimeException {
                 if (!hasNext()) {
                     throw new NoSuchElementException();
                 }
 
-                cursor++;
+                final Throwables.IntBiFunction<? extends T, ? extends Exception> activeMapper = fn;
+                if (++cursor == total) {
+                    fn = null;
+                }
+
                 final int i = row;
                 final int j = col++;
 
@@ -1320,7 +1629,7 @@ public final class Matrices {
                 }
 
                 try {
-                    return mapper.apply(i, j);
+                    return activeMapper.apply(i, j);
                 } catch (final Exception e) {
                     throw ExceptionUtil.toRuntimeException(e, true);
                 }
@@ -1334,42 +1643,40 @@ public final class Matrices {
                     if (cursor < total) {
                         row = fromRowIndex + (int) (cursor / columnCount);
                         col = fromColumnIndex + (int) (cursor % columnCount);
+                    } else {
+                        fn = null;
                     }
                 }
+            }
+
+            @Override
+            protected boolean advanceReportingEnd(final long n) {
+                if (n <= 0) {
+                    return false;
+                }
+
+                final boolean pastEnd = n > total - cursor;
+                advance(n);
+                return pastEnd;
             }
 
             @Override
             public long count() {
                 final long remaining = total - cursor;
                 cursor = total;
+                fn = null;
                 return remaining;
             }
 
-            /**
-             * Maps every remaining position into a new list, in the same order as repeated {@code next()} calls.
-             *
-             * <p>A mapper that calls {@code hasNext()} on this iterator gets the answer repeated {@code next()} calls would give:
-             * the position is published before each mapper call. Calling {@code next()} from the mapper is not supported.</p>
-             *
-             * <p>The list is created at its exact final size right after the first value is mapped: a mapper that fails at
-             * once reports its own exception rather than an {@code OutOfMemoryError} from reserving a huge result, and a
-             * successful call needs no more memory than the result itself. If the mapper throws, the iterator is left just
-             * past the failing position.</p>
-             *
-             * @return the mapped values
-             * @throws IllegalStateException if more than {@code Integer.MAX_VALUE} positions remain; nothing is consumed
-             * @throws RuntimeException if the mapper throws (a checked exception is wrapped)
-             */
             @Override
             public List<T> toList() throws IllegalStateException, RuntimeException {
                 final int len = AbstractMatrix.toArrayLength(total - cursor);
                 List<T> list = null;
+                final Throwables.IntBiFunction<? extends T, ? extends Exception> activeMapper = fn;
                 long cur = cursor;
                 int r = row;
                 int c = col;
 
-                // Row and column stay local; the flat cursor is published before each mapper call so that hasNext() from
-                // the mapper answers as it would during repeated next() calls. finally publishes the rest on any exit.
                 try {
                     for (int k = 0; k < len; k++) {
                         final int i = r;
@@ -1384,7 +1691,7 @@ public final class Matrices {
 
                         final T value;
                         try {
-                            value = mapper.apply(i, j);
+                            value = activeMapper.apply(i, j);
                         } catch (final Exception e) {
                             throw ExceptionUtil.toRuntimeException(e, true);
                         }
@@ -1399,33 +1706,15 @@ public final class Matrices {
                     cursor = cur;
                     row = r;
                     col = c;
+
+                    if (cur == total) {
+                        fn = null;
+                    }
                 }
 
                 return list == null ? new ArrayList<>(0) : list;
             }
 
-            /**
-             * Maps every remaining position into {@code a}, or into a new array of its runtime type when it is too small.
-             *
-             * <p>A mapper that calls {@code hasNext()} on this iterator gets the answer repeated {@code next()} calls would give:
-             * the position is published before each mapper call. Calling {@code next()} from the mapper is not supported.</p>
-             *
-             * <p>A new array is allocated, at its exact size, right after the first value is mapped, so a mapper that fails at
-             * once reports its own exception rather than an {@code OutOfMemoryError}.</p>
-             *
-             * <p>Like repeated {@link #next()} calls, this is not atomic: if the mapper throws, or a mapped value cannot be stored
-             * in the array, the values mapped before that position have already been written to the destination (which may be
-             * {@code a} itself), and the iterator is left just past the failing position, where repeated {@code next()} calls
-             * would have left it.</p>
-             *
-             * @param <A> the component type of the array
-             * @param a the destination array; must not be {@code null}
-             * @return the destination array; when {@code a} is larger than needed, {@code a[len]} is set to {@code null}
-             * @throws IllegalStateException if more than {@code Integer.MAX_VALUE} positions remain; nothing is consumed
-             * @throws NullPointerException if {@code a} is {@code null}; nothing is consumed
-             * @throws ArrayStoreException if a mapped value cannot be stored in the destination
-             * @throws RuntimeException if the mapper throws (a checked exception is wrapped)
-             */
             @Override
             @SuppressWarnings("unchecked")
             public <A> A[] toArray(final A[] a) throws IllegalStateException, NullPointerException, ArrayStoreException, RuntimeException {
@@ -1436,12 +1725,11 @@ public final class Matrices {
                 }
 
                 A[] dest = a.length < len ? null : a;
+                final Throwables.IntBiFunction<? extends T, ? extends Exception> activeMapper = fn;
                 long cur = cursor;
                 int r = row;
                 int c = col;
 
-                // Row and column stay local; the flat cursor is published before each mapper call so that hasNext() from
-                // the mapper answers as it would during repeated next() calls. finally publishes the rest on any exit.
                 try {
                     for (int k = 0; k < len; k++) {
                         final int i = r;
@@ -1456,12 +1744,18 @@ public final class Matrices {
 
                         final T value;
                         try {
-                            value = mapper.apply(i, j);
+                            value = activeMapper.apply(i, j);
                         } catch (final Exception e) {
                             throw ExceptionUtil.toRuntimeException(e, true);
                         }
 
                         if (dest == null) {
+                            // Verify component-type assignability on the first mapped element before allocating len slots,
+                            // preventing a huge throwaway allocation (or OutOfMemoryError) when ArrayStoreException is inevitable.
+                            if (value != null && a.getClass() != Object[].class && !a.getClass().getComponentType().isInstance(value)) {
+                                throw new ArrayStoreException(value.getClass().getName());
+                            }
+
                             dest = AbstractMatrix.newDestinationArray(a, len);
                         }
 
@@ -1471,9 +1765,13 @@ public final class Matrices {
                     cursor = cur;
                     row = r;
                     col = c;
+
+                    if (cur == total) {
+                        fn = null;
+                    }
                 }
 
-                if (dest == null) { // len == 0
+                if (dest == null) {
                     dest = a;
                 }
 
@@ -1484,9 +1782,6 @@ public final class Matrices {
                 return dest;
             }
         };
-
-        final Stream<T> result = Stream.of(iterator);
-        return inParallel && IS_PARALLEL_STREAM_SUPPORTED ? result.parallel() : result;
     }
 
     /**
@@ -1614,7 +1909,27 @@ public final class Matrices {
             return inParallel && IS_PARALLEL_STREAM_SUPPORTED ? IntStream.empty().parallel() : IntStream.empty();
         }
 
-        final IntIteratorEx iterator = new IntIteratorEx() {
+        final IntIteratorEx iterator = createMapIndicesToIntIterator(fromRowIndex, toColumnIndex, fromColumnIndex, columnCount, total, mapper);
+
+        final IntStream result = IntStream.of(iterator);
+        return inParallel && IS_PARALLEL_STREAM_SUPPORTED ? result.parallel() : result;
+    }
+
+    /**
+     * Builds the {@link IntIteratorEx} for {@link #mapIndicesToInt(int, int, int, int, Throwables.IntBinaryOperator, boolean)}
+     * without capturing {@code mapper} in a hidden {@code final} closure field, clearing the mapper reference on exhaustion.
+     */
+    private static IntIteratorEx createMapIndicesToIntIterator(final int fromRowIndex, final int toColumnIndex, final int fromColumnIndex,
+            final int columnCount, final long total, final Throwables.IntBinaryOperator<? extends Exception> initialMapper) {
+        abstract class MapperBackedIntIterator extends IntIteratorEx {
+            Throwables.IntBinaryOperator<? extends Exception> fn;
+
+            MapperBackedIntIterator(final Throwables.IntBinaryOperator<? extends Exception> fn) {
+                this.fn = fn;
+            }
+        }
+
+        return new MapperBackedIntIterator(initialMapper) {
             private long cursor;
             private int row = fromRowIndex;
             private int col = fromColumnIndex;
@@ -1624,19 +1939,17 @@ public final class Matrices {
                 return cursor < total;
             }
 
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if no elements remain in this iterator
-             * @throws RuntimeException if the mapper throws while evaluating the next index pair; checked exceptions are converted by {@link
-             *         ExceptionUtil#toRuntimeException(Exception, boolean)}
-             */
             @Override
             public int nextInt() throws NoSuchElementException, RuntimeException {
                 if (!hasNext()) {
                     throw new NoSuchElementException();
                 }
 
-                cursor++;
+                final Throwables.IntBinaryOperator<? extends Exception> activeMapper = fn;
+                if (++cursor == total) {
+                    fn = null;
+                }
+
                 final int i = row;
                 final int j = col++;
 
@@ -1646,7 +1959,7 @@ public final class Matrices {
                 }
 
                 try {
-                    return mapper.applyAsInt(i, j);
+                    return activeMapper.applyAsInt(i, j);
                 } catch (final Exception e) {
                     throw ExceptionUtil.toRuntimeException(e, true);
                 }
@@ -1660,6 +1973,8 @@ public final class Matrices {
                     if (cursor < total) {
                         row = fromRowIndex + (int) (cursor / columnCount);
                         col = fromColumnIndex + (int) (cursor % columnCount);
+                    } else {
+                        fn = null;
                     }
                 }
             }
@@ -1668,40 +1983,26 @@ public final class Matrices {
             public long count() {
                 final long remaining = total - cursor;
                 cursor = total;
+                fn = null;
                 return remaining;
             }
 
-            /**
-             * Maps every remaining position into a new array, in the same order as repeated {@code nextInt()} calls.
-             *
-             * <p>A mapper that calls {@code hasNext()} on this iterator gets the answer repeated {@code nextInt()} calls would give:
-             * the position is published before each mapper call. Calling {@code nextInt()} from the mapper is not supported.</p>
-             *
-             * <p>The array is allocated at its exact final size right after the first value is mapped: a mapper that fails at
-             * once reports its own exception rather than an {@code OutOfMemoryError} from reserving a huge result. If the mapper
-             * throws, the iterator is left just past the failing position.</p>
-             *
-             * @return the mapped values
-             * @throws IllegalStateException if more than {@code Integer.MAX_VALUE} positions remain; nothing is consumed
-             * @throws RuntimeException if the mapper throws (a checked exception is wrapped)
-             */
             @Override
             public int[] toArray() throws IllegalStateException, RuntimeException {
                 final int len = AbstractMatrix.toArrayLength(total - cursor);
 
                 if (len == 0) {
+                    fn = null;
                     return new int[0];
                 }
 
+                final Throwables.IntBinaryOperator<? extends Exception> activeMapper = fn;
                 long cur = cursor;
                 int r = row;
                 int c = col;
                 final int[] array;
 
-                // Row and column stay local; the flat cursor is published before each mapper call so that hasNext() from
-                // the mapper answers as it would during repeated nextInt() calls. finally publishes the rest on any exit.
                 try {
-                    // The first value is mapped before the result is allocated.
                     final int firstRow = r;
                     final int firstColumn = c++;
 
@@ -1713,7 +2014,7 @@ public final class Matrices {
                     cursor = ++cur;
 
                     try {
-                        final int first = mapper.applyAsInt(firstRow, firstColumn);
+                        final int first = activeMapper.applyAsInt(firstRow, firstColumn);
                         array = new int[len];
                         array[0] = first;
                     } catch (final Exception e) {
@@ -1732,7 +2033,7 @@ public final class Matrices {
                         cursor = ++cur;
 
                         try {
-                            array[k] = mapper.applyAsInt(i, j);
+                            array[k] = activeMapper.applyAsInt(i, j);
                         } catch (final Exception e) {
                             throw ExceptionUtil.toRuntimeException(e, true);
                         }
@@ -1741,6 +2042,10 @@ public final class Matrices {
                     cursor = cur;
                     row = r;
                     col = c;
+
+                    if (cur == total) {
+                        fn = null;
+                    }
                 }
 
                 return array;
@@ -1751,9 +2056,6 @@ public final class Matrices {
                 return IntList.of(toArray());
             }
         };
-
-        final IntStream result = IntStream.of(iterator);
-        return inParallel && IS_PARALLEL_STREAM_SUPPORTED ? result.parallel() : result;
     }
 
     /**
@@ -1805,17 +2107,17 @@ public final class Matrices {
      * Matrices.forEachCartesianIndices(a, b, null);               // throws IllegalArgumentException (null action)
      * }</pre>
      *
-     * @param <M> the type of matrix, must extend {@link AbstractMatrix}
+     * @param <E> the type of exception that {@code action} might throw
      * @param a the first matrix (left operand), must not be {@code null}
      * @param b the second matrix (right operand), must not be {@code null}
      * @param action the accumulator function called for each (i, j, k) triple in the multiplication, must not be {@code null} and must be thread-safe if execution is parallelized
      * @throws IllegalArgumentException if {@code a} or {@code b} is {@code null}, if matrix dimensions are incompatible ({@code a.columnCount !=
      *         b.rowCount}), or if {@code action} is {@code null}
-     * @throws RuntimeException if {@code action} throws while processing a visited index triple
+     * @throws E if {@code action} throws while processing a visited index triple
      * @see #forEachCartesianIndices(AbstractMatrix, AbstractMatrix, Throwables.IntTriConsumer, boolean)
      */
-    public static <M extends AbstractMatrix<?, ?, ?, ?, ?>> void forEachCartesianIndices(final M a, final M b,
-            final Throwables.IntTriConsumer<RuntimeException> action) throws IllegalArgumentException, RuntimeException {
+    public static <E extends Exception> void forEachCartesianIndices(final AbstractMatrix<?, ?, ?, ?, ?> a, final AbstractMatrix<?, ?, ?, ?, ?> b,
+            final Throwables.IntTriConsumer<E> action) throws IllegalArgumentException, E {
         N.checkArgNotNull(a, cs.a);
         N.checkArgNotNull(b, cs.b);
 
@@ -1864,19 +2166,19 @@ public final class Matrices {
      * Matrices.forEachCartesianIndices(a, b, null, false);               // throws IllegalArgumentException (null action)
      * }</pre>
      *
-     * @param <M> the type of matrix, must extend {@link AbstractMatrix}
+     * @param <E> the type of exception that {@code action} might throw
      * @param a the first matrix (left operand), must not be {@code null}
      * @param b the second matrix (right operand), must not be {@code null}
      * @param action the accumulator function called for each (i, j, k) triple in the multiplication, must not be {@code null} and must be thread-safe if execution is parallelized
      * @param inParallel {@code true} to request parallel execution when parallel stream support is available; {@code false} for sequential execution
      * @throws IllegalArgumentException if {@code a} or {@code b} is {@code null}, if matrix dimensions are incompatible ({@code a.columnCount !=
      *         b.rowCount}), or if {@code action} is {@code null}
-     * @throws RuntimeException if {@code action} throws while processing a visited index triple
+     * @throws E if {@code action} throws while processing a visited index triple
      * @see #forEachCartesianIndices(AbstractMatrix, AbstractMatrix, Throwables.IntTriConsumer)
      */
-    public static <M extends AbstractMatrix<?, ?, ?, ?, ?>> void forEachCartesianIndices(final M a, final M b,
-            final Throwables.IntTriConsumer<RuntimeException> action, // NOSONAR
-            final boolean inParallel) throws IllegalArgumentException, RuntimeException {
+    public static <E extends Exception> void forEachCartesianIndices(final AbstractMatrix<?, ?, ?, ?, ?> a, final AbstractMatrix<?, ?, ?, ?, ?> b,
+            final Throwables.IntTriConsumer<E> action, // NOSONAR
+            final boolean inParallel) throws IllegalArgumentException, E {
         N.checkArgNotNull(a, cs.a);
         N.checkArgNotNull(b, cs.b);
 
@@ -1897,51 +2199,61 @@ public final class Matrices {
         }
 
         if (inParallel && IS_PARALLEL_STREAM_SUPPORTED && (rowCountA > 1 || columnCountB > 1)) {
-            // Parallelize over the larger of i (rowCountA) and j (columnCountB) so the work splits
-            // into as many independent units as possible; k is never a candidate (see below).
+            // Partition the parallelized outer axis into contiguous slices (capped at 2 * MATRIX_MULTIPLY_TARGET_TASK_COUNT)
+            // instead of pulling one index per synchronized range step, eliminating lock contention on tall or wide products
+            // while keeping k strictly sequential so no two tasks touch the same (i, j) cell.
             if (rowCountA >= columnCountB) {
-                if (N.min(columnCountA, columnCountB) == columnCountA) {
-                    //noinspection resource
-                    IntStream.range(0, rowCountA).parallel().forEach(i -> {
-                        for (int k = 0; k < columnCountA; k++) {
+                final int groupCount = Math.min(rowCountA, MATRIX_MULTIPLY_TARGET_TASK_COUNT * 2);
+                final boolean kOuter = N.min(columnCountA, columnCountB) == columnCountA;
+                //noinspection resource
+                IntStream.range(0, groupCount).parallel().forEach(group -> {
+                    final int fromRow = (int) (((long) group * rowCountA) / groupCount);
+                    final int toRow = (int) (((long) (group + 1) * rowCountA) / groupCount);
+
+                    if (kOuter) {
+                        for (int i = fromRow; i < toRow; i++) {
+                            for (int k = 0; k < columnCountA; k++) {
+                                for (int j = 0; j < columnCountB; j++) {
+                                    action.accept(i, j, k);
+                                }
+                            }
+                        }
+                    } else {
+                        for (int i = fromRow; i < toRow; i++) {
                             for (int j = 0; j < columnCountB; j++) {
-                                action.accept(i, j, k);
+                                for (int k = 0; k < columnCountA; k++) {
+                                    action.accept(i, j, k);
+                                }
                             }
                         }
-                    });
-                } else {
-                    //noinspection resource
-                    IntStream.range(0, rowCountA).parallel().forEach(i -> {
-                        for (int j = 0; j < columnCountB; j++) {
-                            for (int k = 0; k < columnCountA; k++) {
-                                action.accept(i, j, k);
-                            }
-                        }
-                    });
-                }
+                    }
+                });
             } else {
-                // Never parallelize over k (columnCountA), as multiple threads would write to
-                // the same result[i][j] cell concurrently (non-atomic +=), causing lost updates.
-                // Instead, parallelize over j (columnCountB) which gives each thread independent output cells.
-                if (N.min(rowCountA, columnCountA) == rowCountA) {
-                    //noinspection resource
-                    IntStream.range(0, columnCountB).parallel().forEach(j -> {
-                        for (int i = 0; i < rowCountA; i++) {
-                            for (int k = 0; k < columnCountA; k++) {
-                                action.accept(i, j, k);
-                            }
-                        }
-                    });
-                } else {
-                    //noinspection resource
-                    IntStream.range(0, columnCountB).parallel().forEach(j -> {
-                        for (int k = 0; k < columnCountA; k++) {
+                final int groupCount = Math.min(columnCountB, MATRIX_MULTIPLY_TARGET_TASK_COUNT * 2);
+                final boolean iOuter = N.min(rowCountA, columnCountA) == rowCountA;
+                //noinspection resource
+                IntStream.range(0, groupCount).parallel().forEach(group -> {
+                    final int fromCol = (int) (((long) group * columnCountB) / groupCount);
+                    final int toCol = (int) (((long) (group + 1) * columnCountB) / groupCount);
+
+                    if (iOuter) {
+                        for (int j = fromCol; j < toCol; j++) {
                             for (int i = 0; i < rowCountA; i++) {
-                                action.accept(i, j, k);
+                                for (int k = 0; k < columnCountA; k++) {
+                                    action.accept(i, j, k);
+                                }
                             }
                         }
-                    });
-                }
+                    } else {
+                        for (int j = fromCol; j < toCol; j++) {
+                            for (int k = 0; k < columnCountA; k++) {
+                                for (int i = 0; i < rowCountA; i++) {
+                                    action.accept(i, j, k);
+                                }
+                            }
+                        }
+                    }
+                });
             }
         } else {
             if (N.min(rowCountA, columnCountA, columnCountB) == rowCountA) {
@@ -2411,13 +2723,31 @@ public final class Matrices {
 
         if (vertically) {
             final int resultColumns = first.columnCount;
-            final T[][] result = newMatrixArray(mergedDimension, resultColumns, resultElementType);
 
-            if (resultColumns > 0) {
-                int dstRow = 0;
-                for (final AbstractMatrix<?, ?, ?, ?, ?> m : snapshot) {
-                    for (final Object srcRow : m.a) {
-                        System.arraycopy(srcRow, 0, result[dstRow++], 0, resultColumns);
+            if (resultColumns == 0) {
+                return Matrix.newResult(newMatrixArray(mergedDimension, 0, resultElementType), resultElementType, 0);
+            }
+
+            // Validate dimension depth through newMatrixArray(0, ...) when array-typed, then allocate only the outer T[][]
+            // and clone exact-typed source rows directly instead of pre-zeroing inner rows and overwriting them.
+            if (resultElementType.isArray()) {
+                newMatrixArray(0, resultColumns, resultElementType);
+            }
+
+            final Class<?> resultRowType = resultElementType.arrayType();
+            final T[][] result = resultElementType == Object.class ? (T[][]) new Object[mergedDimension][]
+                    : (T[][]) java.lang.reflect.Array.newInstance(resultRowType, mergedDimension);
+            int dstRow = 0;
+
+            for (final AbstractMatrix<?, ?, ?, ?, ?> m : snapshot) {
+                for (final Object srcRow : m.a) {
+                    if (srcRow.getClass() == resultRowType) {
+                        result[dstRow++] = ((T[]) srcRow).clone();
+                    } else {
+                        final T[] copy = resultElementType == Object.class ? (T[]) new Object[resultColumns]
+                                : (T[]) java.lang.reflect.Array.newInstance(resultElementType, resultColumns);
+                        System.arraycopy(srcRow, 0, copy, 0, resultColumns);
+                        result[dstRow++] = copy;
                     }
                 }
             }
@@ -2488,6 +2818,16 @@ public final class Matrices {
                 @SuppressWarnings("unchecked")
                 final M singlePassResult = (M) copyStackedMatrices(matrices, mergedDimension, (Class<Object>) mergedType, vertically);
                 return singlePassResult;
+            }
+
+            // Raw or unchecked collections mixing distinct AbstractMatrix subclasses (e.g. IntMatrix and DoubleMatrix)
+            // cannot be stacked; fail explicitly with IllegalArgumentException instead of synthetic-bridge ClassCastException.
+            final Class<?> firstClass = matrices[0].getClass();
+            for (int i = 1; i < matrices.length; i++) {
+                if (matrices[i].getClass() != firstClass) {
+                    throw new IllegalArgumentException(AbstractMatrix.formatMsg("Cannot stack matrices of different types: {}[0] is {} but {}[{}] is {}",
+                            cs.matrices, firstClass.getName(), cs.matrices, i, matrices[i].getClass().getName()));
+                }
             }
 
             M result = matrices[0];
@@ -2581,8 +2921,16 @@ public final class Matrices {
             resultColumnCount = (int) totalColumns;
             final Class<?> resultRowType = first.a.getClass().getComponentType();
             final Class<?> componentType = resultRowType.getComponentType();
-            // Allocate the outer array and all identity-distinct rows of the exact result type in one native call.
-            resultRows = (Object[]) java.lang.reflect.Array.newInstance(componentType, first.rowCount, resultColumnCount);
+
+            if (first.rowCount <= 8) {
+                resultRows = (Object[]) java.lang.reflect.Array.newInstance(componentType, first.rowCount, resultColumnCount);
+            } else {
+                // Avoid the native multi-dimensional C++ slow path when allocating many rows.
+                resultRows = (Object[]) java.lang.reflect.Array.newInstance(resultRowType, first.rowCount);
+                for (int i = 0; i < first.rowCount; i++) {
+                    resultRows[i] = java.lang.reflect.Array.newInstance(componentType, resultColumnCount);
+                }
+            }
 
             if (resultColumnCount > 0) {
                 for (int i = 0; i < first.rowCount; i++) {
@@ -6278,7 +6626,7 @@ public final class Matrices {
      * @see Matrix#zipWith(Matrix, Throwables.BiFunction)
      */
     public static <A, B, E extends Exception> Matrix<A> zip(final Matrix<A> a, final Matrix<B> b,
-            final Throwables.BiFunction<? super A, ? super B, A, E> zipFunction) throws IllegalArgumentException, E, ArrayStoreException {
+            final Throwables.BiFunction<? super A, ? super B, ? extends A, E> zipFunction) throws IllegalArgumentException, E, ArrayStoreException {
         N.checkArgNotNull(a, cs.a);
         N.checkArgNotNull(b, cs.b);
         checkShapeForZip(a, b);
@@ -6336,7 +6684,7 @@ public final class Matrices {
      * @see Matrix#zipWith(Matrix, Throwables.BiFunction, Class)
      */
     public static <A, B, R, E extends Exception> Matrix<R> zip(final Matrix<A> a, final Matrix<B> b,
-            final Throwables.BiFunction<? super A, ? super B, R, E> zipFunction, final Class<R> targetElementType)
+            final Throwables.BiFunction<? super A, ? super B, ? extends R, E> zipFunction, final Class<R> targetElementType)
             throws IllegalArgumentException, E, ArrayStoreException {
         N.checkArgNotNull(a, cs.a);
         N.checkArgNotNull(b, cs.b);
@@ -6393,7 +6741,7 @@ public final class Matrices {
      * @see Matrix#zipWith(Matrix, Matrix, Throwables.TriFunction)
      */
     public static <A, B, C, E extends Exception> Matrix<A> zip(final Matrix<A> a, final Matrix<B> b, final Matrix<C> c,
-            final Throwables.TriFunction<? super A, ? super B, ? super C, A, E> zipFunction) throws IllegalArgumentException, E, ArrayStoreException {
+            final Throwables.TriFunction<? super A, ? super B, ? super C, ? extends A, E> zipFunction) throws IllegalArgumentException, E, ArrayStoreException {
         N.checkArgNotNull(a, cs.a);
         N.checkArgNotNull(b, cs.b);
         checkShapeForZip(a, b);
@@ -6459,7 +6807,7 @@ public final class Matrices {
      * @see Matrix#zipWith(Matrix, Matrix, Throwables.TriFunction, Class)
      */
     public static <A, B, C, R, E extends Exception> Matrix<R> zip(final Matrix<A> a, final Matrix<B> b, final Matrix<C> c,
-            final Throwables.TriFunction<? super A, ? super B, ? super C, R, E> zipFunction, final Class<R> targetElementType)
+            final Throwables.TriFunction<? super A, ? super B, ? super C, ? extends R, E> zipFunction, final Class<R> targetElementType)
             throws IllegalArgumentException, E, ArrayStoreException {
         N.checkArgNotNull(a, cs.a);
         N.checkArgNotNull(b, cs.b);
@@ -6531,11 +6879,11 @@ public final class Matrices {
      */
     @Deprecated
     @SuppressWarnings("unchecked")
-    public static <T, E extends Exception> Matrix<T> zip(final Collection<Matrix<T>> coll, final Throwables.BinaryOperator<T, E> zipFunction)
-            throws IllegalArgumentException, SecurityException, E, ArrayStoreException {
+    public static <T, E extends Exception> Matrix<T> zip(final Collection<? extends Matrix<? extends T>> coll,
+            final Throwables.BinaryOperator<T, E> zipFunction) throws IllegalArgumentException, SecurityException, E, ArrayStoreException {
         checkShapeForZip(coll);
         N.checkArgNotNull(zipFunction, cs.zipFunction);
-        final Matrix<T>[] matrices = snapshotSameShapeForZip(coll, (Matrix<T>[]) EMPTY_OBJECT_MATRICES);
+        final Matrix<T>[] matrices = (Matrix<T>[]) snapshotSameShapeForZip(coll, (Matrix<?>[]) EMPTY_OBJECT_MATRICES);
 
         return zip(matrices, zipFunction, resolveCommonElementType(matrices), false);
     }
@@ -6596,14 +6944,14 @@ public final class Matrices {
      * @see #zip(Collection, Throwables.Function, Class, Class)
      */
     @SuppressWarnings("unchecked")
-    public static <T, E extends Exception> Matrix<T> zip(final Collection<Matrix<T>> coll, final Throwables.BinaryOperator<T, E> zipFunction,
-            final Class<T> elementType) throws IllegalArgumentException, E, ArrayStoreException {
+    public static <T, E extends Exception> Matrix<T> zip(final Collection<? extends Matrix<? extends T>> coll,
+            final Throwables.BinaryOperator<T, E> zipFunction, final Class<T> elementType) throws IllegalArgumentException, E, ArrayStoreException {
         checkShapeForZip(coll);
         N.checkArgNotNull(zipFunction, cs.zipFunction);
         N.checkArgNotNull(elementType, cs.elementType);
         final Class<T> normalizedElementType = normalizeElementType(elementType);
         checkCompatibleElementTypes(coll, normalizedElementType, "element type");
-        final Matrix<T>[] matrices = snapshotSameShapeForZip(coll, (Matrix<T>[]) EMPTY_OBJECT_MATRICES);
+        final Matrix<T>[] matrices = (Matrix<T>[]) snapshotSameShapeForZip(coll, (Matrix<?>[]) EMPTY_OBJECT_MATRICES);
 
         return zip(matrices, zipFunction, normalizedElementType, true);
     }
@@ -6635,11 +6983,15 @@ public final class Matrices {
         final int columnCount = matrices[0].columnCount;
 
         if (size == 1 && rowCount > 0 && columnCount > 0) {
-            // Allocate only the outer T[][] and clone rows whose runtime type already matches normalizedElementType[],
-            // falling back to typed row allocation + arraycopy for legacy covariant or narrowed source rows.
+            // Check 2-D array dimension limits when array-typed, then allocate only the outer T[][] and clone rows whose
+            // runtime type already matches normalizedElementType[].
+            if (normalizedElementType.isArray()) {
+                newMatrixArray(0, columnCount, normalizedElementType);
+            }
+
             final T[][] source = matrices[0].a;
             final Class<?> expectedRowType = matrices[0].elementType == normalizedElementType ? source.getClass().getComponentType()
-                    : java.lang.reflect.Array.newInstance(normalizedElementType, 0).getClass();
+                    : normalizedElementType.arrayType();
             final T[][] result = (T[][]) java.lang.reflect.Array.newInstance(expectedRowType, rowCount);
 
             for (int i = 0; i < rowCount; i++) {
@@ -6664,8 +7016,8 @@ public final class Matrices {
                 final T[][] aa = matrices[0].a;
                 final T[][] ba = matrices[1].a;
 
-                if (Matrices.shouldRunInParallel(matrices[0], saturatedMultiply(matrices[0].elementCount, 2))) {
-                    forEachBlockInParallel(rowCount, columnCount, Long.BYTES, 2, (fromRow, toRow, fromCol, toCol) -> {
+                if (Matrices.shouldRunInParallel(matrices[0])) {
+                    forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, 1, (fromRow, toRow, fromCol, toCol) -> {
                         for (int i = fromRow; i < toRow; i++) {
                             final T[] aRow = aa[i];
                             final T[] bRow = ba[i];
@@ -6829,8 +7181,9 @@ public final class Matrices {
      *             {@link #zip(Collection, Throwables.Function, Class, Class)} and state it explicitly.
      */
     @Deprecated
-    public static <T, R, E extends Exception> Matrix<R> zip(final Collection<Matrix<T>> coll, final Throwables.Function<? super T[], R, E> zipFunction,
-            final Class<R> targetElementType) throws IllegalArgumentException, SecurityException, ClassCastException, E, ArrayStoreException {
+    public static <T, R, E extends Exception> Matrix<R> zip(final Collection<? extends Matrix<? extends T>> coll,
+            final Throwables.Function<? super T[], ? extends R, E> zipFunction, final Class<R> targetElementType)
+            throws IllegalArgumentException, SecurityException, ClassCastException, E, ArrayStoreException {
         return zip(coll, zipFunction, false, targetElementType);
     }
 
@@ -6875,8 +7228,9 @@ public final class Matrices {
      * @see #zip(Collection, Throwables.Function, boolean, Class, Class)
      * @see #zip(Collection, Throwables.BinaryOperator, Class)
      */
-    public static <T, R, E extends Exception> Matrix<R> zip(final Collection<Matrix<T>> coll, final Throwables.Function<? super T[], R, E> zipFunction,
-            final Class<T> inputElementType, final Class<R> targetElementType) throws IllegalArgumentException, E, ArrayStoreException {
+    public static <T, R, E extends Exception> Matrix<R> zip(final Collection<? extends Matrix<? extends T>> coll,
+            final Throwables.Function<? super T[], ? extends R, E> zipFunction, final Class<T> inputElementType, final Class<R> targetElementType)
+            throws IllegalArgumentException, E, ArrayStoreException {
         return zip(coll, zipFunction, false, inputElementType, targetElementType);
     }
 
@@ -6950,14 +7304,14 @@ public final class Matrices {
      */
     @Deprecated
     @SuppressWarnings("unchecked")
-    public static <T, R, E extends Exception> Matrix<R> zip(final Collection<Matrix<T>> coll, final Throwables.Function<? super T[], R, E> zipFunction,
-            final boolean shareIntermediateArray, final Class<R> targetElementType)
+    public static <T, R, E extends Exception> Matrix<R> zip(final Collection<? extends Matrix<? extends T>> coll,
+            final Throwables.Function<? super T[], ? extends R, E> zipFunction, final boolean shareIntermediateArray, final Class<R> targetElementType)
             throws IllegalArgumentException, SecurityException, ClassCastException, E, ArrayStoreException {
         checkShapeForZip(coll);
         N.checkArgNotNull(zipFunction, cs.zipFunction);
         N.checkArgNotNull(targetElementType, cs.targetElementType);
         final Class<R> normalizedTargetType = normalizeElementType(targetElementType);
-        final Matrix<T>[] matrices = snapshotSameShapeForZip(coll, (Matrix<T>[]) EMPTY_OBJECT_MATRICES);
+        final Matrix<T>[] matrices = (Matrix<T>[]) snapshotSameShapeForZip(coll, (Matrix<?>[]) EMPTY_OBJECT_MATRICES);
 
         return zip(matrices, zipFunction, shareIntermediateArray, resolveCommonElementType(matrices), normalizedTargetType);
     }
@@ -7020,29 +7374,30 @@ public final class Matrices {
      * @see #zip(Collection, Throwables.BinaryOperator, Class)
      */
     @SuppressWarnings("unchecked")
-    public static <T, R, E extends Exception> Matrix<R> zip(final Collection<Matrix<T>> coll, final Throwables.Function<? super T[], R, E> zipFunction,
-            final boolean shareIntermediateArray, final Class<T> inputElementType, final Class<R> targetElementType)
-            throws IllegalArgumentException, E, ArrayStoreException {
+    public static <T, R, E extends Exception> Matrix<R> zip(final Collection<? extends Matrix<? extends T>> coll,
+            final Throwables.Function<? super T[], ? extends R, E> zipFunction, final boolean shareIntermediateArray, final Class<T> inputElementType,
+            final Class<R> targetElementType) throws IllegalArgumentException, E, ArrayStoreException {
         checkShapeForZip(coll);
         N.checkArgNotNull(zipFunction, cs.zipFunction);
         N.checkArgNotNull(inputElementType, cs.inputElementType);
         final Class<T> normalizedInputType = normalizeElementType(inputElementType);
         // The assignability check comes first: it names the offending input, which the dimension check cannot.
         checkCompatibleElementTypes(coll, normalizedInputType, "input element type");
-        // Validate 1-D callback-array dimensionality before validating targetElementType so a 255-D
-        // inputElementType is rejected in signature order even for empty matrices.
+        // Validate 1-D callback-array dimensionality without allocating a throwaway array before validating targetElementType
+        // so a 255-D inputElementType is rejected in signature order even for empty matrices.
         if (normalizedInputType.isArray()) {
-            try {
-                java.lang.reflect.Array.newInstance(normalizedInputType, 0);
-            } catch (final IllegalArgumentException e) {
-                // The JVM's own exception has no message.
+            int inputDims = 0;
+            for (Class<?> type = normalizedInputType; type.isArray(); type = type.getComponentType()) {
+                inputDims++;
+            }
+            if (inputDims + 1 > 255) {
                 throw new IllegalArgumentException(AbstractMatrix.formatMsg(
-                        "Input element type {} has too many array dimensions for a callback array (the JVM limit is 255)", normalizedInputType.getName()), e);
+                        "Input element type {} has too many array dimensions for a callback array (the JVM limit is 255)", normalizedInputType.getName()));
             }
         }
         N.checkArgNotNull(targetElementType, cs.targetElementType);
         final Class<R> normalizedTargetType = normalizeElementType(targetElementType);
-        final Matrix<T>[] matrices = snapshotSameShapeForZip(coll, (Matrix<T>[]) EMPTY_OBJECT_MATRICES);
+        final Matrix<T>[] matrices = (Matrix<T>[]) snapshotSameShapeForZip(coll, (Matrix<?>[]) EMPTY_OBJECT_MATRICES);
         checkCompatibleElementTypes(matrices, normalizedInputType, "input element type");
 
         return zip(matrices, zipFunction, shareIntermediateArray, normalizedInputType, normalizedTargetType);
@@ -7065,7 +7420,7 @@ public final class Matrices {
      * @throws ArrayStoreException if {@code zipFunction} writes an incompatible value into the callback array or returns an incompatible result
      */
     @SuppressWarnings("unchecked")
-    private static <T, R, E extends Exception> Matrix<R> zip(final Matrix<T>[] matrices, final Throwables.Function<? super T[], R, E> zipFunction,
+    private static <T, R, E extends Exception> Matrix<R> zip(final Matrix<T>[] matrices, final Throwables.Function<? super T[], ? extends R, E> zipFunction,
             final boolean shareIntermediateArray, final Class<T> normalizedInputType, final Class<R> normalizedTargetType)
             throws IllegalArgumentException, E, ArrayStoreException {
         final int size = matrices.length;
@@ -7705,7 +8060,7 @@ public final class Matrices {
      * @throws IllegalArgumentException if {@code coll} is {@code null}, empty, contains a {@code null} element, or contains matrices of
      *         different shapes
      */
-    private static <M extends AbstractMatrix<?, ?, ?, ?, ?>> M[] snapshotSameShapeForZip(final Collection<M> coll, final M[] emptyArray)
+    private static <M extends AbstractMatrix<?, ?, ?, ?, ?>> M[] snapshotSameShapeForZip(final Collection<? extends M> coll, final M[] emptyArray)
             throws IllegalArgumentException {
         N.checkArgNotNull(coll, cs.coll);
         final M[] matrices = coll.toArray(emptyArray);

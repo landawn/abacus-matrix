@@ -104,7 +104,7 @@ class BulkKernelRegressionTest extends MatrixTestSupport {
 
     // ---- LongMatrix.matrixMultiplyExact ----
 
-    /** Exact reference: the product, or null if a product or an ascending-k partial sum of some cell leaves the long range. */
+    /** Exact reference: the mathematical dot product, or null if any finished cell leaves the long range. */
     private static long[][] referenceExactProduct(final long[][] left, final long[][] right, final int inner, final int columns) {
         final BigInteger min = BigInteger.valueOf(Long.MIN_VALUE);
         final BigInteger max = BigInteger.valueOf(Long.MAX_VALUE);
@@ -115,12 +115,11 @@ class BulkKernelRegressionTest extends MatrixTestSupport {
                 BigInteger sum = BigInteger.ZERO;
 
                 for (int k = 0; k < inner; k++) {
-                    final BigInteger product = BigInteger.valueOf(left[i][k]).multiply(BigInteger.valueOf(right[k][j]));
-                    sum = sum.add(product);
+                    sum = sum.add(BigInteger.valueOf(left[i][k]).multiply(BigInteger.valueOf(right[k][j])));
+                }
 
-                    if (product.compareTo(min) < 0 || product.compareTo(max) > 0 || sum.compareTo(min) < 0 || sum.compareTo(max) > 0) {
-                        return null;
-                    }
+                if (sum.compareTo(min) < 0 || sum.compareTo(max) > 0) {
+                    return null;
                 }
 
                 result[i][j] = sum.longValueExact();
@@ -175,12 +174,14 @@ class BulkKernelRegressionTest extends MatrixTestSupport {
 
         assertThrows(ArithmeticException.class, () -> LongMatrix.wrap(sevens).matrixMultiplyExact(LongMatrix.wrap(pastBound)));
 
-        // Each product fits, only the sum overflows; then a cancelling term that a wider accumulator would accept.
+        // Each product fits, only the sum overflows; then a cancelling term whose exact dot product fits in long.
         final long half = Long.MAX_VALUE / 2 + 1;
         assertThrows(ArithmeticException.class,
                 () -> LongMatrix.wrap(new long[][] { { half, half } }).matrixMultiplyExact(LongMatrix.wrap(new long[][] { { 1, 1 }, { 1, 1 } })));
-        assertThrows(ArithmeticException.class, () -> LongMatrix.wrap(new long[][] { { Long.MAX_VALUE, 1, -1 } })
-                .matrixMultiplyExact(LongMatrix.wrap(new long[][] { { 1, 1 }, { 1, 1 }, { 1, 1 } })));
+        assertEquals(Long.MAX_VALUE,
+                LongMatrix.wrap(new long[][] { { Long.MAX_VALUE, 1, -1 } })
+                        .matrixMultiplyExact(LongMatrix.wrap(new long[][] { { 1, 1 }, { 1, 1 }, { 1, 1 } }))
+                        .get(0, 0));
 
         // Long.MIN_VALUE has no positive magnitude, so it must keep the checked kernel on either side.
         assertExactProductMatchesReference("MIN on the left", new long[][] { { Long.MIN_VALUE, 0 } }, new long[][] { { 1, 1 }, { 0, 0 } }, 2, 2);

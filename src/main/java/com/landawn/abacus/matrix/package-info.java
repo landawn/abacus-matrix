@@ -28,7 +28,8 @@
  *
  * <p>All concrete types support element access, row and column access, copying, resizing, reshaping,
  * transposition, rotation, repetition, stacking, mapping, zipping, and row-major and column-major
- * traversal. Every primitive specialization supports boxing. The non-boolean primitive types also
+ * traversal. Every primitive specialization supports boxing via {@code boxed()} and unboxing via static
+ * {@code unbox(Matrix)}. The non-boolean primitive types also
  * support element-wise addition and subtraction, matrix multiplication, and numeric conversion.
  * {@link com.landawn.abacus.matrix.BooleanMatrix} provides boolean operations and reductions.</p>
  *
@@ -45,7 +46,11 @@
  * transposes to {@code 0 x N}, a conversion or element-wise map of a {@code 0 x N} matrix is {@code 0 x N},
  * an empty row slice keeps the column count, and a {@code 0 x N} matrix yields {@code N} empty column
  * streams. Only a genuinely {@code 0 x 0} primitive result is canonicalized to its type's shared empty instance;
- * a {@link com.landawn.abacus.matrix.Matrix} result keeps its element type and is therefore normally a new instance.</p>
+ * every derived {@link com.landawn.abacus.matrix.Matrix} operation returns a new typed instance. The shared
+ * {@code 0 x 0} {@code Matrix<Object>} singleton comes only from {@link com.landawn.abacus.matrix.Matrix#empty()}
+ * and {@code Matrix.empty(Object.class[, 0])}, and from the single-input
+ * {@code Matrices.stackVertically(Collection)} and {@code Matrices.stackHorizontally(Collection)}, which return a
+ * lone singleton input as-is because it has no cells to mutate.</p>
  *
  * <p>Because a bare {@code T[][]} loses this information, a zero-row array obtained from
  * {@link com.landawn.abacus.matrix.Matrices#newMatrixArray(int, int, Class)} or from
@@ -99,7 +104,9 @@
  *
  * <p>Some parameters deliberately accept {@code null}, and their documentation says so. {@code equals(null)}
  * returns {@code false}. {@code ofDiagonals(...)} accepts a {@code null} for one of its two diagonals.
- * {@code copyFrom(...)} skips {@code null} rows of its source.
+ * {@code copyFrom(...)} skips {@code null} rows of its source. Each primitive {@code unbox(Matrix)}
+ * factory converts {@code null} element cells in its boxed input matrix to the target primitive type's
+ * default value ({@code false}, {@code 0}, {@code '\0'}, or {@code 0.0}).
  * {@link com.landawn.abacus.matrix.Matrices#isSameShape(java.util.Collection)} returns {@code true} for a
  * {@code null} collection and {@code false} when the collection contains a {@code null} element. A
  * {@link com.landawn.abacus.matrix.Matrix} stores {@code null} as an ordinary element value.</p>

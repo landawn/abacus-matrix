@@ -23,13 +23,13 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Supplier;
 import java.util.random.RandomGenerator;
 
+import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.InternalUtil;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Sheet.Point;
 import com.landawn.abacus.util.Throwables;
-import com.landawn.abacus.util.stream.IntStream;
 import com.landawn.abacus.util.stream.ObjIteratorEx;
 import com.landawn.abacus.util.stream.Stream;
 
@@ -210,7 +210,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      */
     @SuppressFBWarnings("CT_CONSTRUCTOR_THROW")
     protected AbstractMatrix(final A[] a, final Class<?> elementType) throws IllegalArgumentException {
-        this(a, elementType, inferColumnCount(a));
+        this(a, elementType, 0, true, false);
     }
 
     /**
@@ -253,6 +253,21 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     static final int TRANSPOSE_TILE_MIN_SIDE = 4;
 
     /**
+     * Cells per unit of work estimate passed to {@link Matrices#shouldRunInParallel(AbstractMatrix, long)} for
+     * non-callback primitive array kernels (element-wise arithmetic/logical ops and primitive-to-primitive conversions),
+     * keeping L1-resident inputs (e.g. {@code 91 x 91}) sequential under {@link ParallelMode#AUTO} while parallelizing
+     * from {@code 16 * 8192 = 131,072} cells (and at any non-empty size under {@link ParallelMode#FORCE_ON}).
+     */
+    static final int PRIMITIVE_OP_CELLS_PER_WORK_UNIT = 16;
+
+    /**
+     * Cells per unit of work estimate passed to {@link Matrices#shouldRunInParallel(AbstractMatrix, long)} for
+     * {@code boxed()} and {@code unbox(Matrix)}, keeping small inputs sequential under {@link ParallelMode#AUTO}
+     * while parallelizing from {@code 8 * 8192 = 65,536} cells.
+     */
+    static final int BOXED_CELLS_PER_WORK_UNIT = 8;
+
+    /**
      * Returns whether a transpose-like copy of a {@code rowCount x columnCount} source should use cache-blocked tiles:
      * when both axes have at least {@link #TRANSPOSE_TILE_MIN_SIDE} elements and at least one reaches
      * {@link #TRANSPOSE_TILE_THRESHOLD}.
@@ -284,8 +299,10 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      */
     static boolean shouldTileMatrixMultiply(final int rowCount, final int innerCount, final int resultColumnCount, final int minDimension,
             final int elementBytes, final long minRightBytes) {
+        // Divide minRightBytes by elementBytes instead of multiplying innerCount * resultColumnCount * elementBytes,
+        // which would overflow signed 64-bit long when innerCount and resultColumnCount approach Integer.MAX_VALUE.
         return rowCount >= minDimension && innerCount >= minDimension && resultColumnCount >= minDimension
-                && (long) innerCount * resultColumnCount * elementBytes >= minRightBytes;
+                && (minRightBytes <= 0 || (elementBytes > 0 && (long) innerCount * resultColumnCount >= Math.ceilDiv(minRightBytes, elementBytes)));
     }
 
     /**
@@ -310,22 +327,51 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      */
     @SuppressFBWarnings("CT_CONSTRUCTOR_THROW")
     AbstractMatrix(final A[] a, final Class<?> elementType, final int explicitColumnCount, final boolean rowsAreKnownDistinct) throws IllegalArgumentException {
+        this(a, elementType, explicitColumnCount, false, rowsAreKnownDistinct);
+    }
+
+    /**
+     * Unified constructor implementation that validates {@code a} and {@code elementType} before cloning
+     * the outer array once, then infers or verifies the logical column count against that private snapshot
+     * so concurrent mutation of {@code a[0]} cannot open a TOCTOU window.
+     */
+    @SuppressFBWarnings("CT_CONSTRUCTOR_THROW")
+    private AbstractMatrix(final A[] a, final Class<?> elementType, final int explicitColumnCount, final boolean inferColumns,
+            final boolean rowsAreKnownDistinct) throws IllegalArgumentException {
         N.checkArgNotNull(a, "Matrix array cannot be null");
         N.checkArgNotNull(elementType, "Element type cannot be null");
-        N.checkArgument(explicitColumnCount >= 0, MSG_NEGATIVE_DIMENSION, cs.columnCount, explicitColumnCount);
+
+        if (!inferColumns) {
+            N.checkArgument(explicitColumnCount >= 0, MSG_NEGATIVE_DIMENSION, cs.columnCount, explicitColumnCount);
+        }
 
         final A[] validatedRows;
+        final int resolvedColumnCount;
 
         if (rowsAreKnownDistinct) {
             // Library-owned result factories allocate a fresh outer array and fresh rectangular rows,
             // so cloning the outer array and re-scanning every row would only duplicate guaranteed invariants.
             validatedRows = a;
+            resolvedColumnCount = inferColumns ? (a.length == 0 ? 0 : length(a[0])) : explicitColumnCount;
         } else {
             // The logical shape is cached, so retaining the caller's outer array would let a row
             // replacement silently invalidate every bounds and traversal invariant in this class.
             validatedRows = a.clone();
 
             final int len = validatedRows.length;
+
+            if (inferColumns) {
+                if (len == 0) {
+                    resolvedColumnCount = 0;
+                } else {
+                    final A firstRow = validatedRows[0];
+                    N.checkArgument(firstRow != null, "Row 0 cannot be null");
+                    resolvedColumnCount = length(firstRow);
+                }
+            } else {
+                resolvedColumnCount = explicitColumnCount;
+            }
+
             final RowIdentityIndex seenRows = len > SMALL_ROW_IDENTITY_SCAN_LIMIT ? new RowIdentityIndex(validatedRows, len) : null;
 
             // Validate the snapshot, not the caller's array: a concurrent write to `a` between the
@@ -336,8 +382,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
 
                 final int rowLength = length(row);
 
-                if (rowLength != explicitColumnCount) {
-                    throw new IllegalArgumentException(formatMsg(MSG_NOT_RECTANGULAR, explicitColumnCount, i, rowLength));
+                if (rowLength != resolvedColumnCount) {
+                    throw new IllegalArgumentException(formatMsg(MSG_NOT_RECTANGULAR, resolvedColumnCount, i, rowLength));
                 }
 
                 if (seenRows != null) {
@@ -363,28 +409,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
         this.a = validatedRows;
         this.elementType = elementType;
         rowCount = validatedRows.length;
-        columnCount = explicitColumnCount;
-        elementCount = (long) columnCount * rowCount;
-    }
-
-    /**
-     * Determines the logical column count from the first row, or returns zero for no rows.
-     *
-     * @param rows the outer array whose first row supplies the column count
-     * @return the first row's length, or zero if {@code rows} is empty
-     * @throws IllegalArgumentException if {@code rows} is {@code null}, or its first row is
-     *         {@code null} or is not an array
-     */
-    private static int inferColumnCount(final Object[] rows) throws IllegalArgumentException {
-        N.checkArgNotNull(rows, "Matrix array cannot be null");
-
-        if (rows.length == 0) {
-            return 0;
-        }
-
-        final Object firstRow = rows[0];
-        N.checkArgument(firstRow != null, "Row 0 cannot be null");
-        return java.lang.reflect.Array.getLength(firstRow);
+        columnCount = resolvedColumnCount;
+        elementCount = (long) resolvedColumnCount * rowCount;
     }
 
     /**
@@ -677,6 +703,97 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
+     * Creates a lazy outer stream yielding {@code streamCount} empty inner streams without capturing any
+     * matrix instance or backing row storage (used by {@code rowStreams} on {@code N x 0} matrices and
+     * {@code columnStreams} on {@code 0 x N} matrices).
+     *
+     * @param <S> the inner stream type
+     * @param streamCount the positive number of empty inner streams to emit
+     * @param baseStreamClass the stream interface or base class guaranteed to be produced
+     * @param emptyStreamSupplier supplier returning an empty inner stream instance
+     * @return a lazy stream of {@code streamCount} empty inner streams
+     */
+    static <S> Stream<S> emptyInnerStreams(final int streamCount, final Class<?> baseStreamClass, final Supplier<S> emptyStreamSupplier) {
+        return Stream.of(new ObjIteratorEx<S>() {
+            private int remaining = streamCount;
+
+            @Override
+            public boolean hasNext() {
+                return remaining > 0;
+            }
+
+            @Override
+            public S next() {
+                if (remaining <= 0) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                remaining--;
+                return emptyStreamSupplier.get();
+            }
+
+            @Override
+            public void advance(final long n) {
+                if (n <= 0 || remaining <= 0) {
+                    return;
+                }
+
+                remaining = n >= remaining ? 0 : remaining - (int) n;
+            }
+
+            @Override
+            protected boolean advanceReportingEnd(final long n) {
+                if (n <= 0) {
+                    return false;
+                }
+
+                final boolean pastEnd = n > remaining;
+                remaining = n >= remaining ? 0 : remaining - (int) n;
+                return pastEnd;
+            }
+
+            @Override
+            public long count() {
+                final int rem = remaining;
+                remaining = 0;
+                return rem;
+            }
+
+            @Override
+            public List<S> toList() {
+                final int len = remaining;
+                remaining = 0;
+                final List<S> list = new ArrayList<>(len);
+
+                // StreamBase instances are single-use/closeable, so every row/column slot must receive its own fresh empty stream.
+                for (int i = 0; i < len; i++) {
+                    list.add(emptyStreamSupplier.get());
+                }
+
+                return list;
+            }
+
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> T[] toArray(T[] c) throws NullPointerException, ArrayStoreException {
+                final int len = remaining;
+                c = prepareStreamArray(c, len, baseStreamClass, emptyStreamSupplier);
+                remaining = 0;
+
+                for (int i = 0; i < len; i++) {
+                    c[i] = (T) emptyStreamSupplier.get();
+                }
+
+                if (c.length > len) {
+                    c[len] = null;
+                }
+
+                return c;
+            }
+        });
+    }
+
+    /**
      * Computes the hash code of a {@code rowCount x 0} matrix matching {@code Arrays.deepHashCode}
      * without dereferencing every empty backing row.
      *
@@ -767,7 +884,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             return template;
         }
 
-        final StringBuilder sb = new StringBuilder(template.length() + args.length * 8);
+        final int maxSubstitutions = Math.min(args.length, template.length() >>> 1);
+        final int initialCapacity = (int) Math.min(Integer.MAX_VALUE, template.length() + maxSubstitutions * 8L);
+        final StringBuilder sb = new StringBuilder(initialCapacity);
         int fromIndex = 0;
         int argIndex = 0;
 
@@ -1315,7 +1434,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @return {@code true} if both matrices have the same dimensions, {@code false} otherwise
      * @throws IllegalArgumentException if {@code other} is {@code null}
      */
-    public boolean isSameShape(final M other) throws IllegalArgumentException {
+    public boolean isSameShape(final AbstractMatrix<?, ?, ?, ?, ?> other) throws IllegalArgumentException {
         N.checkArgNotNull(other, cs.other);
         return rowCount == other.rowCount && columnCount == other.columnCount;
     }
@@ -1802,14 +1921,14 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @param <E> the type of exception that the operation might throw
      * @param action the operation to apply to the one-dimensional flattened array (for example {@code int[]} for {@code IntMatrix})
      * @throws IllegalArgumentException if {@code action} is {@code null}
-     * @throws ArithmeticException if {@code elementCount()} exceeds {@code Integer.MAX_VALUE} and therefore
+     * @throws IllegalStateException if {@code elementCount()} exceeds {@code Integer.MAX_VALUE} and therefore
      *         cannot be represented by one Java array
      * @throws E if {@code action.accept} throws while operating on the flattened array
      * @throws ArrayStoreException for an object matrix if a modified value cannot be copied back
      *         into its backing row's runtime component type
      */
     public abstract <E extends Exception> void mutateViaFlatArray(Throwables.Consumer<? super A, E> action)
-            throws IllegalArgumentException, ArithmeticException, E, ArrayStoreException;
+            throws IllegalArgumentException, IllegalStateException, E, ArrayStoreException;
 
     /**
      * Performs the specified action for each element position in the matrix.
@@ -1860,7 +1979,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
         }
 
         if (Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachBlockInParallel(0, rowCount, 0, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+            Matrices.forEachBlockInParallel(0, rowCount, 0, columnCount, elementBytes(), (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     for (int j = fromCol; j < toCol; j++) {
                         action.accept(i, j);
@@ -1934,7 +2053,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
         }
 
         if (Matrices.shouldRunInParallel(this, ((long) (toRowIndex - fromRowIndex)) * (toColumnIndex - fromColumnIndex))) {
-            Matrices.forEachBlockInParallel(fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+            Matrices.forEachBlockInParallel(fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex, elementBytes(), (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     for (int j = fromCol; j < toCol; j++) {
                         action.accept(i, j);
@@ -1990,7 +2109,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @throws E if {@code action.accept} throws for a visited matrix position
      */
     @SuppressWarnings("unchecked")
-    public <E extends Exception> void forEachIndices(final Throwables.BiIntObjConsumer<M, E> action) throws IllegalArgumentException, E {
+    public <E extends Exception> void forEachIndices(final Throwables.BiIntObjConsumer<? super M, E> action) throws IllegalArgumentException, E {
         N.checkArgNotNull(action, cs.action);
 
         if (elementCount == 0) {
@@ -2000,7 +2119,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
         final M matrix = (M) this;
 
         if (Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachBlockInParallel(0, rowCount, 0, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+            Matrices.forEachBlockInParallel(0, rowCount, 0, columnCount, elementBytes(), (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     for (int j = fromCol; j < toCol; j++) {
                         action.accept(i, j, matrix);
@@ -2065,7 +2184,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      */
     @SuppressWarnings("unchecked")
     public <E extends Exception> void forEachIndices(final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex,
-            final Throwables.BiIntObjConsumer<M, E> action) throws IndexOutOfBoundsException, IllegalArgumentException, E {
+            final Throwables.BiIntObjConsumer<? super M, E> action) throws IndexOutOfBoundsException, IllegalArgumentException, E {
         N.checkFromToIndex(fromRowIndex, toRowIndex, rowCount);
         N.checkFromToIndex(fromColumnIndex, toColumnIndex, columnCount);
         N.checkArgNotNull(action, cs.action);
@@ -2077,7 +2196,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
         final M matrix = (M) this;
 
         if (Matrices.shouldRunInParallel(this, ((long) (toRowIndex - fromRowIndex)) * (toColumnIndex - fromColumnIndex))) {
-            Matrices.forEachBlockInParallel(fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+            Matrices.forEachBlockInParallel(fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex, elementBytes(), (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     for (int j = fromCol; j < toCol; j++) {
                         action.accept(i, j, matrix);
@@ -2126,6 +2245,10 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      */
     public Stream<Point> adjacent4Points(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowColumnIndex(rowIndex, columnIndex);
+
+        if (elementCount == 1) {
+            return Stream.empty();
+        }
 
         final Point[] points = new Point[4];
         int count = 0;
@@ -2249,9 +2372,10 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      *
      * @return a stream of {@link Point} objects representing the main diagonal positions
      */
+    @SuppressWarnings("resource")
     public Stream<Point> mainDiagonalPoints() {
-        //noinspection resource
-        return IntStream.range(0, diagonalLength()).mapToObj(i -> Point.of(i, i));
+        final int len = diagonalLength();
+        return len == 0 ? Stream.empty() : diagonalPointStream(len, columnCount, false);
     }
 
     /**
@@ -2277,11 +2401,123 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      *
      * @return a stream of {@link Point} objects representing the anti-diagonal positions
      */
+    @SuppressWarnings("resource")
     public Stream<Point> antiDiagonalPoints() {
-        // Capture the column count rather than this matrix, so the lazy stream does not retain its rows.
-        final int columns = columnCount;
-        //noinspection resource
-        return IntStream.range(0, diagonalLength()).mapToObj(i -> Point.of(i, columns - i - 1));
+        final int len = diagonalLength();
+        return len == 0 ? Stream.empty() : diagonalPointStream(len, columnCount, true);
+    }
+
+    /**
+     * Creates a lazy main-diagonal or anti-diagonal stream of {@link Point} coordinates without
+     * capturing a matrix instance, supporting O(1) {@code count()} and {@code advance(long)} and
+     * fail-fast {@code toArray(T[])} assignability checks before allocation or consumption.
+     */
+    private static Stream<Point> diagonalPointStream(final int diagonalLen, final int columns, final boolean anti) {
+        return Stream.of(new ObjIteratorEx<Point>() {
+            private int cursor = 0;
+
+            @Override
+            public boolean hasNext() {
+                return cursor < diagonalLen;
+            }
+
+            @Override
+            public Point next() {
+                if (cursor >= diagonalLen) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                final int i = cursor++;
+                return Point.of(i, anti ? columns - 1 - i : i);
+            }
+
+            @Override
+            public void advance(final long n) {
+                if (n <= 0 || cursor >= diagonalLen) {
+                    return;
+                }
+
+                final int rem = diagonalLen - cursor;
+                cursor = n >= rem ? diagonalLen : cursor + (int) n;
+            }
+
+            @Override
+            protected boolean advanceReportingEnd(final long n) {
+                if (n <= 0) {
+                    return false;
+                }
+
+                final int rem = diagonalLen - cursor;
+                final boolean pastEnd = n > rem;
+                cursor = n >= rem ? diagonalLen : cursor + (int) n;
+                return pastEnd;
+            }
+
+            @Override
+            public long count() {
+                final int rem = diagonalLen - cursor;
+                cursor = diagonalLen;
+                return rem;
+            }
+
+            @Override
+            public List<Point> toList() {
+                final int start = cursor;
+                final int len = diagonalLen - start;
+                cursor = diagonalLen;
+                final List<Point> list = new ArrayList<>(len);
+
+                if (anti) {
+                    for (int i = start; i < diagonalLen; i++) {
+                        list.add(Point.of(i, columns - 1 - i));
+                    }
+                } else {
+                    for (int i = start; i < diagonalLen; i++) {
+                        list.add(Point.of(i, i));
+                    }
+                }
+
+                return list;
+            }
+
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> T[] toArray(T[] c) throws NullPointerException, ArrayStoreException {
+                if (c == null) {
+                    throw new NullPointerException();
+                }
+
+                final int start = cursor;
+                final int len = diagonalLen - start;
+
+                if (len > 0 && !c.getClass().getComponentType().isAssignableFrom(Point.class)) {
+                    throw new ArrayStoreException("Cannot store " + Point.class.getName() + " in " + c.getClass().getName());
+                }
+
+                if (c.length < len) {
+                    c = newDestinationArray(c, len);
+                }
+
+                cursor = diagonalLen;
+                int k = 0;
+
+                if (anti) {
+                    for (int i = start; i < diagonalLen; i++) {
+                        c[k++] = (T) Point.of(i, columns - 1 - i);
+                    }
+                } else {
+                    for (int i = start; i < diagonalLen; i++) {
+                        c[k++] = (T) Point.of(i, i);
+                    }
+                }
+
+                if (c.length > len) {
+                    c[len] = null;
+                }
+
+                return c;
+            }
+        });
     }
 
     /**
@@ -2516,6 +2752,17 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             }
 
             @Override
+            protected boolean advanceReportingEnd(final long n) {
+                if (n <= 0) {
+                    return false;
+                }
+
+                final boolean pastEnd = n > remaining();
+                advance(n);
+                return pastEnd;
+            }
+
+            @Override
             public long count() {
                 final long rem = remaining();
                 row = toRowIndex;
@@ -2711,6 +2958,17 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             }
 
             @Override
+            protected boolean advanceReportingEnd(final long n) {
+                if (n <= 0) {
+                    return false;
+                }
+
+                final boolean pastEnd = n > remaining();
+                advance(n);
+                return pastEnd;
+            }
+
+            @Override
             public long count() {
                 final long rem = remaining();
                 row = 0;
@@ -2848,15 +3106,99 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             return Stream.empty();
         }
 
-        // Capture the column count rather than this matrix, so the lazy stream does not retain its rows.
-        final int columns = columnCount;
-
-        if (columns == 0) {
-            return IntStream.range(fromRowIndex, toRowIndex).mapToObj(rowIndex -> Stream.empty());
+        if (columnCount == 0) {
+            return emptyInnerStreams(toRowIndex - fromRowIndex, Stream.class, Stream::empty);
         }
 
-        return IntStream.range(fromRowIndex, toRowIndex)
-                .mapToObj(rowIndex -> IntStream.range(0, columns).mapToObj(columnIndex -> Point.of(rowIndex, columnIndex)));
+        // Delegate to a static helper so the iterator cannot capture this matrix and retain its backing rows.
+        return rowPointStreams(fromRowIndex, toRowIndex, columnCount);
+    }
+
+    /**
+     * Creates a lazy outer stream of per-row {@link Point} streams with O(1) {@code count()}/{@code advance(long)}
+     * and fail-fast {@code toArray(T[])} validation.
+     */
+    private static Stream<Stream<Point>> rowPointStreams(final int fromRowIndex, final int toRowIndex, final int columns) {
+        return Stream.of(new ObjIteratorEx<Stream<Point>>() {
+            private int cursor = fromRowIndex;
+
+            @Override
+            public boolean hasNext() {
+                return cursor < toRowIndex;
+            }
+
+            @Override
+            public Stream<Point> next() {
+                if (cursor >= toRowIndex) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                final int r = cursor++;
+                return rowMajorPointStream(r, r + 1, columns);
+            }
+
+            @Override
+            public void advance(final long n) {
+                if (n <= 0 || cursor >= toRowIndex) {
+                    return;
+                }
+
+                final int rem = toRowIndex - cursor;
+                cursor = n >= rem ? toRowIndex : cursor + (int) n;
+            }
+
+            @Override
+            protected boolean advanceReportingEnd(final long n) {
+                if (n <= 0) {
+                    return false;
+                }
+
+                final int rem = toRowIndex - cursor;
+                final boolean pastEnd = n > rem;
+                cursor = n >= rem ? toRowIndex : cursor + (int) n;
+                return pastEnd;
+            }
+
+            @Override
+            public long count() {
+                final int rem = toRowIndex - cursor;
+                cursor = toRowIndex;
+                return rem;
+            }
+
+            @Override
+            public List<Stream<Point>> toList() {
+                final int start = cursor;
+                final List<Stream<Point>> list = new ArrayList<>(toRowIndex - start);
+                cursor = toRowIndex;
+
+                for (int r = start; r < toRowIndex; r++) {
+                    list.add(rowMajorPointStream(r, r + 1, columns));
+                }
+
+                return list;
+            }
+
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> T[] toArray(T[] c) throws NullPointerException, ArrayStoreException {
+                final int start = cursor;
+                final int len = toRowIndex - start;
+                c = prepareStreamArray(c, len, Stream.class, () -> rowMajorPointStream(start, start + 1, columns));
+                cursor = toRowIndex;
+
+                for (int k = 0; k < len; k++) {
+                    final int r = start + k;
+                    c[k] = (T) rowMajorPointStream(r, r + 1, columns);
+                }
+
+                if (c.length > len) {
+                    c[len] = null;
+                }
+
+                return c;
+            }
+        });
     }
 
     /**
@@ -2920,15 +3262,99 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             return Stream.empty();
         }
 
-        // Capture the row count rather than this matrix, so the lazy stream does not retain its rows.
-        final int rows = rowCount;
-
-        if (rows == 0) {
-            return IntStream.range(fromColumnIndex, toColumnIndex).mapToObj(columnIndex -> Stream.empty());
+        if (rowCount == 0) {
+            return emptyInnerStreams(toColumnIndex - fromColumnIndex, Stream.class, Stream::empty);
         }
 
-        return IntStream.range(fromColumnIndex, toColumnIndex)
-                .mapToObj(columnIndex -> IntStream.range(0, rows).mapToObj(rowIndex -> Point.of(rowIndex, columnIndex)));
+        // Delegate to a static helper so the iterator cannot capture this matrix and retain its backing rows.
+        return columnPointStreams(fromColumnIndex, toColumnIndex, rowCount);
+    }
+
+    /**
+     * Creates a lazy outer stream of per-column {@link Point} streams with O(1) {@code count()}/{@code advance(long)}
+     * and fail-fast {@code toArray(T[])} validation.
+     */
+    private static Stream<Stream<Point>> columnPointStreams(final int fromColumnIndex, final int toColumnIndex, final int rows) {
+        return Stream.of(new ObjIteratorEx<Stream<Point>>() {
+            private int cursor = fromColumnIndex;
+
+            @Override
+            public boolean hasNext() {
+                return cursor < toColumnIndex;
+            }
+
+            @Override
+            public Stream<Point> next() {
+                if (cursor >= toColumnIndex) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                final int col = cursor++;
+                return columnMajorPointStream(col, col + 1, rows);
+            }
+
+            @Override
+            public void advance(final long n) {
+                if (n <= 0 || cursor >= toColumnIndex) {
+                    return;
+                }
+
+                final int rem = toColumnIndex - cursor;
+                cursor = n >= rem ? toColumnIndex : cursor + (int) n;
+            }
+
+            @Override
+            protected boolean advanceReportingEnd(final long n) {
+                if (n <= 0) {
+                    return false;
+                }
+
+                final int rem = toColumnIndex - cursor;
+                final boolean pastEnd = n > rem;
+                cursor = n >= rem ? toColumnIndex : cursor + (int) n;
+                return pastEnd;
+            }
+
+            @Override
+            public long count() {
+                final int rem = toColumnIndex - cursor;
+                cursor = toColumnIndex;
+                return rem;
+            }
+
+            @Override
+            public List<Stream<Point>> toList() {
+                final int start = cursor;
+                final List<Stream<Point>> list = new ArrayList<>(toColumnIndex - start);
+                cursor = toColumnIndex;
+
+                for (int col = start; col < toColumnIndex; col++) {
+                    list.add(columnMajorPointStream(col, col + 1, rows));
+                }
+
+                return list;
+            }
+
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> T[] toArray(T[] c) throws NullPointerException, ArrayStoreException {
+                final int start = cursor;
+                final int len = toColumnIndex - start;
+                c = prepareStreamArray(c, len, Stream.class, () -> columnMajorPointStream(start, start + 1, rows));
+                cursor = toColumnIndex;
+
+                for (int k = 0; k < len; k++) {
+                    final int col = start + k;
+                    c[k] = (T) columnMajorPointStream(col, col + 1, rows);
+                }
+
+                if (c.length > len) {
+                    c[len] = null;
+                }
+
+                return c;
+            }
+        });
     }
 
     /**
@@ -3273,10 +3699,11 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @param <R> the result type of the function
      * @param <E> the type of exception that the function might throw
      * @param mapper the function to apply to this matrix
-     * @return the result of applying the function to this matrix
+     * @return the result of applying the function to this matrix, which may be {@code null} if {@code mapper} returns {@code null}
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @throws E if {@code mapper.apply(this)} throws
      */
+    @MayReturnNull
     @SuppressWarnings("unchecked")
     public <R, E extends Exception> R apply(final Throwables.Function<? super M, R, E> mapper) throws IllegalArgumentException, E {
         N.checkArgNotNull(mapper, cs.mapper);
@@ -3302,7 +3729,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * <pre>{@code
      * IntMatrix matrix = IntMatrix.wrap(new int[][] {{1, 2}, {3, 4}});
      * StringBuilder sb = new StringBuilder();
-     * matrix.appendTo(sb);                                     // sb now holds something such as "[1, 2]\n[3, 4]"
+     * matrix.appendTo(sb);                                     // sb.toString() is "[1, 2]\n[3, 4]"
      * }</pre>
      *
      * @param output the destination to append the rendering to; must not be {@code null}
@@ -3345,7 +3772,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                             output.append(", ");
                         }
 
-                        output.append(N.toString(values[j]));
+                        output.append(formatCellValue(values[j]));
                     }
 
                     output.append(']');
@@ -3403,8 +3830,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * characters per {@code int} caused a builder sized exactly for 4,000,000 zeros to grow and run out of memory.</p>
      *
      * @param sb the non-{@code null} destination builder
-     * @param minElementChars the fewest characters any element can render as: {@code 1} for a primitive value, {@code 0}
-     *        for a generic element (whose {@code toString()} may be empty)
+     * @param minElementChars the fewest characters any element can render as: {@code 1} for an integral value,
+     *        {@code 3} for a {@code char} ({@code 'x'}), {@code float} or {@code double} ({@code 0.0}), {@code 4} for a
+     *        {@code boolean} ({@code true}), and {@code 0} for a generic element (whose {@code toString()} may be empty)
      */
     private void ensureStringBuilderCapacity(final StringBuilder sb, final int minElementChars) {
         if (rowCount == 0) {
@@ -3412,11 +3840,12 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
         }
 
         // "[" + "]" per row, plus for c >= 1 columns: c elements of at least minElementChars and c - 1 separators of 2.
-        final long minRowChars = columnCount == 0 ? 2 : (minElementChars + 2L) * columnCount;
-        final long needed = sb.length() + minRowChars * rowCount + rowCount - 1;
+        final long minRowChars = columnCount == 0 ? 2L : (minElementChars + 2L) * columnCount;
+        final long remainingBudget = (long) Integer.MAX_VALUE - sb.length() - (rowCount - 1L);
 
-        if (needed <= Integer.MAX_VALUE) {
-            sb.ensureCapacity((int) needed);
+        // Compare by division so minRowChars * rowCount cannot overflow signed 64-bit long on huge logical shapes.
+        if (remainingBudget >= 0 && minRowChars <= remainingBudget / rowCount) {
+            sb.ensureCapacity((int) (sb.length() + minRowChars * rowCount + (rowCount - 1L)));
         }
     }
 
@@ -3470,7 +3899,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                 sb.append(']');
             }
         } else if (a instanceof double[][] rows) {
-            ensureStringBuilderCapacity(sb, 1);
+            // Every double renders as at least 3 characters (e.g., "0.0", "NaN").
+            ensureStringBuilderCapacity(sb, 3);
 
             for (int i = 0; i < rowCount; i++) {
                 if (i > 0) {
@@ -3491,7 +3921,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                 sb.append(']');
             }
         } else if (a instanceof float[][] rows) {
-            ensureStringBuilderCapacity(sb, 1);
+            // Every float renders as at least 3 characters (e.g., "0.0", "NaN").
+            ensureStringBuilderCapacity(sb, 3);
 
             for (int i = 0; i < rowCount; i++) {
                 if (i > 0) {
@@ -3512,7 +3943,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                 sb.append(']');
             }
         } else if (a instanceof boolean[][] rows) {
-            ensureStringBuilderCapacity(sb, 1);
+            // Every boolean renders as "true" (4) or "false" (5).
+            ensureStringBuilderCapacity(sb, 4);
 
             for (int i = 0; i < rowCount; i++) {
                 if (i > 0) {
@@ -3575,7 +4007,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                 sb.append(']');
             }
         } else if (a instanceof char[][] rows) {
-            ensureStringBuilderCapacity(sb, 1);
+            // Every quoted/escaped char renders as at least 3 characters (e.g., "'a'").
+            ensureStringBuilderCapacity(sb, 3);
 
             for (int i = 0; i < rowCount; i++) {
                 if (i > 0) {
@@ -3764,6 +4197,18 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
+     * Formats a single generic cell value as text, routing {@code Object[]} values through
+     * {@link N#deepToString(Object[])} so cyclic reference-array graphs render safely as {@code "[...]"}
+     * instead of recursing until {@link StackOverflowError}.
+     *
+     * @param value the cell value to render, possibly {@code null}
+     * @return the rendered string form
+     */
+    static String formatCellValue(final Object value) {
+        return value instanceof Object[] arr ? N.deepToString(arr) : N.toString(value);
+    }
+
+    /**
      * Appends one rendered element using this matrix's textual element contract. Subclasses may override
      * when their textual contract is not the element's ordinary string form (for example escaped chars
      * in {@link CharMatrix}).
@@ -3781,7 +4226,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      */
     protected void appendElementForOutput(final Appendable output, final Object value) throws IllegalArgumentException, RuntimeException, IOException {
         N.checkArgNotNull(output, cs.output);
-        output.append(N.toString(value));
+        output.append(formatCellValue(value));
     }
 
     /**
@@ -3803,7 +4248,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      *       a {@code null} element is rendered as {@code "null"}</li>
      * </ul>
      *
-     * <p>To capture the formatted rendering instead of printing it, use {@link #appendTo(Appendable)}.</p>
+     * <p>Output is written to {@code System.out} followed by a trailing line separator. To capture the
+     * formatted rendering without a trailing line separator instead of printing it, use
+     * {@link #appendTo(Appendable)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3835,6 +4282,14 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @throws RuntimeException if rendering an element invokes a {@code toString()} method that throws
      */
     abstract String toMultilineString() throws RuntimeException;
+
+    /**
+     * Returns the in-memory byte width of one cell in this matrix's row arrays, used to size parallel
+     * column bands at least two cache lines wide to prevent false sharing across worker threads.
+     *
+     * @return the element width in bytes ({@code 1}, {@code 2}, {@code 4}, or {@code 8})
+     */
+    abstract int elementBytes();
 
     /**
      * Returns the length of the given row array.

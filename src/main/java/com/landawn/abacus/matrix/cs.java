@@ -32,7 +32,7 @@ final class cs { // NOSONAR
     /** Parameter name for the second matrix operand. */
     static final String b = "b";
 
-    /** Parameter name for the third matrix operand. */
+    /** Parameter name for the third matrix operand in static three-matrix operations. */
     static final String c = "c";
 
     /** Parameter name for a collection. */
@@ -119,10 +119,16 @@ final class cs { // NOSONAR
     /** Parameter name for a source array. */
     static final String source = "source";
 
+    /** Parameter name for a range step increment. */
+    static final String step = "step";
+
+    /** Parameter name for a value-producing supplier callback. */
+    static final String supplier = "supplier";
+
     /** Parameter name for a requested result element type. */
     static final String targetElementType = "targetElementType";
 
-    /** Parameter name for the third matrix operand. */
+    /** Parameter name for the third matrix operand in instance three-matrix operations. */
     static final String third = "third";
 
     /** Parameter name for an element value. */

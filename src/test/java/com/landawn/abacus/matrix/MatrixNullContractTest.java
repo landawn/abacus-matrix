@@ -181,7 +181,7 @@ class MatrixNullContractTest extends MatrixTestSupport {
 
             // Tripwire: bump this whenever a public method gains a functional-interface parameter, so that a
             // silently non-matching reflection filter cannot make this test vacuous.
-            assertEquals(215, validatedParameterCount);
+            assertEquals(216, validatedParameterCount);
         }
     }
 
@@ -412,7 +412,7 @@ class MatrixNullContractTest extends MatrixTestSupport {
             }
 
             // Tripwire: update when public signatures change, so a silently non-matching filter cannot make this test vacuous.
-            assertEquals(603, rejected);
+            assertEquals(618, rejected);
             assertEquals(37, accepted);
         }
 

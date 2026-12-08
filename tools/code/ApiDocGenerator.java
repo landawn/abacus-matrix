@@ -195,17 +195,15 @@ public final class ApiDocGenerator {
     }
 
     // HTML elements that separate blocks of prose; rendered as a space so adjacent words do not merge.
-    private static final Set<String> BLOCK_HTML_ELEMENTS = Set.of("p", "br", "hr", "div", "ul", "ol", "li", "dl", "dt", "dd", "pre", "table", "thead",
-            "tbody", "tfoot", "tr", "td", "th", "caption", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6");
+    private static final Set<String> BLOCK_HTML_ELEMENTS = Set.of("p", "br", "hr", "div", "ul", "ol", "li", "dl", "dt", "dd", "pre", "table", "thead", "tbody",
+            "tfoot", "tr", "td", "th", "caption", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6");
 
     private static final Map<String, String> HTML_ENTITIES = Map.ofEntries(Map.entry("lt", "<"), Map.entry("gt", ">"), Map.entry("amp", "&"),
-            Map.entry("quot", "\""), Map.entry("apos", "'"), Map.entry("nbsp", " "), Map.entry("mdash", "—"), Map.entry("ndash", "–"),
-            Map.entry("times", "×"), Map.entry("divide", "÷"), Map.entry("le", "≤"), Map.entry("ge", "≥"), Map.entry("ne", "≠"),
-            Map.entry("plusmn", "±"), Map.entry("minus", "−"), Map.entry("middot", "·"), Map.entry("hellip", "…"),
-            Map.entry("rarr", "→"), Map.entry("larr", "←"), Map.entry("harr", "↔"), Map.entry("infin", "∞"),
-            Map.entry("deg", "°"), Map.entry("sup2", "²"), Map.entry("laquo", "«"), Map.entry("raquo", "»"),
-            Map.entry("lsquo", "‘"), Map.entry("rsquo", "’"), Map.entry("ldquo", "“"), Map.entry("rdquo", "”"),
-            Map.entry("copy", "©"));
+            Map.entry("quot", "\""), Map.entry("apos", "'"), Map.entry("nbsp", " "), Map.entry("mdash", "—"), Map.entry("ndash", "–"), Map.entry("times", "×"),
+            Map.entry("divide", "÷"), Map.entry("le", "≤"), Map.entry("ge", "≥"), Map.entry("ne", "≠"), Map.entry("plusmn", "±"), Map.entry("minus", "−"),
+            Map.entry("middot", "·"), Map.entry("hellip", "…"), Map.entry("rarr", "→"), Map.entry("larr", "←"), Map.entry("harr", "↔"), Map.entry("infin", "∞"),
+            Map.entry("deg", "°"), Map.entry("sup2", "²"), Map.entry("laquo", "«"), Map.entry("raquo", "»"), Map.entry("lsquo", "‘"), Map.entry("rsquo", "’"),
+            Map.entry("ldquo", "“"), Map.entry("rdquo", "”"), Map.entry("copy", "©"));
 
     private static int methodOrder;
 
