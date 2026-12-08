@@ -195,7 +195,7 @@ class AbstractMatrixTest extends MatrixTestSupport {
             final IntMatrix matrix = IntMatrix.wrap(new int[] { 1 }, new int[] { 3 });
             final int[][] rows = { null, new int[] { 2 } };
             assertSame(rows, matrix.snapshotRowsIfBackingRows(rows, 0, 0));
-            assertNull(matrix.snapshotIfBackingRow(null));
+            assertNull(matrix.snapshotIfBackingRow(null, matrix.rowCount()));
         }
     }
 
@@ -4473,25 +4473,6 @@ class AbstractMatrixTest extends MatrixTestSupport {
             IntMatrix m = IntMatrix.empty();
             String output = m.toMultilineString();
             assertNotNull(output);
-        }
-    }
-
-    @Nested
-    class CheckSameShapeTests {
-
-        @Test
-        public void testCheckSameShape() {
-            IntMatrix matrix1 = createTestMatrix();
-            IntMatrix matrix2 = IntMatrix.wrap(new int[][] { { 10, 20, 30 }, { 40, 50, 60 }, { 70, 80, 90 } });
-            IntMatrix matrix3 = createTestMatrix2x3();
-
-            // This should not throw
-            matrix1.checkSameShape(matrix2);
-
-            // This should throw
-            Assertions.assertThrows(IllegalArgumentException.class, () -> {
-                matrix1.checkSameShape(matrix3);
-            });
         }
     }
 

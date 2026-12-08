@@ -22,7 +22,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.random.RandomGenerator;
 
-import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.util.Arrays;
 import com.landawn.abacus.util.BooleanList;
 import com.landawn.abacus.util.InternalUtil;
@@ -74,9 +73,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     private static final BooleanMatrix EMPTY_BOOLEAN_MATRIX = new BooleanMatrix(new boolean[0][0]);
 
     /**
-     * How many cells {@link #countTrue()} counts per unit of the work estimate passed to
-     * {@link Matrices#shouldRunInParallel(AbstractMatrix, long)}: under {@link ParallelMode#AUTO} it runs in parallel
-     * from 64 x {@code MIN_COUNT_FOR_PARALLEL} (524,288) cells.
+     * How many cells {@link #countTrue()}, {@link #allTrue()} and {@link #anyTrue()} scan per unit of the work estimate
+     * passed to {@link Matrices#shouldRunInParallel(AbstractMatrix, long)}: under {@link ParallelMode#AUTO} they run in
+     * parallel from 64 x {@code MIN_COUNT_FOR_PARALLEL} (524,288) cells.
      */
     private static final int COUNT_TRUE_CELLS_PER_WORK_UNIT = 64;
 
@@ -106,7 +105,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      *         different lengths (i.e. the array is not rectangular), or if two positions reference the same row array
      */
     public BooleanMatrix(final boolean[][] a) throws IllegalArgumentException {
-        super(N.checkArgNotNull(a, "Matrix array cannot be null"), boolean.class);
+        super(N.checkArgNotNull(a, cs.a), boolean.class);
     }
 
     /**
@@ -118,7 +117,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      *         if a row is {@code null} or its length differs from {@code columnCount}, or if two rows are the same array
      */
     BooleanMatrix(final boolean[][] a, final int columnCount) throws IllegalArgumentException {
-        super(N.checkArgNotNull(a, "Matrix array cannot be null"), boolean.class, columnCount);
+        super(N.checkArgNotNull(a, cs.a), boolean.class, columnCount);
     }
 
     /**
@@ -133,7 +132,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      *         from {@code columnCount}, or two rows are the same array
      */
     private BooleanMatrix(final boolean[][] a, final int columnCount, final boolean rowsAreKnownDistinct) throws IllegalArgumentException {
-        super(N.checkArgNotNull(a, "Matrix array cannot be null"), boolean.class, columnCount, rowsAreKnownDistinct);
+        super(N.checkArgNotNull(a, cs.a), boolean.class, columnCount, rowsAreKnownDistinct);
     }
 
     /**
@@ -200,7 +199,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      *         different lengths (i.e. the array is not rectangular), or if two positions reference the same row array
      */
     public static BooleanMatrix wrap(final boolean[]... a) throws IllegalArgumentException {
-        N.checkArgNotNull(a, "Matrix array cannot be null");
+        N.checkArgNotNull(a, cs.a);
         return a.length == 0 ? EMPTY_BOOLEAN_MATRIX : new BooleanMatrix(a);
     }
 
@@ -234,7 +233,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * @see #copy()
      */
     public static BooleanMatrix copyOf(final boolean[]... a) throws IllegalArgumentException {
-        N.checkArgNotNull(a, "Matrix array cannot be null");
+        N.checkArgNotNull(a, cs.a);
 
         if (a.length == 0) {
             return EMPTY_BOOLEAN_MATRIX;
@@ -303,8 +302,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Creates a {@code 1 x columnCount} matrix using the caller-supplied random source.
-     * Supplying the source makes generation reproducible when it has a fixed seed.
+     * Creates a {@code 1 x columnCount} matrix using the caller-supplied random source, drawing one
+     * {@link RandomGenerator#nextBoolean()} value per cell from left to right (row-major order).
+     * Supplying the source makes generation reproducible when it has a fixed seed. When
+     * {@code columnCount} is {@code 0}, the generator is not invoked.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -350,6 +351,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * @return a new {@code BooleanMatrix} of dimensions {@code rowCount × columnCount} filled with random values,
      *         or the shared {@link #empty()} instance when both dimensions are zero
      * @throws IllegalArgumentException if {@code rowCount} or {@code columnCount} is negative
+     * @see #random(int, int, RandomGenerator)
+     * @see #randomRow(int)
      */
     public static BooleanMatrix random(final int rowCount, final int columnCount) throws IllegalArgumentException {
         N.checkArgument(rowCount >= 0, MSG_NEGATIVE_DIMENSION, cs.rowCount, rowCount);
@@ -407,7 +410,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
 
     /**
      * Creates a matrix of random boolean values using the caller-supplied random source.
-     * Supplying the source makes generation reproducible when it has a fixed seed.
+     * The source is consumed by one {@link RandomGenerator#nextBoolean()} call per cell in row-major order,
+     * so a fixed seed reproduces the matrix. When either dimension is {@code 0} (zero elements), the
+     * generator is not invoked.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -558,7 +563,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * @see #ofAntiDiagonal(boolean[])
      */
     public static BooleanMatrix ofDiagonals(final boolean[] mainDiagonal, final boolean[] antiDiagonal) throws IllegalArgumentException {
-        N.checkArgument(mainDiagonal != null || antiDiagonal != null, "Both 'mainDiagonal' and 'antiDiagonal' can't be null");
+        N.checkArgument(mainDiagonal != null || antiDiagonal != null, "Both '{}' and '{}' cannot be null", cs.mainDiagonal, cs.antiDiagonal);
 
         final boolean hasMain = N.notEmpty(mainDiagonal);
         final boolean hasAnti = N.notEmpty(antiDiagonal);
@@ -601,6 +606,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * <p>This method performs the opposite operation of {@link #boxed()}, converting
      * from object-based {@code Boolean} values to primitive {@code boolean} values. This conversion
      * improves memory efficiency and performance when working with large matrices.</p>
+     *
+     * <p>The operation may be performed in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3004,7 +3011,6 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * @throws IllegalArgumentException if {@code newRowCount} or {@code newColumnCount} is negative, or if the new shape is too small
      *         to hold every existing element
      */
-    @SuppressFBWarnings("ICAST_INTEGER_MULTIPLY_CAST_TO_LONG")
     @Override
     public BooleanMatrix reshapeAndPad(final int newRowCount, final int newColumnCount) throws IllegalArgumentException {
         N.checkArgument(newRowCount >= 0, MSG_NEGATIVE_DIMENSION, cs.newRowCount, newRowCount);
@@ -3692,13 +3698,14 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * <p>The count may be performed in parallel for large matrices.</p>
      *
      * @return the number of {@code true} elements in this matrix, as a non-negative {@code long}
+     * @see #countFalse()
      */
     public long countTrue() {
         if (isEmpty()) {
             return 0;
         }
 
-        // Counting is vectorized at well under a nanosecond per cell, so the work estimate is scaled down: under AUTO,
+        // Counting runs branch-free at well under a nanosecond per cell, so the work estimate is scaled down: under AUTO,
         // splitting a 91 x 91 matrix cost about 14x the sequential count, and it only pays off from about 500k cells.
         if (Matrices.shouldRunInParallel(this, elementCount / COUNT_TRUE_CELLS_PER_WORK_UNIT)) {
             final LongAdder total = new LongAdder();
@@ -3727,8 +3734,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
 
         for (int i = 0; i < rowCount; i++) {
             final boolean[] row = a[i];
-            // A branch-free int sum per row vectorizes (2-3x faster than a branchy long increment) and
-            // cannot overflow, because a row holds at most Integer.MAX_VALUE elements.
+            // A branch-free int sum per row: C2 compiles it without a data-dependent branch but, unlike the and/or/xor
+            // kernels, does not auto-vectorize it; on mixed data it runs 2-3x faster than a branchy long increment.
+            // The int cannot overflow, because a row holds at most Integer.MAX_VALUE elements.
             int rowCountOfTrue = 0;
 
             for (int j = 0; j < columnCount; j++) {
@@ -5856,8 +5864,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
 
     /**
      * Returns the length of the given row array.
-     * This is a hook called by {@link AbstractMatrix} during construction to determine the column
-     * count of each row when validating the rectangular shape of the backing array.
+     * This is a hook {@link AbstractMatrix} calls to measure a row: during construction, to validate the rectangular
+     * shape of the backing array, and when {@code copyFrom} checks whether a source row is one of this matrix's rows.
      *
      * @param row the row array to measure; may be {@code null}
      * @return the length of {@code row}, or {@code 0} if {@code row} is {@code null}
@@ -6002,36 +6010,35 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      */
     @Override
     String toMultilineString() {
-        if (a.length == 0) {
+        if (rowCount == 0) {
             return "[]";
-        } else {
-            final StringBuilder sb = Objectory.createStringBuilder(estimateStringCapacity(rowCount, elementCount, 7));
-            final int len = a.length;
+        }
 
-            try {
-                for (int i = 0; i < len; i++) {
-                    if (i > 0) {
-                        sb.append(ARRAY_PRINT_SEPARATOR);
-                    }
+        final StringBuilder sb = Objectory.createStringBuilder(estimateStringCapacity(rowCount, elementCount, 7));
 
-                    final boolean[] row = a[i];
-                    sb.append('[');
-
-                    for (int j = 0, rowLen = row.length; j < rowLen; j++) {
-                        if (j > 0) {
-                            sb.append(", ");
-                        }
-
-                        sb.append(row[j]);
-                    }
-
-                    sb.append(']');
+        try {
+            for (int i = 0; i < rowCount; i++) {
+                if (i > 0) {
+                    sb.append(ARRAY_PRINT_SEPARATOR);
                 }
 
-                return sb.toString();
-            } finally {
-                Objectory.recycle(sb);
+                final boolean[] row = a[i];
+                sb.append('[');
+
+                for (int j = 0; j < columnCount; j++) {
+                    if (j > 0) {
+                        sb.append(", ");
+                    }
+
+                    sb.append(row[j]);
+                }
+
+                sb.append(']');
             }
+
+            return sb.toString();
+        } finally {
+            Objectory.recycle(sb);
         }
     }
 

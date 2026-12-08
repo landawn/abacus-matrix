@@ -111,7 +111,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      *         or two positions reference the same row array
      */
     public ShortMatrix(final short[][] a) throws IllegalArgumentException {
-        super(N.checkArgNotNull(a, "Matrix array cannot be null"), short.class);
+        super(N.checkArgNotNull(a, cs.a), short.class);
     }
 
     /**
@@ -123,7 +123,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      *         if a row is {@code null} or its length differs from {@code columnCount}, or if two rows are the same array
      */
     ShortMatrix(final short[][] a, final int columnCount) throws IllegalArgumentException {
-        super(N.checkArgNotNull(a, "Matrix array cannot be null"), short.class, columnCount);
+        super(N.checkArgNotNull(a, cs.a), short.class, columnCount);
     }
 
     /**
@@ -140,7 +140,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      *         differs from {@code columnCount}, or two logical rows are the same array object
      */
     private ShortMatrix(final short[][] a, final int columnCount, final boolean rowsAreKnownDistinct) throws IllegalArgumentException {
-        super(N.checkArgNotNull(a, "Matrix array cannot be null"), short.class, columnCount, rowsAreKnownDistinct);
+        super(N.checkArgNotNull(a, cs.a), short.class, columnCount, rowsAreKnownDistinct);
     }
 
     /**
@@ -202,7 +202,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      *         or two positions reference the same row array
      */
     public static ShortMatrix wrap(final short[]... a) throws IllegalArgumentException {
-        N.checkArgNotNull(a, "Matrix array cannot be null");
+        N.checkArgNotNull(a, cs.a);
         return a.length == 0 ? EMPTY_SHORT_MATRIX : new ShortMatrix(a);
     }
 
@@ -236,7 +236,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * @see #copy()
      */
     public static ShortMatrix copyOf(final short[]... a) throws IllegalArgumentException {
-        N.checkArgNotNull(a, "Matrix array cannot be null");
+        N.checkArgNotNull(a, cs.a);
 
         if (a.length == 0) {
             return EMPTY_SHORT_MATRIX;
@@ -675,7 +675,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * @see #ofAntiDiagonal(short[])
      */
     public static ShortMatrix ofDiagonals(final short[] mainDiagonal, final short[] antiDiagonal) throws IllegalArgumentException {
-        N.checkArgument(mainDiagonal != null || antiDiagonal != null, "Both 'mainDiagonal' and 'antiDiagonal' can't be null");
+        N.checkArgument(mainDiagonal != null || antiDiagonal != null, "Both '{}' and '{}' cannot be null", cs.mainDiagonal, cs.antiDiagonal);
 
         final boolean hasMain = N.notEmpty(mainDiagonal);
         final boolean hasAnti = N.notEmpty(antiDiagonal);
@@ -3676,6 +3676,8 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
     /**
      * Adds corresponding elements and throws if any sum is outside the {@code short} range.
      *
+     * <p>The operation may be performed in parallel for large matrices.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortMatrix a = ShortMatrix.wrap(new short[][] {{1, 2}});
@@ -3704,6 +3706,20 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
         }
 
         final short[][] otherArray = other.a;
+
+        if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+            // The exact products' windowed scheduler, so that the rows allocated before an overflow is found stay within
+            // its window at any processor count. With the whole result allocated up front, a 2600 x 4096 short sum
+            // whose first cell overflowed ran out of a 40 MB heap in which the sequential path reported the overflow.
+            final short[][] c = new short[rowCount][];
+
+            Matrices.matrixMultiplyExactInParallel(rowCount, columnCount, Short.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol,
+                    toCol) -> addOrSubtractExactBlock(a, otherArray, false, c, columnCount, fromRow, toRow, fromCol, toCol));
+
+            return wrapResult(c, columnCount);
+        }
+
+        // Allocate each destination row lazily so an early overflow uses O(rowCount + columnCount) memory.
         final short[][] c = new short[rowCount][];
 
         for (int i = 0; i < rowCount; i++) {
@@ -3857,6 +3873,8 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
     /**
      * Subtracts corresponding elements and throws if any difference is outside the {@code short} range.
      *
+     * <p>The operation may be performed in parallel for large matrices.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortMatrix a = ShortMatrix.wrap(new short[][] {{5, 6}});
@@ -3885,6 +3903,19 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
         }
 
         final short[][] otherArray = other.a;
+
+        if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+            // As in addExact: the exact products' windowed scheduler keeps the rows allocated before an overflow is found
+            // within its window at any processor count.
+            final short[][] c = new short[rowCount][];
+
+            Matrices.matrixMultiplyExactInParallel(rowCount, columnCount, Short.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol,
+                    toCol) -> addOrSubtractExactBlock(a, otherArray, true, c, columnCount, fromRow, toRow, fromCol, toCol));
+
+            return wrapResult(c, columnCount);
+        }
+
+        // Allocate each destination row lazily so an early overflow uses O(rowCount + columnCount) memory.
         final short[][] c = new short[rowCount][];
 
         for (int i = 0; i < rowCount; i++) {
@@ -4144,6 +4175,8 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * {@code short} range. Intermediate dot products are accumulated in {@code long}, so values that
      * temporarily exceed the short range but later cancel are accepted.
      *
+     * <p>The operation may be performed in parallel for large matrices.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortMatrix a = ShortMatrix.wrap(new short[][] {{30_000, 30_000}});
@@ -4180,6 +4213,24 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
         }
 
         final short[][] otherArray = other.a;
+
+        if (Matrices.shouldRunMatrixMultiplyInParallel(this, newColumnCount)) {
+            // As in the sequential path below, a cell is stored only once it is known to fit, and workers stop after the
+            // first overflow. Matrices.matrixMultiplyExactInParallel bounds the rows in progress by a number of cells, and
+            // each worker reuses one chunk of scratch, so neither depends on the processor count.
+            final short[][] result = new short[rowCount][];
+            final int innerCount = columnCount;
+            final java.util.concurrent.atomic.AtomicBoolean failed = new java.util.concurrent.atomic.AtomicBoolean();
+
+            Matrices.matrixMultiplyExactInParallel(rowCount, newColumnCount, Short.BYTES, long[]::new, (sums, fromRow, toRow, fromCol, toCol) -> {
+                for (int i = fromRow; i < toRow && !failed.get(); i++) {
+                    multiplyExactRowBand(a[i], otherArray, sums, innerCount, result, i, newColumnCount, fromCol, toCol, failed);
+                }
+            });
+
+            return wrapResult(result, newColumnCount);
+        }
+
         final short[][] c = new short[rowCount][];
 
         if (columnCount == 1) {
@@ -4202,44 +4253,205 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
             return wrapResult(c, newColumnCount);
         }
 
-        // Reuse one widened row rather than retaining a full long matrix alongside the short result. Full-width rows with
-        // a long left operand, not column tiles of int products: those were not vectorized and measured 3.5-4x slower.
-        final long[] sums = new long[newColumnCount];
+        // A row of long sums is reused for every row. One wider than Matrices.MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH is
+        // accumulated a chunk at a time, as each parallel worker does: a row of sums as wide as the result (8 bytes a
+        // column) ran a [[1, 1]] by 2 x 4000000 product out of a 48 MB heap that held the result.
+        // Narrower rows keep the whole-row loop, which ran narrow rows about 1.5x faster than the chunked kernel.
+        // A long left operand, not column tiles of int products: those were not vectorized and measured 3.5-4x slower.
+        if (newColumnCount > Matrices.MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH) {
+            final long[] sums = new long[Matrices.MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH];
+            final java.util.concurrent.atomic.AtomicBoolean failed = new java.util.concurrent.atomic.AtomicBoolean();
 
-        for (int i = 0; i < rowCount; i++) {
-            if (i > 0) {
-                java.util.Arrays.fill(sums, 0L);
+            for (int i = 0; i < rowCount; i++) {
+                multiplyExactRowBand(a[i], otherArray, sums, columnCount, c, i, newColumnCount, 0, newColumnCount, failed);
+            }
+        } else {
+            final long[] sums = new long[newColumnCount];
+
+            for (int i = 0; i < rowCount; i++) {
+                if (i > 0) {
+                    java.util.Arrays.fill(sums, 0L);
+                }
+
+                accumulateExactRow(a[i], otherArray, sums, columnCount);
+
+                final short[] dstRow = new short[newColumnCount];
+
+                for (int j = 0; j < newColumnCount; j++) {
+                    // Check only complete dot products: out-of-range partial sums may still cancel.
+                    dstRow[j] = toShortExact(sums[j]);
+                }
+
+                c[i] = dstRow;
+            }
+        }
+
+        return wrapResult(c, newColumnCount);
+    }
+
+    /**
+     * Adds the products of {@code leftRow} and the right-hand rows to {@code sums}, the dot products of one row of a
+     * {@link #matrixMultiplyExact(ShortMatrix)} result, in ascending {@code k} order. Unchecked {@code long} arithmetic is
+     * safe: each product is at most 2^30 in magnitude and there are fewer than 2^31 terms, so a partial sum never exceeds
+     * 2^61.
+     *
+     * <p>The loop is a method of its own, as in {@code ByteMatrix}: written inline in {@code matrixMultiplyExact}, the same
+     * loop was compiled 2-8x slower in some runs (a sequential 600 x 600 x 600 product took 49-222 ms instead of 24-48 ms
+     * once the method also held a parallel branch).</p>
+     *
+     * @param leftRow the left-hand row
+     * @param rightRows the right-hand rows
+     * @param sums the running dot products of the result row, one per result column
+     * @param innerCount the shared inner dimension
+     */
+    private static void accumulateExactRow(final short[] leftRow, final short[][] rightRows, final long[] sums, final int innerCount) {
+        final int width = sums.length;
+
+        for (int k = 0; k < innerCount; k++) {
+            final long left = leftRow[k];
+
+            if (left == 0) {
+                continue;
             }
 
-            final short[] leftRow = a[i];
+            final short[] rightRow = rightRows[k];
 
-            for (int k = 0; k < columnCount; k++) {
+            for (int j = 0; j < width; j++) {
+                sums[j] += left * rightRow[j];
+            }
+        }
+    }
+
+    /**
+     * Computes columns {@code [fromColumnIndex, toColumnIndex)} of row {@code rowIndex} of a parallel
+     * {@link #matrixMultiplyExact(ShortMatrix)} a chunk of {@code sums} at a time, storing each chunk once its cells are
+     * known to fit. It lives in a method of its own, as in {@code CharMatrix} and {@code IntMatrix}: written inside the
+     * kernel's loop over rows, the same work in {@code IntMatrix} was compiled about 2x slower.
+     *
+     * @param leftRow the left-hand row
+     * @param rightRows the right-hand rows
+     * @param sums the running worker's scratch
+     * @param innerCount the shared inner dimension
+     * @param result the result rows, {@code null} until allocated
+     * @param rowIndex the result row
+     * @param resultColumnCount the number of result columns
+     * @param fromColumnIndex the first column, inclusive
+     * @param toColumnIndex the last column, exclusive
+     * @param failed set before an overflow is thrown
+     * @throws ArithmeticException if a cell does not fit in a {@code short}
+     */
+    private static void multiplyExactRowBand(final short[] leftRow, final short[][] rightRows, final long[] sums, final int innerCount, final short[][] result,
+            final int rowIndex, final int resultColumnCount, final int fromColumnIndex, final int toColumnIndex,
+            final java.util.concurrent.atomic.AtomicBoolean failed) throws ArithmeticException {
+        short[] dstRow = null;
+
+        for (int from = fromColumnIndex, width; from < toColumnIndex; from += width) {
+            width = Math.min(sums.length, toColumnIndex - from);
+            java.util.Arrays.fill(sums, 0, width, 0L);
+
+            for (int k = 0; k < innerCount; k++) {
                 final long left = leftRow[k];
 
                 if (left == 0) {
                     continue;
                 }
 
-                final short[] rightRow = otherArray[k];
+                final short[] rightRow = rightRows[k];
 
-                // Unchecked is safe: each product is at most 2^30 in magnitude and there are fewer than
-                // 2^31 terms, so a partial sum never exceeds 2^61 and cannot overflow long.
-                for (int j = 0; j < newColumnCount; j++) {
-                    sums[j] += left * rightRow[j];
+                // Unchecked is safe for the same reason as in the sequential path: no partial sum can overflow long.
+                for (int b = 0; b < width; b++) {
+                    sums[b] += left * rightRow[from + b];
                 }
             }
 
-            final short[] dstRow = new short[newColumnCount];
+            for (int b = 0; b < width; b++) {
+                final long sum = sums[b];
 
-            for (int j = 0; j < newColumnCount; j++) {
-                // Check only complete dot products: out-of-range partial sums may still cancel.
-                dstRow[j] = toShortExact(sums[j]);
+                if ((short) sum != sum) {
+                    failed.set(true);
+                    throw new ArithmeticException("short overflow: " + sum);
+                }
             }
 
-            c[i] = dstRow;
+            if (dstRow == null) {
+                dstRow = fromColumnIndex == 0 && toColumnIndex == resultColumnCount ? (result[rowIndex] = new short[resultColumnCount])
+                        : sharedResultRow(result, rowIndex, resultColumnCount);
+            }
+
+            for (int b = 0; b < width; b++) {
+                dstRow[from + b] = (short) sums[b];
+            }
+        }
+    }
+
+    /**
+     * Computes rows {@code [fromRowIndex, toRowIndex)} of a parallel {@link #addExact(ShortMatrix)} or
+     * {@link #subtractExact(ShortMatrix)} in columns {@code [fromColumnIndex, toColumnIndex)}, allocating each result row as
+     * the first block of it starts. It lives in a method of its own, as the exact products' row kernels do (written
+     * inside the scheduler's lambda, their loops were compiled about 2x slower).
+     *
+     * @param left the left-hand rows
+     * @param right the right-hand rows
+     * @param subtract whether to compute {@code left - right} rather than {@code left + right}
+     * @param result the result rows, {@code null} until allocated
+     * @param columnCount the number of columns
+     * @param fromRowIndex the first row, inclusive
+     * @param toRowIndex the last row, exclusive
+     * @param fromColumnIndex the first column, inclusive
+     * @param toColumnIndex the last column, exclusive
+     * @throws ArithmeticException if a sum or difference does not fit in a {@code short}
+     */
+    private static void addOrSubtractExactBlock(final short[][] left, final short[][] right, final boolean subtract, final short[][] result,
+            final int columnCount, final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex)
+            throws ArithmeticException {
+        final boolean wholeRows = fromColumnIndex == 0 && toColumnIndex == columnCount;
+
+        for (int i = fromRowIndex; i < toRowIndex; i++) {
+            final short[] row = left[i];
+            final short[] otherRow = right[i];
+            final short[] dstRow = wholeRows ? (result[i] = new short[columnCount]) : sharedResultRow(result, i, columnCount);
+
+            if (subtract) {
+                for (int j = fromColumnIndex; j < toColumnIndex; j++) {
+                    dstRow[j] = toShortExact(row[j] - otherRow[j]);
+                }
+            } else {
+                for (int j = fromColumnIndex; j < toColumnIndex; j++) {
+                    dstRow[j] = toShortExact(row[j] + otherRow[j]);
+                }
+            }
+        }
+    }
+
+    /**
+     * Returns row {@code i} of the result of a parallel exact product, sum or difference for a task covering only part
+     * of the row, allocating it on first use. The bands of one row share it, so the first band to need it allocates it
+     * under a lock; a task covering the whole row is its only writer and allocates it without one.
+     *
+     * @param result the result rows, {@code null} until allocated
+     * @param i the row index
+     * @param resultColumnCount the number of result columns
+     * @return row {@code i}
+     */
+    private static short[] sharedResultRow(final short[][] result, final int i, final int resultColumnCount) {
+        // Most calls find the row allocated, so they skip the lock: a row read without it is the published one or null,
+        // and its zeroed elements are visible either way (default values are visible to every thread).
+        final short[] allocated = result[i];
+
+        if (allocated != null) {
+            return allocated;
         }
 
-        return wrapResult(c, newColumnCount);
+        synchronized (result) {
+            short[] row = result[i];
+
+            if (row == null) {
+                row = new short[resultColumnCount];
+                result[i] = row;
+            }
+
+            return row;
+        }
     }
 
     /**
@@ -4372,6 +4584,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * @return a new {@code LongMatrix} with values converted from short to long and the same shape
      *         (preserving degenerate {@code 0 x N} and {@code N x 0} shapes), or {@link LongMatrix#empty()}
      *         if this matrix is {@code 0 x 0}
+     * @see LongMatrix#from(short[][])
      */
     public LongMatrix toLongMatrix() {
         if (rowCount == 0 && columnCount == 0) {
@@ -4429,6 +4642,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * @return a new {@code FloatMatrix} with values converted from short to float and the same shape
      *         (preserving degenerate {@code 0 x N} and {@code N x 0} shapes), or {@link FloatMatrix#empty()}
      *         if this matrix is {@code 0 x 0}
+     * @see FloatMatrix#from(short[][])
      */
     public FloatMatrix toFloatMatrix() {
         if (rowCount == 0 && columnCount == 0) {
@@ -5883,8 +6097,8 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
 
     /**
      * Returns the length of the given row array.
-     * This is a hook called by {@link AbstractMatrix} during construction to determine the column
-     * count of each row when validating the rectangular shape of the backing array.
+     * This is a hook {@link AbstractMatrix} calls to measure a row: during construction, to validate the rectangular
+     * shape of the backing array, and when {@code copyFrom} checks whether a source row is one of this matrix's rows.
      *
      * @param row the row array to measure; may be {@code null}
      * @return the length of {@code row}, or {@code 0} if {@code row} is {@code null}

@@ -61,7 +61,11 @@ import com.landawn.abacus.util.stream.Stream;
  * {@code range}/{@code rangeClosed} factories. Generating a floating-point sequence by repeated addition
  * of a step accumulates rounding error and rarely lands exactly on the intended endpoint, so the
  * operation is left out rather than offering a subtly lossy result. Build such a matrix from an explicit
- * {@code float[][]}, or widen an integral range with {@code IntMatrix.range(...).toFloatMatrix()}.</p>
+ * {@code float[][]}, or widen an integral range with {@code IntMatrix.range(...).toFloatMatrix()}. That conversion
+ * is exact for every value whose magnitude is at most {@code 16_777_216} (2<sup>24</sup>). Beyond it, only some
+ * {@code int} values are representable ({@code 16_777_218} is, {@code 16_777_217} is not) and the others round to the
+ * nearest {@code float}, so neighboring range values can collide (for example
+ * {@code IntMatrix.range(16_777_216, 16_777_220).toFloatMatrix()} holds {@code 1.6777216E7f} twice).</p>
  *
  * @see AbstractMatrix
  * @see Matrices
@@ -104,7 +108,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      *         different lengths (i.e. the array is not rectangular), or if two positions reference the same row array
      */
     public FloatMatrix(final float[][] a) throws IllegalArgumentException {
-        super(N.checkArgNotNull(a, "Matrix array cannot be null"), float.class);
+        super(N.checkArgNotNull(a, cs.a), float.class);
     }
 
     /**
@@ -116,7 +120,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      *         is negative, a row's length differs from {@code columnCount}, or two positions share a row array
      */
     FloatMatrix(final float[][] a, final int columnCount) throws IllegalArgumentException {
-        super(N.checkArgNotNull(a, "Matrix array cannot be null"), float.class, columnCount);
+        super(N.checkArgNotNull(a, cs.a), float.class, columnCount);
     }
 
     /**
@@ -134,7 +138,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      *         its length differs from {@code columnCount}, or two logical rows share the same array object
      */
     private FloatMatrix(final float[][] a, final int columnCount, final boolean rowsAreKnownDistinct) throws IllegalArgumentException {
-        super(N.checkArgNotNull(a, "Matrix array cannot be null"), float.class, columnCount, rowsAreKnownDistinct);
+        super(N.checkArgNotNull(a, cs.a), float.class, columnCount, rowsAreKnownDistinct);
     }
 
     /**
@@ -200,7 +204,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      *         different lengths (i.e. the array is not rectangular), or if two positions reference the same row array
      */
     public static FloatMatrix wrap(final float[]... a) throws IllegalArgumentException {
-        N.checkArgNotNull(a, "Matrix array cannot be null");
+        N.checkArgNotNull(a, cs.a);
         return a.length == 0 ? EMPTY_FLOAT_MATRIX : new FloatMatrix(a);
     }
 
@@ -234,7 +238,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * @see #copy()
      */
     public static FloatMatrix copyOf(final float[]... a) throws IllegalArgumentException {
-        N.checkArgNotNull(a, "Matrix array cannot be null");
+        N.checkArgNotNull(a, cs.a);
 
         if (a.length == 0) {
             return EMPTY_FLOAT_MATRIX;
@@ -294,10 +298,9 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * converted to float, whose significand precision is 24 bits including the implicit leading bit. For example,
      * {@code Integer.MAX_VALUE} (2147483647) cannot be represented exactly as a float.</p>
      *
-     * <p><b>Requirements:</b></p>
-     * <ul>
-     *   <li>All rows must be non-{@code null} and have the same length as the first row (rectangular array required)</li>
-     * </ul>
+     * <p>All rows must be non-{@code null} and have the same length as the first row (rectangular array required).
+     * The returned matrix owns a freshly allocated backing array; subsequent modifications to {@code a} do not
+     * affect it.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -322,7 +325,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * @see #from(char[][])
      */
     public static FloatMatrix from(final int[]... a) throws IllegalArgumentException {
-        N.checkArgNotNull(a, "Matrix array cannot be null");
+        N.checkArgNotNull(a, cs.a);
 
         if (a.length == 0) {
             return EMPTY_FLOAT_MATRIX;
@@ -450,7 +453,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * @see #from(char[][])
      */
     public static FloatMatrix from(final long[]... a) throws IllegalArgumentException {
-        N.checkArgNotNull(a, "Matrix array cannot be null");
+        N.checkArgNotNull(a, cs.a);
 
         if (a.length == 0) {
             return EMPTY_FLOAT_MATRIX;
@@ -570,7 +573,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * @see #from(long[][])
      */
     public static FloatMatrix from(final byte[]... a) throws IllegalArgumentException {
-        N.checkArgNotNull(a, "Matrix array cannot be null");
+        N.checkArgNotNull(a, cs.a);
 
         if (a.length == 0) {
             return EMPTY_FLOAT_MATRIX;
@@ -690,7 +693,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * @see #from(long[][])
      */
     public static FloatMatrix from(final short[]... a) throws IllegalArgumentException {
-        N.checkArgNotNull(a, "Matrix array cannot be null");
+        N.checkArgNotNull(a, cs.a);
 
         if (a.length == 0) {
             return EMPTY_FLOAT_MATRIX;
@@ -792,9 +795,9 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * FloatMatrix matrix = FloatMatrix.from(new char[][] {{'A', 'B'}, {'0', '\uffff'}});
+     * FloatMatrix matrix = FloatMatrix.from(new char[][] {{'A', 'B'}, {'0', Character.MAX_VALUE}});
      * matrix.get(0, 0);                                    // returns 65.0f ('A')
-     * matrix.get(1, 1);                                    // returns 65535.0f ('\uffff')
+     * matrix.get(1, 1);                                    // returns 65535.0f (Character.MAX_VALUE)
      *
      * FloatMatrix.from((char[][]) null);                   // throws IllegalArgumentException
      * FloatMatrix.from(new char[0][0]).isEmpty();          // returns true
@@ -811,7 +814,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * @see #from(long[][])
      */
     public static FloatMatrix from(final char[]... a) throws IllegalArgumentException {
-        N.checkArgNotNull(a, "Matrix array cannot be null");
+        N.checkArgNotNull(a, cs.a);
 
         if (a.length == 0) {
             return EMPTY_FLOAT_MATRIX;
@@ -1138,7 +1141,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * @see #ofAntiDiagonal(float[])
      */
     public static FloatMatrix ofDiagonals(final float[] mainDiagonal, final float[] antiDiagonal) throws IllegalArgumentException {
-        N.checkArgument(mainDiagonal != null || antiDiagonal != null, "Both 'mainDiagonal' and 'antiDiagonal' can't be null");
+        N.checkArgument(mainDiagonal != null || antiDiagonal != null, "Both '{}' and '{}' cannot be null", cs.mainDiagonal, cs.antiDiagonal);
 
         N.checkArgument(N.isEmpty(mainDiagonal) || N.isEmpty(antiDiagonal) || mainDiagonal.length == antiDiagonal.length,
                 "The lengths of 'mainDiagonal' and 'antiDiagonal' must be the same: mainDiagonal length={}, antiDiagonal length={}", N.len(mainDiagonal),
@@ -1178,6 +1181,8 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * Converts a boxed {@code Matrix<Float>} to a primitive {@code FloatMatrix}. This conversion
      * improves memory efficiency and performance when working with large matrices.
      * {@code null} elements in the input matrix are converted to {@code 0.0f}.
+     *
+     * <p>The operation may be performed in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6026,8 +6031,8 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
 
     /**
      * Returns the length of the given row array.
-     * This is a hook called by {@link AbstractMatrix} during construction to determine the column
-     * count of each row when validating the rectangular shape of the backing array.
+     * This is a hook {@link AbstractMatrix} calls to measure a row: during construction, to validate the rectangular
+     * shape of the backing array, and when {@code copyFrom} checks whether a source row is one of this matrix's rows.
      *
      * @param row the row array to measure; may be {@code null}
      * @return the length of {@code row}, or {@code 0} if {@code row} is {@code null}

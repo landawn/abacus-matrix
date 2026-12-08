@@ -1366,7 +1366,7 @@ class DeepReviewFixesRegressionTest extends MatrixTestSupport {
 
     @Test
     void byteMatrixMultiplyExactLongFallbackBoundaryAndOverflow() {
-        // Boundary: k = 131_071 (MAX_EXACT_INT_DOT_LENGTH) on the int-accumulator path: cancelling pairs 100*100 + (-100)*100
+        // Boundary: k = 131_071, the length up to which a former int accumulator stayed exact: cancelling pairs 100*100 + (-100)*100
         // plus a final 7*6, so the exact result is 42.
         final int boundary = 131_071;
         final byte[][] leftBoundary = new byte[1][boundary];
@@ -1381,9 +1381,9 @@ class DeepReviewFixesRegressionTest extends MatrixTestSupport {
         rightBoundary[boundary - 1][0] = 6;
         assertEquals((byte) 42, ByteMatrix.wrap(leftBoundary).matrixMultiplyExact(ByteMatrix.wrap(rightBoundary)).get(0, 0));
 
-        // Worst-case magnitudes on the int-accumulator path at exactly k = 131_071: every partial sum must stay exact
+        // Worst-case magnitudes at exactly k = 131_071 (now accumulated in a long, as every length is): every partial sum must stay exact
         // (131_071 * 16_384 = 2_147_467_264 <= Integer.MAX_VALUE and 131_071 * -16_256 = -2_130_690_176). A wrapping int
-        // accumulator, or a limit constant one larger, would report a different (wrapped) value here.
+        // accumulator would report a different (wrapped) value here.
         final byte[][] leftWorst = new byte[1][boundary];
         final byte[][] rightWorst = new byte[boundary][1];
         Arrays.fill(leftWorst[0], Byte.MIN_VALUE);
@@ -1399,7 +1399,7 @@ class DeepReviewFixesRegressionTest extends MatrixTestSupport {
         assertEquals("byte overflow: -2130690176",
                 assertThrows(ArithmeticException.class, () -> ByteMatrix.wrap(leftWorst).matrixMultiplyExact(ByteMatrix.wrap(rightWorst))).getMessage());
 
-        // Fallback: k = 131_072 (> MAX_EXACT_INT_DOT_LENGTH): 131_072 terms of (-128)*(-128) = +2_147_483_648L (exceeds Integer.MAX_VALUE!),
+        // k = 131_072, one past that former limit: 131_072 terms of (-128)*(-128) = +2_147_483_648L (exceeds Integer.MAX_VALUE!),
         // which must throw ArithmeticException via toByteExact(long) rather than wrapping int to negative.
         final int overBoundary = 131_072;
         final byte[][] leftOverflow = new byte[1][overBoundary];
@@ -1495,8 +1495,7 @@ class DeepReviewFixesRegressionTest extends MatrixTestSupport {
     @Test
     @SuppressWarnings({ "rawtypes", "unchecked" })
     void matrixRejectsWiderOuterArrayAndBooleanMapToObjSplitsWideRowAndLongMultiplyExactRightZeros() {
-        assertThrows(IllegalArgumentException.class, () -> new Matrix(new Object[0][0], String.class, 0));
-        assertThrows(IllegalArgumentException.class, () -> new Matrix(new Object[][] { { "a" } }, String.class, 1));
+        assertThrows(IllegalArgumentException.class, () -> Matrix.newResult(new Object[0][0], (Class) String.class, 0));
         assertThrows(IllegalArgumentException.class, () -> Matrix.newResult(new Object[][] { { "a" } }, (Class) String.class, 1));
 
         // BooleanMatrix.mapToObj on a 1 x 200 matrix uses Long.BYTES (minBandWidth = 16 -> 12 bands) under FORCE_ON.

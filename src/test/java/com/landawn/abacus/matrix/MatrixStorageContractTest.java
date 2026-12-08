@@ -528,7 +528,7 @@ class MatrixStorageContractTest extends MatrixTestSupport {
             assertSame(matrix.rowView(3), matrix.snapshotIfBackingRow(matrix.rowView(3), 2));
             assertNotSame(matrix.rowView(0), matrix.snapshotIfBackingRow(matrix.rowView(0), 2));
             final int[] column = { 9, 10, 11, 12 };
-            assertSame(column, matrix.snapshotIfBackingRow(column));
+            assertSame(column, matrix.snapshotIfBackingRow(column, matrix.rowCount()));
             matrix.setAntiDiagonal(matrix.rowView(0));
             assertArrayEquals(new int[] { 1, 1 }, matrix.rowCopy(0));
             assertArrayEquals(new int[] { 2, 4 }, matrix.rowCopy(1));

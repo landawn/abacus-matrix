@@ -80,6 +80,8 @@ import com.landawn.abacus.util.stream.Stream;
  * type except its own) through {@code toIntMatrix}, {@code toLongMatrix}, {@code toFloatMatrix}, and
  * {@code toDoubleMatrix}. These use Java primitive conversion casts, so a narrowing one (for example
  * {@code LongMatrix.toIntMatrix()} or {@code DoubleMatrix.toLongMatrix()}) may lose information.
+ * {@link BooleanMatrix} converts only through {@code toIntMatrix} ({@code false} to {@code 0}, {@code true}
+ * to {@code 1}); chain a conversion on that result for a wider type.
  * Conversions targeting {@code byte}, {@code char}, {@code short}, or {@code boolean} are intentionally
  * omitted; obtain those through {@link Matrix}'s {@code mapToByte}, {@code mapToChar}, {@code mapToShort},
  * or {@code mapToBoolean} (for example {@code m.boxed().mapToByte(...)}), or by constructing the target
@@ -138,10 +140,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     protected static final String MSG_COLUMN_LENGTH_MISMATCH = "Column length mismatch: expected {} rows but got {}";
 
     /** Exception message format for diagonal array length mismatch. Arguments: expected, actual */
-    protected static final String MSG_DIAGONAL_LENGTH_MISMATCH = "Diagonal array length must equal matrix size: expected {} but got {}";
-
-    /** Exception message format for shape mismatch between two matrices. Arguments: rows1, cols1, rows2, cols2 */
-    protected static final String MSG_SHAPE_MISMATCH = "Matrix shape mismatch: this matrix is {}x{} but other is {}x{}";
+    protected static final String MSG_DIAGONAL_LENGTH_MISMATCH = "Diagonal array length must equal min(rowCount, columnCount): expected {} but got {}";
 
     /** Exception message format for non-rectangular input. Arguments: expectedColumnCount, rowIndex, actualColumnCount */
     protected static final String MSG_NOT_RECTANGULAR = "Matrix must be rectangular: expected {} columns per row, but row {} has {} columns";
@@ -338,8 +337,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     @SuppressFBWarnings("CT_CONSTRUCTOR_THROW")
     private AbstractMatrix(final A[] a, final Class<?> elementType, final int explicitColumnCount, final boolean inferColumns,
             final boolean rowsAreKnownDistinct) throws IllegalArgumentException {
-        N.checkArgNotNull(a, "Matrix array cannot be null");
-        N.checkArgNotNull(elementType, "Element type cannot be null");
+        N.checkArgNotNull(a, cs.a);
+        N.checkArgNotNull(elementType, cs.elementType);
 
         if (!inferColumns) {
             N.checkArgument(explicitColumnCount >= 0, MSG_NEGATIVE_DIMENSION, cs.columnCount, explicitColumnCount);
@@ -411,17 +410,6 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
         rowCount = validatedRows.length;
         columnCount = resolvedColumnCount;
         elementCount = (long) resolvedColumnCount * rowCount;
-    }
-
-    /**
-     * Returns {@code source} unchanged unless it is one of this matrix's live backing rows, in which
-     * case an independent snapshot of that row is returned. This matrix and {@code source} are not modified.
-     *
-     * @param source the candidate row; may be {@code null}
-     * @return {@code source}, or an independent copy when {@code source} is a live backing row
-     */
-    final A snapshotIfBackingRow(final A source) {
-        return snapshotIfBackingRow(source, rowCount);
     }
 
     /**
@@ -1539,7 +1527,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      *         {@code ceil(elementCount / newColumnCount)} exceeds {@code Integer.MAX_VALUE}
      */
     public M reshapeAndPadToColumnCount(final int newColumnCount) throws IllegalArgumentException {
-        N.checkArgument(newColumnCount > 0, "newColumnCount must be positive, but got: {}", newColumnCount);
+        N.checkArgument(newColumnCount > 0, "{} must be positive: {}", cs.newColumnCount, newColumnCount);
 
         final long newRowCount = ceilDiv(elementCount, newColumnCount);
 
@@ -3723,7 +3711,13 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * matrix appends {@code N} empty bracketed rows ({@code "[]"}) separated by {@code "\n"}. Primitive
      * elements use their standard string representation except {@link CharMatrix}, which quotes and
      * Java-escapes each code unit (for example {@code ['a', '\n']}); object matrices format elements with
-     * {@link N#toString(Object)}.</p>
+     * {@link N#toString(Object)}, except that an {@code Object[]} element is formatted with
+     * {@link N#deepToString(Object[])}, so an array that (directly or indirectly) contains itself renders the
+     * repeated reference as {@code [...]} instead of overflowing the stack.</p>
+     *
+     * <p>An object matrix is appended cell by cell. A primitive matrix's rendering reaches an {@code output} other than
+     * a {@link StringBuilder} a few thousand characters at a time, so an {@code output} that fails part way may have
+     * received less than had been rendered.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3747,12 +3741,12 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                 return;
             }
 
-            // Stream directly to the destination. Building the complete rendering first can
-            // temporarily double the memory needed for a large matrix and defeats Appendable's
-            // purpose for writers and other incremental sinks.
+            // Never build the complete rendering first: that can temporarily double the memory needed for a
+            // large matrix and defeats Appendable's purpose for writers and other incremental sinks.
             // Dispatch once on the outer 2D array type (AbstractMatrix is sealed to Matrix and the
             // 8 primitive matrices) and fast-path StringBuilder to avoid per-element String allocations.
             if (a instanceof Object[][] rows) {
+                // Appended cell by cell, so everything rendered before an element's toString() throws has reached output.
                 if (output instanceof StringBuilder sb) {
                     // An element may render as "" (an empty CharSequence), so only the brackets, separators and line breaks
                     // are certain: four million empty strings are exactly 8,000,000 characters.
@@ -3780,7 +3774,10 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             } else if (output instanceof StringBuilder sb) {
                 appendPrimitiveRowsToStringBuilder(sb);
             } else {
-                appendPrimitiveRowsToAppendable(output);
+                // Primitive cells cannot fail to render, so they are staged in bounded chunks: one Appendable call per
+                // cell and separator (each synchronized on a StringWriter or PrintStream) made a 1000 x 1000 matrix
+                // about 1.8-1.9x slower to append to a StringWriter, and 12-24x slower to a PrintStream.
+                appendPrimitiveRowsInChunks(output);
             }
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
@@ -4032,168 +4029,239 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
-     * Appends all rows of a primitive matrix to a generic {@link Appendable}, hoisting type
-     * dispatch out of the row loop. Because {@code AbstractMatrix} is {@code sealed} to {@code Matrix}
-     * and the eight primitive matrix subclasses, only {@code CharMatrix} overrides
-     * {@link #appendElementForOutput(Appendable, Object)}, and its escaping is mirrored directly here.
+     * The number of characters of a primitive matrix's rendering that {@link #appendTo(Appendable)} stages in a local
+     * buffer before passing them, as one {@code String}, to a destination other than a {@link StringBuilder}.
+     */
+    private static final int APPEND_CHUNK_CHARS = 8192;
+
+    /**
+     * Appends all rows of a primitive matrix to a generic {@link Appendable} through a bounded staging buffer,
+     * hoisting type dispatch out of the row loop. Whenever the buffer holds at least {@link #APPEND_CHUNK_CHARS}
+     * characters, they are passed to {@code output} as one {@code String} (so an {@code Appendable} that keeps the
+     * {@code CharSequence} it receives never sees the buffer change) and the buffer is cleared; the rest is passed on
+     * at the end. The loops mirror {@link #appendPrimitiveRowsToStringBuilder(StringBuilder)}, which skips the
+     * per-cell buffer check.
      *
      * @param output the non-{@code null} destination
      * @throws IOException if {@code output.append} throws an I/O exception
      */
-    private void appendPrimitiveRowsToAppendable(final Appendable output) throws IOException {
-        if (a instanceof int[][] rows) {
+    private void appendPrimitiveRowsInChunks(final Appendable output) throws IOException {
+        final StringBuilder chunk = new StringBuilder((int) Math.min(APPEND_CHUNK_CHARS + 64L, estimateStringCapacity(rowCount, elementCount, 8)));
+
+        if (columnCount == 0) {
+            // Every element type renders a row without cells as "[]", and the loops below check the buffer only after a cell.
             for (int i = 0; i < rowCount; i++) {
                 if (i > 0) {
-                    output.append(ARRAY_PRINT_SEPARATOR);
+                    chunk.append(ARRAY_PRINT_SEPARATOR);
                 }
 
-                output.append('[');
+                chunk.append("[]");
+
+                if (chunk.length() >= APPEND_CHUNK_CHARS) {
+                    passChunk(chunk, output);
+                }
+            }
+        } else if (a instanceof int[][] rows) {
+            for (int i = 0; i < rowCount; i++) {
+                if (i > 0) {
+                    chunk.append(ARRAY_PRINT_SEPARATOR);
+                }
+
+                chunk.append('[');
                 final int[] values = rows[i];
 
                 for (int j = 0; j < values.length; j++) {
                     if (j > 0) {
-                        output.append(", ");
+                        chunk.append(", ");
                     }
 
-                    output.append(String.valueOf(values[j]));
+                    chunk.append(values[j]);
+
+                    if (chunk.length() >= APPEND_CHUNK_CHARS) {
+                        passChunk(chunk, output);
+                    }
                 }
 
-                output.append(']');
+                chunk.append(']');
             }
         } else if (a instanceof long[][] rows) {
             for (int i = 0; i < rowCount; i++) {
                 if (i > 0) {
-                    output.append(ARRAY_PRINT_SEPARATOR);
+                    chunk.append(ARRAY_PRINT_SEPARATOR);
                 }
 
-                output.append('[');
+                chunk.append('[');
                 final long[] values = rows[i];
 
                 for (int j = 0; j < values.length; j++) {
                     if (j > 0) {
-                        output.append(", ");
+                        chunk.append(", ");
                     }
 
-                    output.append(String.valueOf(values[j]));
+                    chunk.append(values[j]);
+
+                    if (chunk.length() >= APPEND_CHUNK_CHARS) {
+                        passChunk(chunk, output);
+                    }
                 }
 
-                output.append(']');
+                chunk.append(']');
             }
         } else if (a instanceof double[][] rows) {
             for (int i = 0; i < rowCount; i++) {
                 if (i > 0) {
-                    output.append(ARRAY_PRINT_SEPARATOR);
+                    chunk.append(ARRAY_PRINT_SEPARATOR);
                 }
 
-                output.append('[');
+                chunk.append('[');
                 final double[] values = rows[i];
 
                 for (int j = 0; j < values.length; j++) {
                     if (j > 0) {
-                        output.append(", ");
+                        chunk.append(", ");
                     }
 
-                    output.append(String.valueOf(values[j]));
+                    chunk.append(values[j]);
+
+                    if (chunk.length() >= APPEND_CHUNK_CHARS) {
+                        passChunk(chunk, output);
+                    }
                 }
 
-                output.append(']');
+                chunk.append(']');
             }
         } else if (a instanceof float[][] rows) {
             for (int i = 0; i < rowCount; i++) {
                 if (i > 0) {
-                    output.append(ARRAY_PRINT_SEPARATOR);
+                    chunk.append(ARRAY_PRINT_SEPARATOR);
                 }
 
-                output.append('[');
+                chunk.append('[');
                 final float[] values = rows[i];
 
                 for (int j = 0; j < values.length; j++) {
                     if (j > 0) {
-                        output.append(", ");
+                        chunk.append(", ");
                     }
 
-                    output.append(String.valueOf(values[j]));
+                    chunk.append(values[j]);
+
+                    if (chunk.length() >= APPEND_CHUNK_CHARS) {
+                        passChunk(chunk, output);
+                    }
                 }
 
-                output.append(']');
+                chunk.append(']');
             }
         } else if (a instanceof boolean[][] rows) {
             for (int i = 0; i < rowCount; i++) {
                 if (i > 0) {
-                    output.append(ARRAY_PRINT_SEPARATOR);
+                    chunk.append(ARRAY_PRINT_SEPARATOR);
                 }
 
-                output.append('[');
+                chunk.append('[');
                 final boolean[] values = rows[i];
 
                 for (int j = 0; j < values.length; j++) {
                     if (j > 0) {
-                        output.append(", ");
+                        chunk.append(", ");
                     }
 
-                    output.append(String.valueOf(values[j]));
+                    chunk.append(values[j]);
+
+                    if (chunk.length() >= APPEND_CHUNK_CHARS) {
+                        passChunk(chunk, output);
+                    }
                 }
 
-                output.append(']');
+                chunk.append(']');
             }
         } else if (a instanceof byte[][] rows) {
             for (int i = 0; i < rowCount; i++) {
                 if (i > 0) {
-                    output.append(ARRAY_PRINT_SEPARATOR);
+                    chunk.append(ARRAY_PRINT_SEPARATOR);
                 }
 
-                output.append('[');
+                chunk.append('[');
                 final byte[] values = rows[i];
 
                 for (int j = 0; j < values.length; j++) {
                     if (j > 0) {
-                        output.append(", ");
+                        chunk.append(", ");
                     }
 
-                    output.append(String.valueOf(values[j]));
+                    chunk.append(values[j]);
+
+                    if (chunk.length() >= APPEND_CHUNK_CHARS) {
+                        passChunk(chunk, output);
+                    }
                 }
 
-                output.append(']');
+                chunk.append(']');
             }
         } else if (a instanceof short[][] rows) {
             for (int i = 0; i < rowCount; i++) {
                 if (i > 0) {
-                    output.append(ARRAY_PRINT_SEPARATOR);
+                    chunk.append(ARRAY_PRINT_SEPARATOR);
                 }
 
-                output.append('[');
+                chunk.append('[');
                 final short[] values = rows[i];
 
                 for (int j = 0; j < values.length; j++) {
                     if (j > 0) {
-                        output.append(", ");
+                        chunk.append(", ");
                     }
 
-                    output.append(String.valueOf(values[j]));
+                    chunk.append(values[j]);
+
+                    if (chunk.length() >= APPEND_CHUNK_CHARS) {
+                        passChunk(chunk, output);
+                    }
                 }
 
-                output.append(']');
+                chunk.append(']');
             }
         } else if (a instanceof char[][] rows) {
             for (int i = 0; i < rowCount; i++) {
                 if (i > 0) {
-                    output.append(ARRAY_PRINT_SEPARATOR);
+                    chunk.append(ARRAY_PRINT_SEPARATOR);
                 }
 
-                output.append('[');
+                chunk.append('[');
                 final char[] values = rows[i];
 
                 for (int j = 0; j < values.length; j++) {
                     if (j > 0) {
-                        output.append(", ");
+                        chunk.append(", ");
                     }
 
-                    CharMatrix.appendEscapedCharUnchecked(output, values[j]);
+                    CharMatrix.appendEscapedChar(chunk, values[j]);
+
+                    if (chunk.length() >= APPEND_CHUNK_CHARS) {
+                        passChunk(chunk, output);
+                    }
                 }
 
-                output.append(']');
+                chunk.append(']');
             }
         }
+
+        if (chunk.length() > 0) {
+            output.append(chunk.toString());
+        }
+    }
+
+    /**
+     * Passes the staged characters to {@code sink} as one {@code String} and clears the staging buffer.
+     *
+     * @param chunk the non-{@code null} staging buffer
+     * @param sink the non-{@code null} destination
+     * @throws IOException if {@code sink} throws an I/O exception
+     */
+    private static void passChunk(final StringBuilder chunk, final Appendable sink) throws IOException {
+        sink.append(chunk.toString());
+        chunk.setLength(0);
     }
 
     /**
@@ -4245,7 +4313,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      *       ({@code \n} between single quotes)</li>
      *   <li>Object matrices render elements using {@link N#toString(Object)}, which formats array-valued
      *       elements by content and ordinary objects through their {@code toString()} method;
-     *       a {@code null} element is rendered as {@code "null"}</li>
+     *       a {@code null} element is rendered as {@code "null"}. An {@code Object[]} element is rendered with
+     *       {@link N#deepToString(Object[])} instead, so an array that contains itself renders the repeated
+     *       reference as {@code [...]} rather than overflowing the stack</li>
      * </ul>
      *
      * <p>Output is written to {@code System.out} followed by a trailing line separator. To capture the
@@ -4300,24 +4370,6 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @return the length of the array, or {@code 0} if {@code row} is {@code null}
      */
     protected abstract int length(A row);
-
-    /**
-     * Validates that this matrix has the same shape (dimensions) as the specified matrix.
-     * This helper is provided for subclasses to enforce shape compatibility before
-     * operations that require matrices of the same dimensions (for example element-wise
-     * addition); it is an extension point, not an invariant enforced by this class.
-     *
-     * @param other the matrix to compare shape with; must not be {@code null}
-     * @throws IllegalArgumentException if {@code other} is {@code null}, or if the matrices have
-     *         different row counts or column counts
-     */
-    protected void checkSameShape(final M other) throws IllegalArgumentException {
-        N.checkArgNotNull(other, cs.other);
-
-        if (rowCount != other.rowCount || columnCount != other.columnCount) {
-            throw new IllegalArgumentException(formatMsg(MSG_SHAPE_MISMATCH, rowCount, columnCount, other.rowCount, other.columnCount));
-        }
-    }
 
     /**
      * Validates that the specified row index is within the bounds of this matrix (range {@code [0, rowCount)}).

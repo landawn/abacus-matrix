@@ -106,7 +106,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      *         or two positions reference the same row array
      */
     public IntMatrix(final int[][] a) throws IllegalArgumentException {
-        super(N.checkArgNotNull(a, "Matrix array cannot be null"), int.class);
+        super(N.checkArgNotNull(a, cs.a), int.class);
     }
 
     /**
@@ -118,7 +118,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      *         is negative, a row's length differs from {@code columnCount}, or two positions share a row array
      */
     IntMatrix(final int[][] a, final int columnCount) throws IllegalArgumentException {
-        super(N.checkArgNotNull(a, "Matrix array cannot be null"), int.class, columnCount);
+        super(N.checkArgNotNull(a, cs.a), int.class, columnCount);
     }
 
     /**
@@ -136,7 +136,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      *         a row's length differs from {@code columnCount}, or two positions share a row array
      */
     private IntMatrix(final int[][] a, final int columnCount, final boolean rowsAreKnownDistinct) throws IllegalArgumentException {
-        super(N.checkArgNotNull(a, "Matrix array cannot be null"), int.class, columnCount, rowsAreKnownDistinct);
+        super(N.checkArgNotNull(a, cs.a), int.class, columnCount, rowsAreKnownDistinct);
     }
 
     /**
@@ -203,7 +203,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      * @see #copyOf(int[]...)
      */
     public static IntMatrix wrap(final int[]... a) throws IllegalArgumentException {
-        N.checkArgNotNull(a, "Matrix array cannot be null");
+        N.checkArgNotNull(a, cs.a);
         return a.length == 0 ? EMPTY_INT_MATRIX : new IntMatrix(a);
     }
 
@@ -237,7 +237,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      * @see #copy()
      */
     public static IntMatrix copyOf(final int[]... a) throws IllegalArgumentException {
-        N.checkArgNotNull(a, "Matrix array cannot be null");
+        N.checkArgNotNull(a, cs.a);
 
         if (a.length == 0) {
             return EMPTY_INT_MATRIX;
@@ -299,7 +299,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      * @see CharMatrix#toIntMatrix()
      */
     public static IntMatrix from(final char[]... a) throws IllegalArgumentException {
-        N.checkArgNotNull(a, "Matrix array cannot be null");
+        N.checkArgNotNull(a, cs.a);
 
         if (a.length == 0) {
             return EMPTY_INT_MATRIX;
@@ -371,7 +371,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      * @see ByteMatrix#toIntMatrix()
      */
     public static IntMatrix from(final byte[]... a) throws IllegalArgumentException {
-        N.checkArgNotNull(a, "Matrix array cannot be null");
+        N.checkArgNotNull(a, cs.a);
 
         if (a.length == 0) {
             return EMPTY_INT_MATRIX;
@@ -442,7 +442,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      * @see ShortMatrix#toIntMatrix()
      */
     public static IntMatrix from(final short[]... a) throws IllegalArgumentException {
-        N.checkArgNotNull(a, "Matrix array cannot be null");
+        N.checkArgNotNull(a, cs.a);
 
         if (a.length == 0) {
             return EMPTY_INT_MATRIX;
@@ -827,7 +827,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      * @see #ofAntiDiagonal(int[])
      */
     public static IntMatrix ofDiagonals(final int[] mainDiagonal, final int[] antiDiagonal) throws IllegalArgumentException {
-        N.checkArgument(mainDiagonal != null || antiDiagonal != null, "Both 'mainDiagonal' and 'antiDiagonal' can't be null");
+        N.checkArgument(mainDiagonal != null || antiDiagonal != null, "Both '{}' and '{}' cannot be null", cs.mainDiagonal, cs.antiDiagonal);
 
         final boolean hasMain = N.notEmpty(mainDiagonal);
         final boolean hasAnti = N.notEmpty(antiDiagonal);
@@ -3922,19 +3922,13 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
         final int[][] otherArray = other.a;
 
         if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-            final int[][] c = new int[rowCount][columnCount];
+            // The exact products' windowed scheduler, so that the rows allocated before an overflow is found stay within
+            // its window at any processor count. With the whole result allocated up front, a 1300 x 4096 int sum
+            // whose first cell overflowed ran out of a 40 MB heap in which the sequential path reported the overflow.
+            final int[][] c = new int[rowCount][];
 
-            Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                for (int i = fromRow; i < toRow; i++) {
-                    final int[] row = a[i];
-                    final int[] otherRow = otherArray[i];
-                    final int[] dstRow = c[i];
-
-                    for (int j = fromCol; j < toCol; j++) {
-                        dstRow[j] = Math.addExact(row[j], otherRow[j]);
-                    }
-                }
-            });
+            Matrices.matrixMultiplyExactInParallel(rowCount, columnCount, Integer.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol,
+                    toCol) -> addOrSubtractExactBlock(a, otherArray, false, c, columnCount, fromRow, toRow, fromCol, toCol));
 
             return wrapResult(c, columnCount);
         }
@@ -4141,19 +4135,12 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
         final int[][] otherArray = other.a;
 
         if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-            final int[][] c = new int[rowCount][columnCount];
+            // As in addExact: the exact products' windowed scheduler keeps the rows allocated before an overflow is found
+            // within its window at any processor count.
+            final int[][] c = new int[rowCount][];
 
-            Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                for (int i = fromRow; i < toRow; i++) {
-                    final int[] row = a[i];
-                    final int[] otherRow = otherArray[i];
-                    final int[] dstRow = c[i];
-
-                    for (int j = fromCol; j < toCol; j++) {
-                        dstRow[j] = Math.subtractExact(row[j], otherRow[j]);
-                    }
-                }
-            });
+            Matrices.matrixMultiplyExactInParallel(rowCount, columnCount, Integer.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol,
+                    toCol) -> addOrSubtractExactBlock(a, otherArray, true, c, columnCount, fromRow, toRow, fromCol, toCol));
 
             return wrapResult(c, columnCount);
         }
@@ -4182,6 +4169,24 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      * and bounded so the product needs no copy of the whole column.
      */
     private static final int MATRIX_VECTOR_CHUNK = 1 << 16;
+
+    /**
+     * The longest right-hand column that an exact matrix-vector product packs whole (4 MB of {@code int}s), so that it
+     * finishes every row in one pass, in row order, and the first overflow stops the work. Packed in chunks of
+     * {@link #MATRIX_VECTOR_CHUNK} entries, a row was finished only by the last chunk, after every row had gone through
+     * the first: a {@code 384 x 65537} product whose first row overflowed took 26-42 ms instead of 4-6. Products that
+     * succeed ran as fast with the whole column as with chunks. A longer column is packed in chunks after all, so that
+     * the copy stays bounded; see {@link #MATRIX_VECTOR_ROW_GROUP}.
+     */
+    private static final int MATRIX_VECTOR_EXACT_WHOLE_COLUMN = 1 << 20;
+
+    /**
+     * The most rows that an exact matrix-vector product whose column is longer than
+     * {@link #MATRIX_VECTOR_EXACT_WHOLE_COLUMN} carries through all of its chunks before finishing any: only the last
+     * chunk finishes a row. Groups start small and double up to this many, so an overflow is found after about twice the
+     * work up to its row at most, while the column is packed once per group and the running sums stay within 32 KB.
+     */
+    private static final int MATRIX_VECTOR_ROW_GROUP = 1 << 12;
 
     /**
      * Copies {@code length} entries of the single right-hand column, starting at row {@code from}, into {@code rhs}.
@@ -4859,8 +4864,9 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
         final boolean inParallel = Matrices.shouldRunMatrixMultiplyInParallel(this, resultColumnCount);
 
         if (overflowBound == PRODUCT_FITS_IN_LONG) {
-            final int[][] result = inParallel ? multiplyExactFromLongInParallel(a, other.a, rowCount, columnCount, resultColumnCount)
-                    : multiplyExactFromLongRows(a, other.a, rowCount, columnCount, resultColumnCount);
+            final int[][] result = resultColumnCount == 1 ? multiplyExactVectorFromLong(a, other.a, rowCount, columnCount, inParallel)
+                    : inParallel ? multiplyExactFromLongInParallel(a, other.a, rowCount, columnCount, resultColumnCount)
+                            : multiplyExactFromLongRows(a, other.a, rowCount, columnCount, resultColumnCount);
             return wrapResult(result, resultColumnCount);
         }
 
@@ -5008,6 +5014,130 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
         }
 
         return result;
+    }
+
+    /**
+     * Computes {@link #matrixMultiplyExact(IntMatrix)} for a single right-hand column when {@code long} accumulation is
+     * proven overflow-free. Like the matrix-vector path of {@link #matrixMultiply(IntMatrix)}, it packs the column, so
+     * every row computes a contiguous dot product instead of reading {@code rightRows[k][0]} on every inner step as the
+     * general kernels do (they ran a {@code 4096 x 4096} by {@code 4096 x 1} product about 2.5x slower sequentially and
+     * 1.9x slower in parallel). It packs the column whole up to {@link #MATRIX_VECTOR_EXACT_WHOLE_COLUMN} entries, and a
+     * longer one in chunks, which rows go through in groups with one running {@code long} sum per row of a group: see
+     * {@link #MATRIX_VECTOR_ROW_GROUP}. The last chunk finishes each row, which is allocated only once its cell is known to
+     * fit, so the first overflow stops the work. In parallel, blocks of rows go to
+     * {@link Matrices#matrixMultiplyExactInParallel}, which needs no scratch here, so no memory depends on the processor
+     * count.
+     *
+     * @param leftRows the left-hand rows
+     * @param rightRows the right-hand rows, each of length {@code 1}
+     * @param rowCount the number of left-hand rows; positive
+     * @param innerCount the shared inner dimension; positive
+     * @param inParallel whether to compute the rows of each chunk in parallel
+     * @return the exact product rows
+     * @throws ArithmeticException if a finished cell does not fit in an {@code int}
+     */
+    private static int[][] multiplyExactVectorFromLong(final int[][] leftRows, final int[][] rightRows, final int rowCount, final int innerCount,
+            final boolean inParallel) throws ArithmeticException {
+        final int[] rhs = new int[innerCount <= MATRIX_VECTOR_EXACT_WHOLE_COLUMN ? innerCount : MATRIX_VECTOR_CHUNK];
+        // A column packed whole finishes every row as it is computed, so all rows form one group.
+        final long[] sums = innerCount > rhs.length ? new long[Math.min(rowCount, MATRIX_VECTOR_ROW_GROUP)] : null;
+        final int[][] result = new int[rowCount][];
+        final java.util.concurrent.atomic.AtomicBoolean failed = inParallel ? new java.util.concurrent.atomic.AtomicBoolean() : null;
+        // In parallel, a group starts at four rows a processor, as many as the scheduler needs to keep every worker busy, so
+        // that the column's serial packing is not repeated for groups that leave workers idle.
+        int groupRows = inParallel ? (int) Math.min(MATRIX_VECTOR_ROW_GROUP, 4L * Runtime.getRuntime().availableProcessors()) : 1;
+
+        for (int groupStart = 0; groupStart < rowCount;) {
+            final int fromRow = groupStart;
+            final int toRow = sums == null ? rowCount : (int) Math.min(rowCount, (long) groupStart + groupRows);
+
+            if (sums != null) {
+                java.util.Arrays.fill(sums, 0, toRow - fromRow, 0L);
+            }
+
+            for (int k0 = 0; k0 < innerCount;) {
+                final int chunkStart = k0;
+                final int chunkLength = Math.min(rhs.length, innerCount - chunkStart);
+                final boolean lastChunk = chunkLength == innerCount - chunkStart;
+                packColumn(rightRows, chunkStart, rhs, chunkLength);
+
+                if (failed != null) {
+                    Matrices.matrixMultiplyExactInParallel(toRow - fromRow, 1, Integer.BYTES, chunkWidth -> null,
+                            (noScratch, fromIndex, toIndex, fromColumnIndex, toColumnIndex) -> multiplyExactVectorRows(leftRows, rhs, sums, fromRow, result,
+                                    fromRow + fromIndex, fromRow + toIndex, chunkStart, chunkLength, lastChunk, failed));
+                } else {
+                    multiplyExactVectorRows(leftRows, rhs, sums, fromRow, result, fromRow, toRow, chunkStart, chunkLength, lastChunk, null);
+                }
+
+                k0 += chunkLength;
+            }
+
+            groupStart = toRow;
+            groupRows = Math.min(2 * groupRows, MATRIX_VECTOR_ROW_GROUP);
+        }
+
+        return result;
+    }
+
+    /**
+     * Adds the dot products of rows {@code [fromRow, toRow)} with one packed chunk of the right-hand column to their
+     * running sums or, for the last chunk, finishes those rows. The 4-way split of each dot product cannot change a
+     * finished value that fits in a {@code long}, since two's-complement addition is associative.
+     *
+     * @param leftRows the left-hand rows
+     * @param rhs the packed chunk, holding right-hand rows {@code [chunkStart, chunkStart + chunkLength)}
+     * @param sums the running sums of the earlier chunks, one per row of the group, or {@code null} when the column is a
+     *        single chunk
+     * @param firstGroupRow the row whose running sum is {@code sums[0]}
+     * @param result the result rows, {@code null} until finished
+     * @param fromRow the first row, inclusive
+     * @param toRow the last row, exclusive
+     * @param chunkStart the inner index of {@code rhs[0]}
+     * @param chunkLength the number of packed entries
+     * @param lastChunk whether this chunk ends the inner dimension
+     * @param failed in parallel, set before an overflow is thrown and checked before each row; otherwise {@code null}
+     * @throws ArithmeticException if a finished cell does not fit in an {@code int}
+     */
+    private static void multiplyExactVectorRows(final int[][] leftRows, final int[] rhs, final long[] sums, final int firstGroupRow, final int[][] result,
+            final int fromRow, final int toRow, final int chunkStart, final int chunkLength, final boolean lastChunk,
+            final java.util.concurrent.atomic.AtomicBoolean failed) throws ArithmeticException {
+        final int unrolledLimit = chunkLength & ~3;
+
+        for (int i = fromRow; i < toRow && (failed == null || !failed.get()); i++) {
+            final int[] row = leftRows[i];
+            long sum0 = sums == null ? 0L : sums[i - firstGroupRow];
+            long sum1 = 0L;
+            long sum2 = 0L;
+            long sum3 = 0L;
+            int t = 0;
+
+            // 4-way unrolled widened dot product breaks the serial add dependency chain across four accumulators.
+            for (; t < unrolledLimit; t += 4) {
+                final int rowOffset = chunkStart + t;
+                sum0 += (long) row[rowOffset] * rhs[t];
+                sum1 += (long) row[rowOffset + 1] * rhs[t + 1];
+                sum2 += (long) row[rowOffset + 2] * rhs[t + 2];
+                sum3 += (long) row[rowOffset + 3] * rhs[t + 3];
+            }
+
+            long sum = (sum0 + sum1) + (sum2 + sum3);
+
+            for (; t < chunkLength; t++) {
+                sum += (long) row[chunkStart + t] * rhs[t];
+            }
+
+            if (!lastChunk) {
+                sums[i - firstGroupRow] = sum;
+            } else if ((int) sum == sum) {
+                result[i] = new int[] { (int) sum };
+            } else {
+                if (failed != null) {
+                    failed.set(true);
+                }
+
+                throw new ArithmeticException("integer overflow");
+            }
+        }
     }
 
     /**
@@ -5341,9 +5471,47 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
     }
 
     /**
-     * Returns row {@code i} of a parallel exact product's result for a task covering only part of the row,
-     * allocating it on first use. The bands of one row share it, so the first band to finish its checked cells
-     * allocates it under a lock; a task covering the whole row is its only writer and allocates it without one.
+     * Computes rows {@code [fromRowIndex, toRowIndex)} of a parallel {@link #addExact(IntMatrix)} or
+     * {@link #subtractExact(IntMatrix)} in columns {@code [fromColumnIndex, toColumnIndex)}, allocating each result row as
+     * the first block of it starts. It lives in a method of its own, as the exact products' row kernels do (written
+     * inside the scheduler's lambda, their loops were compiled about 2x slower).
+     *
+     * @param left the left-hand rows
+     * @param right the right-hand rows
+     * @param subtract whether to compute {@code left - right} rather than {@code left + right}
+     * @param result the result rows, {@code null} until allocated
+     * @param columnCount the number of columns
+     * @param fromRowIndex the first row, inclusive
+     * @param toRowIndex the last row, exclusive
+     * @param fromColumnIndex the first column, inclusive
+     * @param toColumnIndex the last column, exclusive
+     * @throws ArithmeticException if a sum or difference does not fit in an {@code int}
+     */
+    private static void addOrSubtractExactBlock(final int[][] left, final int[][] right, final boolean subtract, final int[][] result, final int columnCount,
+            final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex) throws ArithmeticException {
+        final boolean wholeRows = fromColumnIndex == 0 && toColumnIndex == columnCount;
+
+        for (int i = fromRowIndex; i < toRowIndex; i++) {
+            final int[] row = left[i];
+            final int[] otherRow = right[i];
+            final int[] dstRow = wholeRows ? (result[i] = new int[columnCount]) : sharedResultRow(result, i, columnCount);
+
+            if (subtract) {
+                for (int j = fromColumnIndex; j < toColumnIndex; j++) {
+                    dstRow[j] = Math.subtractExact(row[j], otherRow[j]);
+                }
+            } else {
+                for (int j = fromColumnIndex; j < toColumnIndex; j++) {
+                    dstRow[j] = Math.addExact(row[j], otherRow[j]);
+                }
+            }
+        }
+    }
+
+    /**
+     * Returns row {@code i} of the result of a parallel exact product, sum or difference for a task covering only part
+     * of the row, allocating it on first use. The bands of one row share it, so the first band to need it allocates it
+     * under a lock; a task covering the whole row is its only writer and allocates it without one.
      *
      * @param result the result rows, {@code null} until allocated
      * @param i the row index
@@ -6626,7 +6794,8 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      * Creates a static iterator of per-row streams so {@code IntMatrix.this} is not captured and
      * the backing row array can be cleared once traversal completes.
      *
-     * @param backingRows the matrix's backing rows, or {@code null} when {@code columnCount == 0}
+     * @param backingRows the matrix's backing rows; not {@code null} (a matrix without columns never gets here, so
+     *        {@code rows} is {@code null} only once the iterator is exhausted)
      * @param fromRowIndex the starting row index (inclusive)
      * @param toRowIndex the ending row index (exclusive)
      * @return an iterator yielding one {@link IntStream} per row in {@code [fromRowIndex, toRowIndex)}
@@ -6652,8 +6821,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final int idx = cursor++;
-                final IntStream result = rows == null ? IntStream.empty() : IntStream.of(rows[idx]);
+                final IntStream result = IntStream.of(rows[cursor++]);
 
                 if (cursor >= toRowIndex) {
                     rows = null;
@@ -6709,19 +6877,12 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
                 final List<IntStream> result = new ArrayList<>(len);
                 final int[][] backing = rows;
 
-                if (backing == null) {
-                    for (int k = 0; k < len; k++) {
-                        result.add(IntStream.empty());
-                    }
-                } else {
-                    for (int idx = cursor; idx < toRowIndex; idx++) {
-                        result.add(IntStream.of(backing[idx]));
-                    }
-
-                    rows = null;
+                for (int idx = cursor; idx < toRowIndex; idx++) {
+                    result.add(IntStream.of(backing[idx]));
                 }
 
                 cursor = toRowIndex;
+                rows = null;
                 return result;
             }
 
@@ -6731,21 +6892,15 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
                 final int len = toRowIndex - cursor;
                 final int[][] backing = rows;
                 final int start = cursor;
-                c = prepareStreamArray(c, len, IntStream.class, () -> backing == null ? IntStream.empty() : IntStream.of(backing[start]));
+                // The sample is drawn only when len > 0, so backing is not null.
+                c = prepareStreamArray(c, len, IntStream.class, () -> IntStream.of(backing[start]));
 
-                if (backing == null) {
-                    for (int k = 0; k < len; k++) {
-                        c[k] = (A) IntStream.empty();
-                        cursor++;
-                    }
-                } else {
-                    for (int k = 0; k < len; k++) {
-                        c[k] = (A) IntStream.of(backing[cursor]);
-                        cursor++;
-                    }
-
-                    rows = null;
+                for (int k = 0; k < len; k++) {
+                    c[k] = (A) IntStream.of(backing[cursor]);
+                    cursor++;
                 }
+
+                rows = null;
 
                 if (c.length > len) {
                     c[len] = null;
@@ -6840,7 +6995,8 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      * Creates a static iterator of per-column streams so {@code IntMatrix.this} is not captured and
      * the backing row array can be cleared once traversal completes.
      *
-     * @param backingRows the matrix's backing rows, or {@code null} when {@code rowCount == 0}
+     * @param backingRows the matrix's backing rows; not {@code null} (a matrix without rows never gets here, so
+     *        {@code rows} is {@code null} only once the iterator is exhausted)
      * @param rowCount the matrix's row count
      * @param fromColumnIndex the starting column index (inclusive)
      * @param toColumnIndex the ending column index (exclusive)
@@ -6868,8 +7024,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final int col = cursor++;
-                final IntStream result = rows == null ? IntStream.empty() : columnStream(rows, rowCount, col);
+                final IntStream result = columnStream(rows, rowCount, cursor++);
 
                 if (cursor >= toColumnIndex) {
                     rows = null;
@@ -6925,19 +7080,12 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
                 final List<IntStream> result = new ArrayList<>(len);
                 final int[][] backing = rows;
 
-                if (backing == null) {
-                    for (int k = 0; k < len; k++) {
-                        result.add(IntStream.empty());
-                    }
-                } else {
-                    for (int col = cursor; col < toColumnIndex; col++) {
-                        result.add(columnStream(backing, rowCount, col));
-                    }
-
-                    rows = null;
+                for (int col = cursor; col < toColumnIndex; col++) {
+                    result.add(columnStream(backing, rowCount, col));
                 }
 
                 cursor = toColumnIndex;
+                rows = null;
                 return result;
             }
 
@@ -6947,21 +7095,15 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
                 final int len = toColumnIndex - cursor;
                 final int[][] backing = rows;
                 final int start = cursor;
-                c = prepareStreamArray(c, len, IntStream.class, () -> backing == null ? IntStream.empty() : columnStream(backing, rowCount, start));
+                // The sample is drawn only when len > 0, so backing is not null.
+                c = prepareStreamArray(c, len, IntStream.class, () -> columnStream(backing, rowCount, start));
 
-                if (backing == null) {
-                    for (int k = 0; k < len; k++) {
-                        c[k] = (A) IntStream.empty();
-                        cursor++;
-                    }
-                } else {
-                    for (int k = 0; k < len; k++) {
-                        c[k] = (A) columnStream(backing, rowCount, cursor);
-                        cursor++;
-                    }
-
-                    rows = null;
+                for (int k = 0; k < len; k++) {
+                    c[k] = (A) columnStream(backing, rowCount, cursor);
+                    cursor++;
                 }
+
+                rows = null;
 
                 if (c.length > len) {
                     c[len] = null;
@@ -7071,8 +7213,8 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
 
     /**
      * Returns the length of the given row array.
-     * This is a hook called by {@link AbstractMatrix} during construction to determine the column
-     * count of each row when validating the rectangular shape of the backing array.
+     * This is a hook {@link AbstractMatrix} calls to measure a row: during construction, to validate the rectangular
+     * shape of the backing array, and when {@code copyFrom} checks whether a source row is one of this matrix's rows.
      *
      * @param row the row array to measure; may be {@code null}
      * @return the length of {@code row}, or {@code 0} if {@code row} is {@code null}

@@ -7067,7 +7067,13 @@ class LongMatrixTest extends MatrixTestSupport {
             CountingAppendable output = new CountingAppendable(false);
             LongMatrix.wrap(new long[][] { { 1, 2 }, { 3, 4 } }).appendTo(output);
             assertEquals("[1, 2]\n[3, 4]", output.toString());
-            assertTrue(output.appendCalls > 1);
+
+            // A rendering larger than one staged chunk reaches the sink in several appends, not built whole first.
+            LongMatrix large = LongMatrix.wrap(new long[300][300]);
+            CountingAppendable largeOutput = new CountingAppendable(false);
+            large.appendTo(largeOutput);
+            assertEquals(large.toMultilineString(), largeOutput.toString());
+            assertTrue(largeOutput.appendCalls > 1);
 
             assertThrows(UncheckedIOException.class, () -> LongMatrix.wrap(new long[][] { { 1 } }).appendTo(new CountingAppendable(true)));
         }

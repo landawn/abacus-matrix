@@ -35,6 +35,7 @@ import com.landawn.abacus.logging.LoggerFactory;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.ExceptionUtil;
 import com.landawn.abacus.util.IntList;
+import com.landawn.abacus.util.InternalUtil;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.stream.IntIteratorEx;
@@ -371,7 +372,10 @@ public final class Matrices {
         return shouldRunInParallel(m, saturatedMultiply(m.elementCount, resultColumnCount));
     }
 
-    /** The task count {@link #matrixMultiplyInParallel} aims for when a product has too few result rows to keep every core busy. */
+    /**
+     * The task count {@link #matrixMultiplyInParallel} aims for: a product with at least this many result rows runs as this many
+     * groups of rows, and one with fewer splits its rows into column bands toward it.
+     */
     static final int MATRIX_MULTIPLY_TARGET_TASK_COUNT = Math.max(64, 4 * Runtime.getRuntime().availableProcessors());
 
     /** The narrowest result-column band {@link #matrixMultiplyInParallel} hands out, in bytes: two cache lines. */
@@ -385,6 +389,13 @@ public final class Matrices {
     static final long MATRIX_MULTIPLY_EXACT_SCRATCH_BYTES = 8L << 20;
 
     /**
+     * The widest chunk an exact-product kernel accumulates at a time: as wide as ran as fast as whole rows. The sequential
+     * {@code ByteMatrix} and {@code ShortMatrix} exact products use chunks this wide, and
+     * {@link #MATRIX_MULTIPLY_EXACT_CHUNK_WIDTH} is at most this.
+     */
+    static final int MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH = 1 << 14;
+
+    /**
      * The most result columns a parallel exact-product kernel accumulates at a time. Each worker of
      * {@link #matrixMultiplyExactInParallel(int, int, int, IntFunction, ExactBandKernel)}, one per processor, makes scratch
      * for one chunk (at most 28 bytes a column) and reuses it for every band it computes, so the chunk is as wide as keeps
@@ -395,7 +406,7 @@ public final class Matrices {
      * 2,048 columns ran about 1.6x slower than whole rows, and chunks of 16,384 as fast.
      */
     static final int MATRIX_MULTIPLY_EXACT_CHUNK_WIDTH = (int) Math.max(1 << 10,
-            Math.min(1 << 14, MATRIX_MULTIPLY_EXACT_SCRATCH_BYTES / (28L * Runtime.getRuntime().availableProcessors())));
+            Math.min(MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH, MATRIX_MULTIPLY_EXACT_SCRATCH_BYTES / (28L * Runtime.getRuntime().availableProcessors())));
 
     /**
      * The most result cells in the rows that {@link #matrixMultiplyExactInParallel(int, int, int, IntFunction, ExactBandKernel)}
@@ -444,13 +455,15 @@ public final class Matrices {
     }
 
     /**
-     * Runs a matrix-product kernel in parallel over disjoint blocks of result cells, each block one
-     * result row or one column band of a result row. The inner dimension is never split, so no two
-     * tasks write the same cell, and a kernel that accumulates it in ascending order produces exactly
-     * the sequential i-k-j result, floating point included.
+     * Runs a matrix-product kernel in parallel over disjoint blocks of result cells, each block a group
+     * of consecutive full-width result rows or one column band of a result row. The inner dimension is
+     * never split, so no two tasks write the same cell, and a kernel that accumulates it in ascending
+     * order produces exactly the sequential i-k-j result, floating point included.
      *
-     * <p>A product with at least {@link #MATRIX_MULTIPLY_TARGET_TASK_COUNT} rows gets one full-width
-     * task per row. A product with fewer rows also splits each row into column bands until there are
+     * <p>A product with at least {@link #MATRIX_MULTIPLY_TARGET_TASK_COUNT} rows gets that many tasks,
+     * each a group of consecutive full-width rows (group sizes differ by at most one row): one task per
+     * row cost more than a narrow row's whole product, so a tall, narrow product ran several times slower
+     * than the sequential loop. A product with fewer rows also splits each row into column bands until there are
      * about that many tasks, so a {@code 1 x 100000} by {@code 100000 x 64} product still runs on
      * several cores. A band is never narrower than {@link #MATRIX_MULTIPLY_MIN_BAND_BYTES}, though:
      * every task rewrites its result cells once per inner index, and two tasks sharing a cache line of
@@ -491,7 +504,7 @@ public final class Matrices {
         final int minBandWidth = Math.max(1, MATRIX_MULTIPLY_MIN_BAND_BYTES / elementBytes);
         final int bandCount = rowCount >= MATRIX_MULTIPLY_TARGET_TASK_COUNT ? 1
                 : Math.max(1, Math.min((MATRIX_MULTIPLY_TARGET_TASK_COUNT - 1) / rowCount + 1, resultColumnCount / minBandWidth));
-        // Either bandCount is 1 (one task per row), or rowCount < the target and bandCount <= ceil(target / rowCount),
+        // Either bandCount is 1 (full-width rows), or rowCount < the target and bandCount <= ceil(target / rowCount),
         // so the product stays below twice the target: it cannot overflow.
         final int taskCount = rowCount * bandCount;
 
@@ -501,9 +514,14 @@ public final class Matrices {
         }
 
         if (bandCount == 1) {
-            // Fast path for single-band (full-width row) tasks: avoids per-task divisions and remainders.
+            // Groups of consecutive full-width rows whose sizes differ by at most one row. One task per row cost more than a
+            // narrow row's whole product: a 1000000 x 4 by 4 x 2 double product took about 3x the sequential loop's time.
+            final int groupCount = Math.min(rowCount, MATRIX_MULTIPLY_TARGET_TASK_COUNT);
             //noinspection resource
-            IntStream.range(0, rowCount).parallel().forEach(rowIndex -> kernel.multiply(rowIndex, rowIndex + 1, 0, resultColumnCount));
+            IntStream.range(0, groupCount)
+                    .parallel()
+                    .forEach(group -> kernel.multiply((int) ((long) group * rowCount / groupCount), (int) ((long) (group + 1) * rowCount / groupCount), 0,
+                            resultColumnCount));
             return;
         }
 
@@ -556,6 +574,9 @@ public final class Matrices {
      *
      * <p>The inner dimension is never split, so a kernel that accumulates it in ascending order produces exactly the
      * sequential result. An exception from the kernel or from {@code newScratch} stops every worker and is rethrown.</p>
+     *
+     * <p>The exact element-wise sums and differences run on it too, with no scratch: each block allocates its result rows
+     * as it starts, so the window bounds what an overflow leaves allocated in vain.</p>
      *
      * @param <S> the type of a worker's scratch
      * @param rowCount the number of result rows; must not be negative
@@ -1172,7 +1193,7 @@ public final class Matrices {
         }
 
         if (eleType == Object.class) {
-            if (rowCount == 0 || rowCount <= 8) {
+            if (rowCount <= 8) {
                 return (T[][]) new Object[rowCount][columnCount];
             }
 
@@ -1387,7 +1408,8 @@ public final class Matrices {
      * <ul>
      * <li>Sequential mode: stable row-major order (outer loop over rows).</li>
      * <li>Parallel mode (when parallel streams are available): the region is split into rectangular blocks
-     *     (groups of whole rows, or column bands of a row), as the instance {@code forEachIndices} methods do;
+     *     (groups of whole rows, column bands of a row, or two full-height column bands), as the instance
+     *     {@code forEachIndices} methods do;
      *     each block is visited in row-major order, and the encounter order across blocks is unspecified.
      *     If parallel streams are unavailable, execution falls back to row-major order.</li>
      * </ul>
@@ -1612,7 +1634,7 @@ public final class Matrices {
             @Override
             public T next() throws NoSuchElementException, RuntimeException {
                 if (!hasNext()) {
-                    throw new NoSuchElementException();
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
                 final Throwables.IntBiFunction<? extends T, ? extends Exception> activeMapper = fn;
@@ -1942,7 +1964,7 @@ public final class Matrices {
             @Override
             public int nextInt() throws NoSuchElementException, RuntimeException {
                 if (!hasNext()) {
-                    throw new NoSuchElementException();
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
                 final Throwables.IntBinaryOperator<? extends Exception> activeMapper = fn;
@@ -2801,25 +2823,6 @@ public final class Matrices {
         if (!hasCompatibleStackStorage(matrices)) {
             final int mergedDimension = checkStackDimensions(matrices, vertically);
 
-            boolean allGenericMatrices = true;
-            for (final M m : matrices) {
-                if (!(m instanceof Matrix<?>)) {
-                    allGenericMatrices = false;
-                    break;
-                }
-            }
-
-            if (allGenericMatrices) {
-                Class<?> mergedType = matrices[0].elementType;
-                for (int i = 1; i < matrices.length; i++) {
-                    mergedType = resolveCommonAssignableType(mergedType, matrices[i].elementType);
-                }
-
-                @SuppressWarnings("unchecked")
-                final M singlePassResult = (M) copyStackedMatrices(matrices, mergedDimension, (Class<Object>) mergedType, vertically);
-                return singlePassResult;
-            }
-
             // Raw or unchecked collections mixing distinct AbstractMatrix subclasses (e.g. IntMatrix and DoubleMatrix)
             // cannot be stacked; fail explicitly with IllegalArgumentException instead of synthetic-bridge ClassCastException.
             final Class<?> firstClass = matrices[0].getClass();
@@ -2830,13 +2833,16 @@ public final class Matrices {
                 }
             }
 
-            M result = matrices[0];
-
+            // Every matrix class is final, and inputs of one primitive matrix class always have compatible storage, so these
+            // are Matrix inputs whose element types differ.
+            Class<?> mergedType = matrices[0].elementType;
             for (int i = 1; i < matrices.length; i++) {
-                result = vertically ? result.stackVertically(matrices[i]) : result.stackHorizontally(matrices[i]);
+                mergedType = resolveCommonAssignableType(mergedType, matrices[i].elementType);
             }
 
-            return result;
+            @SuppressWarnings("unchecked")
+            final M singlePassResult = (M) copyStackedMatrices(matrices, mergedDimension, (Class<Object>) mergedType, vertically);
+            return singlePassResult;
         }
 
         return stackCompatibleStorage(matrices, vertically);
@@ -6830,13 +6836,17 @@ public final class Matrices {
      * // result[i][j] = zipFunction(zipFunction(m1[i][j], m2[i][j]), m3[i][j])...
      * }</pre>
      *
+     * <p>Within any single cell, matrices are folded sequentially in collection iteration order; distinct
+     * cells may be processed in parallel according to the current thread's {@link ParallelMode} setting
+     * ({@link #getParallelMode()}).</p>
+     *
      * <p>All matrices in the collection must have identical dimensions. Their element types need not
      * be identical; the result matrix uses a deterministically ranked common type assignable from every input
      * matrix's element type. This heuristic need not select the most specific possible type. Every input
      * contributes its declared element type, including an empty one.
      * The operation is optimized for single-element collections:</p>
      * <ul>
-     * <li>One matrix: Returns a copy of that matrix</li>
+     * <li>One matrix: Returns a copy of that matrix without invoking {@code zipFunction}</li>
      * <li>Two or more: Applies the operator sequentially per cell, accumulating results (left fold)</li>
      * </ul>
      *
@@ -7138,7 +7148,11 @@ public final class Matrices {
      * {@link #zip(Collection, Throwables.Function, boolean, Class)} with
      * {@code shareIntermediateArray = false}.</p>
      *
-     * <p>All matrices in the collection must have identical dimensions.</p>
+     * <p>All matrices in the collection must have identical dimensions. Execution is automatically
+     * parallelized according to the current thread's {@link ParallelMode} ({@link #getParallelMode()}).
+     * For empty matrices ({@code rowCount == 0} or {@code columnCount == 0}), {@code zipFunction} is
+     * never invoked; for a single non-empty matrix, {@code zipFunction} is invoked at each cell with
+     * a one-element array.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7196,6 +7210,13 @@ public final class Matrices {
      * {@link #zip(Collection, Throwables.Function, boolean, Class, Class)} with
      * {@code shareIntermediateArray = false}.</p>
      *
+     * <p>All matrices in {@code coll} must have identical dimensions. At each cell position {@code (i, j)},
+     * {@code zipFunction} receives a newly allocated array of exact runtime component type {@code inputElementType}
+     * (after primitive scalar normalization) populated in collection iteration order. Execution is automatically
+     * parallelized according to the current thread's {@link ParallelMode} ({@link #getParallelMode()}). For empty-shape
+     * matrices ({@code rowCount == 0} or {@code columnCount == 0}), {@code zipFunction} is never invoked; for a
+     * single non-empty matrix, {@code zipFunction} is invoked at each cell with a one-element array.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Matrix<Integer> m1 = Matrix.wrap(Integer.class, new Integer[][] {{1, 2}, {3, 4}});
@@ -7212,7 +7233,7 @@ public final class Matrices {
      * @param coll the collection of matrices to combine, must not be {@code null}, empty, or contain {@code null} elements
      * @param zipFunction the function that takes an array of values (one from each matrix) and returns a result of type R, must not be {@code null} and must be thread-safe if execution is parallelized
      * @param inputElementType the exact runtime component type of the callback array; primitive scalar types will be auto-wrapped, must not be {@code null}
-     *        or {@code void.class}
+     *        or {@code void.class}, and must be assignable from every non-empty input matrix's runtime element type
      * @param targetElementType the class of the result element type; primitive scalar types will be auto-wrapped, must not be {@code null}
      *        or {@code void.class}
      * @return a newly allocated {@link Matrix} of type R containing the combined values, never {@code null}; it has the same shape as the inputs,
@@ -7258,7 +7279,11 @@ public final class Matrices {
      * array as read-only: writing an element of an incompatible type into it would throw an
      * {@code ArrayStoreException}.</p>
      *
-     * <p>All matrices in the collection must have identical dimensions.</p>
+     * <p>All matrices in the collection must have identical dimensions. Execution is automatically
+     * parallelized according to the current thread's {@link ParallelMode} ({@link #getParallelMode()}).
+     * For empty matrices ({@code rowCount == 0} or {@code columnCount == 0}), {@code zipFunction} is
+     * never invoked; for a single non-empty matrix, {@code zipFunction} is invoked at each cell with
+     * a one-element array.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

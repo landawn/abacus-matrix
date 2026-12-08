@@ -82,7 +82,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * Exclusive upper bound for random value generation: the size of the unsigned 16-bit
      * {@code char} range ({@code Character.MAX_VALUE + 1}, i.e. {@code 65536}).
      */
-    static final int BOUND = Character.MAX_VALUE + 1;
+    private static final int BOUND = Character.MAX_VALUE + 1;
 
     /** The shared {@code 0 x 0} char matrix returned by {@link #empty()} and public empty-array factories. */
     private static final CharMatrix EMPTY_CHAR_MATRIX = new CharMatrix(new char[0][0]);
@@ -120,7 +120,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      *         different lengths (i.e. the array is not rectangular), or if two positions reference the same row array
      */
     public CharMatrix(final char[][] a) throws IllegalArgumentException {
-        super(N.checkArgNotNull(a, "Matrix array cannot be null"), char.class);
+        super(N.checkArgNotNull(a, cs.a), char.class);
     }
 
     /**
@@ -132,7 +132,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      *         if a row is {@code null} or its length differs from {@code columnCount}, or if two rows are the same array
      */
     CharMatrix(final char[][] a, final int columnCount) throws IllegalArgumentException {
-        super(N.checkArgNotNull(a, "Matrix array cannot be null"), char.class, columnCount);
+        super(N.checkArgNotNull(a, cs.a), char.class, columnCount);
     }
 
     /**
@@ -147,7 +147,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      *         from {@code columnCount}, or two rows are the same array
      */
     private CharMatrix(final char[][] a, final int columnCount, final boolean rowsAreKnownDistinct) throws IllegalArgumentException {
-        super(N.checkArgNotNull(a, "Matrix array cannot be null"), char.class, columnCount, rowsAreKnownDistinct);
+        super(N.checkArgNotNull(a, cs.a), char.class, columnCount, rowsAreKnownDistinct);
     }
 
     /**
@@ -209,7 +209,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      *         different lengths (i.e. the array is not rectangular), or if two positions reference the same row array
      */
     public static CharMatrix wrap(final char[]... a) throws IllegalArgumentException {
-        N.checkArgNotNull(a, "Matrix array cannot be null");
+        N.checkArgNotNull(a, cs.a);
         return a.length == 0 ? EMPTY_CHAR_MATRIX : new CharMatrix(a);
     }
 
@@ -243,7 +243,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * @see #copy()
      */
     public static CharMatrix copyOf(final char[]... a) throws IllegalArgumentException {
-        N.checkArgNotNull(a, "Matrix array cannot be null");
+        N.checkArgNotNull(a, cs.a);
 
         if (a.length == 0) {
             return EMPTY_CHAR_MATRIX;
@@ -364,6 +364,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * @return a new {@code CharMatrix} of dimensions {@code rowCount x columnCount} filled with random values,
      *         or the shared {@link #empty()} instance when both dimensions are zero
      * @throws IllegalArgumentException if {@code rowCount} or {@code columnCount} is negative
+     * @see #random(int, int, RandomGenerator)
+     * @see #randomRow(int)
      */
     public static CharMatrix random(final int rowCount, final int columnCount) throws IllegalArgumentException {
         N.checkArgument(rowCount >= 0, MSG_NEGATIVE_DIMENSION, cs.rowCount, rowCount);
@@ -690,7 +692,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * @see #ofAntiDiagonal(char[])
      */
     public static CharMatrix ofDiagonals(final char[] mainDiagonal, final char[] antiDiagonal) throws IllegalArgumentException {
-        N.checkArgument(mainDiagonal != null || antiDiagonal != null, "Both 'mainDiagonal' and 'antiDiagonal' can't be null");
+        N.checkArgument(mainDiagonal != null || antiDiagonal != null, "Both '{}' and '{}' cannot be null", cs.mainDiagonal, cs.antiDiagonal);
 
         final boolean hasMain = N.notEmpty(mainDiagonal);
         final boolean hasAnti = N.notEmpty(antiDiagonal);
@@ -733,6 +735,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * <p>This method performs the opposite operation of {@link #boxed()}, converting
      * from object-based {@code Character} values to primitive {@code char} values. This conversion
      * improves memory efficiency and performance when working with large matrices.</p>
+     *
+     * <p>The operation may be performed in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3644,7 +3648,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      */
     public IntMatrix addWidened(final CharMatrix other) throws IllegalArgumentException {
         N.checkArgNotNull(other, cs.other);
-        checkSameShape(other);
+        N.checkArgument(isSameShape(other), "Cannot add matrices with different shapes: this is {}x{} but other is {}x{}", rowCount, columnCount,
+                other.rowCount, other.columnCount);
 
         if (rowCount == 0 && columnCount == 0) {
             return IntMatrix.empty();
@@ -3711,7 +3716,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      */
     public CharMatrix addExact(final CharMatrix other) throws IllegalArgumentException, ArithmeticException {
         N.checkArgNotNull(other, cs.other);
-        checkSameShape(other);
+        N.checkArgument(isSameShape(other), "Cannot add matrices with different shapes: this is {}x{} but other is {}x{}", rowCount, columnCount,
+                other.rowCount, other.columnCount);
 
         if (isEmpty()) {
             return rowCount == 0 && columnCount == 0 ? EMPTY_CHAR_MATRIX : wrapResult(new char[rowCount][columnCount], columnCount);
@@ -3720,25 +3726,13 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         final char[][] otherArray = other.a;
 
         if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-            final char[][] c = new char[rowCount][columnCount];
+            // The exact products' windowed scheduler, so that the rows allocated before an overflow is found stay within
+            // its window at any processor count. With the whole result allocated up front, a 2600 x 4096 char sum
+            // whose first cell overflowed ran out of a 40 MB heap in which the sequential path reported the overflow.
+            final char[][] c = new char[rowCount][];
 
-            Matrices.forEachBlockInParallel(rowCount, columnCount, Character.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                for (int i = fromRow; i < toRow; i++) {
-                    final char[] row = a[i];
-                    final char[] otherRow = otherArray[i];
-                    final char[] dstRow = c[i];
-
-                    for (int j = fromCol; j < toCol; j++) {
-                        final int sum = row[j] + otherRow[j];
-
-                        if ((sum & ~0xFFFF) != 0) {
-                            throw new ArithmeticException("char overflow: " + (int) row[j] + " + " + (int) otherRow[j] + " = " + sum);
-                        }
-
-                        dstRow[j] = (char) sum;
-                    }
-                }
-            });
+            Matrices.matrixMultiplyExactInParallel(rowCount, columnCount, Character.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol,
+                    toCol) -> addOrSubtractExactBlock(a, otherArray, false, c, columnCount, fromRow, toRow, fromCol, toCol));
 
             return wrapResult(c, columnCount);
         }
@@ -3874,7 +3868,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      */
     public IntMatrix subtractWidened(final CharMatrix other) throws IllegalArgumentException {
         N.checkArgNotNull(other, cs.other);
-        checkSameShape(other);
+        N.checkArgument(isSameShape(other), "Cannot subtract matrices with different shapes: this is {}x{} but other is {}x{}", rowCount, columnCount,
+                other.rowCount, other.columnCount);
 
         if (rowCount == 0 && columnCount == 0) {
             return IntMatrix.empty();
@@ -3941,7 +3936,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      */
     public CharMatrix subtractExact(final CharMatrix other) throws IllegalArgumentException, ArithmeticException {
         N.checkArgNotNull(other, cs.other);
-        checkSameShape(other);
+        N.checkArgument(isSameShape(other), "Cannot subtract matrices with different shapes: this is {}x{} but other is {}x{}", rowCount, columnCount,
+                other.rowCount, other.columnCount);
 
         if (this == other || isEmpty()) {
             return rowCount == 0 && columnCount == 0 ? EMPTY_CHAR_MATRIX : wrapResult(new char[rowCount][columnCount], columnCount);
@@ -3950,25 +3946,12 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         final char[][] otherArray = other.a;
 
         if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-            final char[][] c = new char[rowCount][columnCount];
+            // As in addExact: the exact products' windowed scheduler keeps the rows allocated before an overflow is found
+            // within its window at any processor count.
+            final char[][] c = new char[rowCount][];
 
-            Matrices.forEachBlockInParallel(rowCount, columnCount, Character.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                for (int i = fromRow; i < toRow; i++) {
-                    final char[] row = a[i];
-                    final char[] otherRow = otherArray[i];
-                    final char[] dstRow = c[i];
-
-                    for (int j = fromCol; j < toCol; j++) {
-                        final int diff = row[j] - otherRow[j];
-
-                        if (diff < 0) {
-                            throw new ArithmeticException("char underflow: " + (int) row[j] + " - " + (int) otherRow[j] + " = " + diff);
-                        }
-
-                        dstRow[j] = (char) diff;
-                    }
-                }
-            });
+            Matrices.matrixMultiplyExactInParallel(rowCount, columnCount, Character.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol,
+                    toCol) -> addOrSubtractExactBlock(a, otherArray, true, c, columnCount, fromRow, toRow, fromCol, toCol));
 
             return wrapResult(c, columnCount);
         }
@@ -4014,9 +3997,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * {@code int} for the multiply-add and then casts the running sum back to {@code char}, so any
      * intermediate or final value outside {@code [0, 65535]} wraps modulo {@code 65536}. To retain the
      * exact 64-bit dot products without wrapping, use {@link #matrixMultiplyWidened(CharMatrix)} (a
-     * {@code long} dot product of {@code char} vectors never overflows, whereas {@code int} can overflow on
-     * a single product above {@code 46340}); to fail on overflow rather than silently wrapping, use
-     * {@link #matrixMultiplyExact(CharMatrix)}.</p>
+     * {@code long} dot product of {@code char} vectors never overflows, whereas an {@code int} one can
+     * overflow on a single product, for example {@code 46341 * 46341}); to fail on overflow rather than
+     * silently wrapping, use {@link #matrixMultiplyExact(CharMatrix)}.</p>
      *
      * <p>The operation may be performed in parallel for large matrices.</p>
      *
@@ -4068,18 +4051,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
                 multiplyBlock(otherArray, result, fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex, commonCount);
             });
         } else {
-            multiplyBlock(otherArray, result, 0, rowCount, columnCount, newColumnCount);
+            multiplyBlock(otherArray, result, 0, rowCount, 0, newColumnCount, columnCount);
         }
 
         return wrapResult(result, newColumnCount);
-    }
-
-    /**
-     * Multiplies rows {@code [fromRow, toRow)} across all {@code resultColumnCount} result columns.
-     */
-    private void multiplyBlock(final char[][] right, final char[][] result, final int fromRow, final int toRow, final int innerCount,
-            final int resultColumnCount) {
-        multiplyBlock(right, result, fromRow, toRow, 0, resultColumnCount, innerCount);
     }
 
     /**
@@ -4413,9 +4388,59 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns row {@code i} of a parallel exact product's result for a task covering only part of the row,
-     * allocating it on first use. The bands of one row share it, so the first band to finish its checked cells
-     * allocates it under a lock; a task covering the whole row is its only writer and allocates it without one.
+     * Computes rows {@code [fromRowIndex, toRowIndex)} of a parallel {@link #addExact(CharMatrix)} or
+     * {@link #subtractExact(CharMatrix)} in columns {@code [fromColumnIndex, toColumnIndex)}, allocating each result row as
+     * the first block of it starts. It lives in a method of its own, as the exact products' row kernels do (written
+     * inside the scheduler's lambda, their loops were compiled about 2x slower).
+     *
+     * @param left the left-hand rows
+     * @param right the right-hand rows
+     * @param subtract whether to compute {@code left - right} rather than {@code left + right}
+     * @param result the result rows, {@code null} until allocated
+     * @param columnCount the number of columns
+     * @param fromRowIndex the first row, inclusive
+     * @param toRowIndex the last row, exclusive
+     * @param fromColumnIndex the first column, inclusive
+     * @param toColumnIndex the last column, exclusive
+     * @throws ArithmeticException if a sum or difference does not fit in a {@code char}
+     */
+    private static void addOrSubtractExactBlock(final char[][] left, final char[][] right, final boolean subtract, final char[][] result, final int columnCount,
+            final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex) throws ArithmeticException {
+        final boolean wholeRows = fromColumnIndex == 0 && toColumnIndex == columnCount;
+
+        for (int i = fromRowIndex; i < toRowIndex; i++) {
+            final char[] row = left[i];
+            final char[] otherRow = right[i];
+            final char[] dstRow = wholeRows ? (result[i] = new char[columnCount]) : sharedResultRow(result, i, columnCount);
+
+            if (subtract) {
+                for (int j = fromColumnIndex; j < toColumnIndex; j++) {
+                    final int diff = row[j] - otherRow[j];
+
+                    if (diff < 0) {
+                        throw new ArithmeticException("char underflow: " + (int) row[j] + " - " + (int) otherRow[j] + " = " + diff);
+                    }
+
+                    dstRow[j] = (char) diff;
+                }
+            } else {
+                for (int j = fromColumnIndex; j < toColumnIndex; j++) {
+                    final int sum = row[j] + otherRow[j];
+
+                    if ((sum & ~0xFFFF) != 0) {
+                        throw new ArithmeticException("char overflow: " + (int) row[j] + " + " + (int) otherRow[j] + " = " + sum);
+                    }
+
+                    dstRow[j] = (char) sum;
+                }
+            }
+        }
+    }
+
+    /**
+     * Returns row {@code i} of the result of a parallel exact product, sum or difference for a task covering only part
+     * of the row, allocating it on first use. The bands of one row share it, so the first band to need it allocates it
+     * under a lock; a task covering the whole row is its only writer and allocates it without one.
      *
      * @param result the result rows, {@code null} until allocated
      * @param i the row index
@@ -4573,6 +4598,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * @see #toIntMatrix()
      * @see #toFloatMatrix()
      * @see #toDoubleMatrix()
+     * @see LongMatrix#from(char[][])
      */
     public LongMatrix toLongMatrix() {
         if (rowCount == 0 && columnCount == 0) {
@@ -4630,6 +4656,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * @see #toIntMatrix()
      * @see #toLongMatrix()
      * @see #toDoubleMatrix()
+     * @see FloatMatrix#from(char[][])
      */
     public FloatMatrix toFloatMatrix() {
         if (rowCount == 0 && columnCount == 0) {
@@ -6061,8 +6088,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
 
     /**
      * Returns the length of the given row array.
-     * This is a hook called by {@link AbstractMatrix} during construction to determine the column
-     * count of each row when validating the rectangular shape of the backing array.
+     * This is a hook {@link AbstractMatrix} calls to measure a row: during construction, to validate the rectangular
+     * shape of the backing array, and when {@code copyFrom} checks whether a source row is one of this matrix's rows.
      *
      * @param row the row array to measure; may be {@code null}
      * @return the length of {@code row}, or {@code 0} if {@code row} is {@code null}
@@ -6280,20 +6307,6 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         N.checkArgNotNull(value, cs.value);
 
         appendEscapedCharUnchecked(output, (Character) value);
-    }
-
-    /**
-     * Appends one UTF-16 code unit with quotes and escapes.
-     *
-     * @param output the non-null destination
-     * @param value the character to append
-     * @throws IllegalArgumentException if {@code output} is {@code null}
-     * @throws RuntimeException if {@code output} rejects an append operation
-     * @throws IOException if {@code output} fails while appending a quote, escape, or character
-     */
-    static void appendEscapedChar(final Appendable output, final char value) throws IllegalArgumentException, RuntimeException, IOException {
-        N.checkArgNotNull(output, cs.output);
-        appendEscapedCharUnchecked(output, value);
     }
 
     /**

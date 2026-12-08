@@ -150,7 +150,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     public Matrix(final T[][] a) throws IllegalArgumentException {
         // The element type is the outer array's runtime row component type, so arrayType.getComponentType() == elementType holds
         // by construction, the same invariant the explicit-type constructors enforce.
-        super(N.checkArgNotNull(a, "Matrix array cannot be null"), a.getClass().getComponentType().getComponentType());
+        super(N.checkArgNotNull(a, cs.a), a.getClass().getComponentType().getComponentType());
         arrayType = (Class<T[]>) this.a.getClass().getComponentType();
         this.elementType = (Class<T>) super.elementType;
     }
@@ -178,10 +178,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * @param elementType the exact runtime element type; primitive scalar classes are normalized to
      *        their wrapper classes
      * @param a the rectangular rows to wrap
-     * @throws IllegalArgumentException if {@code elementType} is {@code null} or {@code void.class}, if {@code a} is {@code null}, if the
-     *         runtime element type of {@code a} is not exactly {@code elementType} (after primitive scalar normalization), if any row is
-     *         {@code null} or its runtime component type is not exactly {@code elementType}, if rows have different lengths, or if two entries
-     *         are the same row array
+     * @throws IllegalArgumentException if {@code elementType} is {@code null} or {@code void.class}, if adding two array dimensions to
+     *         {@code elementType} would exceed the JVM limit of 255, if {@code a} is {@code null}, if the runtime element type of {@code a} is
+     *         not exactly {@code elementType} (after primitive scalar normalization), if any row is {@code null} or its runtime component type
+     *         is not exactly {@code elementType}, if rows have different lengths, or if two entries are the same row array
      */
     public Matrix(final Class<T> elementType, final T[][] a) throws IllegalArgumentException {
         // requireExactStorage normalizes elementType and returns a freshly allocated outer array whose
@@ -195,8 +195,8 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * @param validated the non-{@code null}, rectangular, identity-distinct outer array
      * @param exactStorageTrusted marker selecting this trusted constructor
      */
-    private Matrix(final T[][] validated, final boolean exactStorageTrusted) {
-        this(validated, null, validated.length == 0 ? 0 : validated[0].length, exactStorageTrusted);
+    private Matrix(final T[][] validated, @SuppressWarnings("unused") final boolean exactStorageTrusted) {
+        this(validated, null, validated.length == 0 ? 0 : validated[0].length);
     }
 
     /**
@@ -222,45 +222,31 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      *         {@code void.class} or does not match the runtime row component type of {@code a}
      */
     static <T> Matrix<T> newResult(final T[][] a, final Class<T> elementType, final int columnCount) throws IllegalArgumentException {
-        return new Matrix<>(a, elementType, columnCount, true);
+        return new Matrix<>(a, elementType, columnCount);
     }
 
     /**
-     * Constructs a matrix while retaining an explicit column count for zero-row storage.
+     * Constructs a matrix that adopts {@code a} without cloning it or re-validating its rows. Every caller passes a freshly
+     * allocated outer array of non-{@code null}, rectangular, identity-distinct rows. Its rows are either new rows of a
+     * result (see {@link #newResult(Object[][], Class, int)}), or, from {@link #Matrix(Class, Object[][])} and
+     * {@link #wrap(Class, Object[][])}, the caller's own rows, which {@link #requireExactStorage} validated in a new outer
+     * array and which this matrix then shares with the caller, as those document.
      *
-     * @param a the rectangular, identity-distinct backing rows
+     * @param a the freshly allocated outer array of backing rows
      * @param explicitElementType the element type, or {@code null} to infer it from {@code a}
-     * @param columnCount the logical column count
-     * @throws IllegalArgumentException if {@code a} is null, contains null or repeated rows, is not rectangular, or disagrees with {@code
-     *         columnCount}; if {@code columnCount} is negative; or if {@code explicitElementType} is {@code void.class} or does not match the
-     *         outer array's row component type
-     */
-    Matrix(final T[][] a, final Class<T> explicitElementType, final int columnCount) throws IllegalArgumentException {
-        this(a, explicitElementType, columnCount, false);
-    }
-
-    /**
-     * Constructs a matrix, optionally trusting caller-owned, non-{@code null}, rectangular, identity-distinct rows.
-     *
-     * @param a the backing rows; when {@code rowsAreKnownDistinct} is {@code true}, must be freshly allocated by this library with
-     *        non-{@code null}, rectangular, identity-distinct rows
-     * @param explicitElementType the element type, or {@code null} to infer it from {@code a}
-     * @param columnCount the logical column count
-     * @param rowsAreKnownDistinct {@code true} only when {@code a} and its rows are freshly allocated and guaranteed valid
-     * @throws IllegalArgumentException if {@code a} is {@code null}, {@code columnCount} is negative, {@code explicitElementType} is
-     *         {@code void.class} or does not match {@code a}'s row component type, or, when {@code rowsAreKnownDistinct} is {@code false},
-     *         if {@code a} contains {@code null} rows, non-rectangular rows, rows disagreeing with {@code columnCount}, or repeated row arrays
+     * @param columnCount the logical column count, matching every row
+     * @throws IllegalArgumentException if {@code a} is {@code null}, {@code columnCount} is negative, or {@code explicitElementType} is
+     *         {@code void.class} or does not match {@code a}'s row component type
      */
     @SuppressWarnings("unchecked")
-    private Matrix(final T[][] a, final Class<T> explicitElementType, final int columnCount, final boolean rowsAreKnownDistinct)
-            throws IllegalArgumentException {
+    private Matrix(final T[][] a, final Class<T> explicitElementType, final int columnCount) throws IllegalArgumentException {
         // Normalise here rather than at each call site: `int.class` has static type Class<Integer>, so
         // mapToObj(fn, int.class) compiles, and the backing array really holds Integers. Storing the
         // unwrapped type would make elementType disagree with arrayType and every method that allocates
         // a row from elementType would fail with ClassCastException deep inside copy()/transpose()/...
-        super(N.checkArgNotNull(a, "Matrix array cannot be null"),
+        super(N.checkArgNotNull(a, cs.a),
                 explicitElementType == null ? (Class<T>) a.getClass().getComponentType().getComponentType() : normalizeElementType(explicitElementType),
-                columnCount, rowsAreKnownDistinct);
+                columnCount, true);
         arrayType = (Class<T[]>) this.a.getClass().getComponentType();
         this.elementType = (Class<T>) super.elementType;
 
@@ -339,7 +325,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     private static <T> T[][] requireExactStorage(final Class<T> elementType, final T[][] rows, final boolean acceptErasedHolder)
             throws IllegalArgumentException {
         final Class<T> normalizedType = normalizeElementType(elementType);
-        N.checkArgNotNull(rows, "Matrix array cannot be null");
+        N.checkArgNotNull(rows, cs.a);
 
         final Class<?> actualElementType = rows.getClass().getComponentType().getComponentType();
         final boolean rehome = acceptErasedHolder && actualElementType != normalizedType && actualElementType.isAssignableFrom(normalizedType);
@@ -435,7 +421,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * Allocates {@code rowCount} independent rows of {@code columnCount} elements of this matrix's
      * {@code elementType}, for a result whose shape is not degenerate.
      *
-     * <p>{@code transpose}, the rotations and {@code reshapeAndPad} fill the rows right after this call.
+     * <p>{@code transpose}, {@code rotate90}, {@code rotate270} and {@code reshapeAndPad} fill the rows right after this call.
      * Allocating them here with {@code N.newArray} kept those fill loops as fast as before, while
      * {@link Matrices#newMatrixArray(int, int, Class)} made {@code transpose} of a {@code 2 x 500000}
      * matrix about 1.25x slower (and its multi-dimensional native call, before it allocated per row, 4-5x).</p>
@@ -628,8 +614,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      */
     @SafeVarargs
     public static <T> Matrix<T> wrap(final Class<T> elementType, final T[]... a) throws IllegalArgumentException {
-        final T[][] validated = requireExactStorage(elementType, a, true);
-        return new Matrix<>(validated, null, validated.length == 0 ? 0 : validated[0].length, true);
+        return new Matrix<>(requireExactStorage(elementType, a, true), true);
     }
 
     /**
@@ -674,7 +659,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     // the note above), so a generic caller should see the compiler's heap-pollution warning.
     @SuppressWarnings("unchecked")
     public static <T> Matrix<T> copyOf(final T[]... a) throws IllegalArgumentException {
-        N.checkArgNotNull(a, "Matrix array cannot be null");
+        N.checkArgNotNull(a, cs.a);
         final Class<T> runtimeElementType = (Class<T>) a.getClass().getComponentType().getComponentType();
         return copyOf(runtimeElementType, a);
     }
@@ -706,7 +691,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     @SuppressWarnings("unchecked")
     public static <T> Matrix<T> copyOf(final Class<T> elementType, final T[]... a) throws IllegalArgumentException, ArrayStoreException {
         final Class<T> normalizedType = normalizeElementType(elementType);
-        N.checkArgNotNull(a, "Matrix array cannot be null");
+        N.checkArgNotNull(a, cs.a);
 
         if (a.length == 0) {
             return newResult(Matrices.newMatrixArray(0, 0, normalizedType), null, 0);
@@ -935,38 +920,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      *             runtime element type explicit.
      */
     @Deprecated
-    @SuppressWarnings("null")
     public static <T> Matrix<T> ofDiagonals(final T[] mainDiagonal, final T[] antiDiagonal) throws IllegalArgumentException, SecurityException {
-        N.checkArgument(mainDiagonal != null || antiDiagonal != null, "Both 'mainDiagonal' and 'antiDiagonal' can't be null");
-
-        N.checkArgument(N.isEmpty(mainDiagonal) || N.isEmpty(antiDiagonal) || mainDiagonal.length == antiDiagonal.length,
-                "The lengths of 'mainDiagonal' and 'antiDiagonal' must be the same: mainDiagonal length={}, antiDiagonal length={}", N.len(mainDiagonal),
-                N.len(antiDiagonal));
-
-        final int len = N.max(N.len(mainDiagonal), N.len(antiDiagonal));
-        final Class<?> leftComponentClass = mainDiagonal == null ? null : mainDiagonal.getClass().getComponentType();
-        final Class<?> rightComponentClass = antiDiagonal == null ? null : antiDiagonal.getClass().getComponentType();
-
-        final Class<?> commonType = Matrices.resolveCommonAssignableType(leftComponentClass, rightComponentClass);
-
-        @SuppressWarnings("unchecked")
-        final T[][] result = Matrices.newMatrixArray(len, len, (Class<T>) commonType);
-
-        if (N.notEmpty(antiDiagonal)) {
-            for (int i = 0, j = len - 1; i < len; i++, j--) {
-                result[i][j] = antiDiagonal[i];
-            }
-        }
-
-        // Written after the anti-diagonal so that, for an odd-sized matrix, the main-diagonal value wins
-        // at the single cell the two diagonals share (the center).
-        if (N.notEmpty(mainDiagonal)) {
-            for (int i = 0; i < len; i++) {
-                result[i][i] = mainDiagonal[i]; // NOSONAR
-            }
-        }
-
-        return newResult(result, null, len);
+        // A null type token makes ofDiagonalsInternal infer the element type from the diagonals' runtime component types.
+        return ofDiagonalsInternal(null, mainDiagonal, antiDiagonal);
     }
 
     /**
@@ -1010,24 +966,31 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Builds a diagonal matrix after the caller has validated and normalized {@code normalizedType}.
+     * Builds a diagonal matrix after the caller has validated and normalized {@code normalizedType}, or infers the
+     * element type when {@code normalizedType} is {@code null}.
      *
      * @param <T> the element type
-     * @param normalizedType the validated, normalized runtime element type
+     * @param normalizedType the validated, normalized runtime element type, or {@code null} to use the common assignable type of the
+     *        supplied diagonals' runtime component types (which can then store every diagonal value)
      * @param mainDiagonal main-diagonal values, or {@code null} when {@code antiDiagonal} is supplied
      * @param antiDiagonal anti-diagonal values, or {@code null} when {@code mainDiagonal} is supplied
      * @return the new square matrix
      * @throws IllegalArgumentException if both diagonals are {@code null}, two non-empty diagonals have different lengths, or adding two array
-     *         dimensions to {@code normalizedType} would exceed the JVM limit of 255
+     *         dimensions to the element type would exceed the JVM limit of 255
+     * @throws SecurityException if a security manager denies access to type metadata while inferring the common runtime element type
      * @throws ArrayStoreException if a stored diagonal value is not assignable to {@code normalizedType}
      */
+    @SuppressWarnings("unchecked")
     private static <T> Matrix<T> ofDiagonalsInternal(final Class<T> normalizedType, final T[] mainDiagonal, final T[] antiDiagonal)
-            throws IllegalArgumentException, ArrayStoreException {
-        N.checkArgument(mainDiagonal != null || antiDiagonal != null, "Both 'mainDiagonal' and 'antiDiagonal' can't be null");
+            throws IllegalArgumentException, SecurityException, ArrayStoreException {
+        N.checkArgument(mainDiagonal != null || antiDiagonal != null, "Both '{}' and '{}' cannot be null", cs.mainDiagonal, cs.antiDiagonal);
         N.checkArgument(N.isEmpty(mainDiagonal) || N.isEmpty(antiDiagonal) || mainDiagonal.length == antiDiagonal.length,
                 "The lengths of 'mainDiagonal' and 'antiDiagonal' must be the same: mainDiagonal length={}, antiDiagonal length={}", N.len(mainDiagonal),
                 N.len(antiDiagonal));
 
+        final Class<T> elementType = normalizedType != null ? normalizedType
+                : (Class<T>) Matrices.resolveCommonAssignableType(mainDiagonal == null ? null : mainDiagonal.getClass().getComponentType(),
+                        antiDiagonal == null ? null : antiDiagonal.getClass().getComponentType());
         final boolean hasMain = N.notEmpty(mainDiagonal);
         final boolean hasAnti = N.notEmpty(antiDiagonal);
         final int len = N.max(N.len(mainDiagonal), N.len(antiDiagonal));
@@ -1035,7 +998,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
 
         // Fail fast before allocating the O(len^2) backing array when a diagonal array has a wider runtime
         // component type; skip the center cell of antiDiagonal when mainDiagonal takes precedence there.
-        if (hasAnti && !normalizedType.isAssignableFrom(antiDiagonal.getClass().getComponentType())) {
+        if (hasAnti && !elementType.isAssignableFrom(antiDiagonal.getClass().getComponentType())) {
             for (int i = 0; i < len; i++) {
                 if (i == overwrittenAntiCenter) {
                     continue;
@@ -1043,23 +1006,23 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
 
                 final T value = antiDiagonal[i];
 
-                if (value != null && !normalizedType.isInstance(value)) {
+                if (value != null && !elementType.isInstance(value)) {
                     throw new ArrayStoreException(value.getClass().getName());
                 }
             }
         }
 
-        if (hasMain && !normalizedType.isAssignableFrom(mainDiagonal.getClass().getComponentType())) {
+        if (hasMain && !elementType.isAssignableFrom(mainDiagonal.getClass().getComponentType())) {
             for (int i = 0; i < len; i++) {
                 final T value = mainDiagonal[i];
 
-                if (value != null && !normalizedType.isInstance(value)) {
+                if (value != null && !elementType.isInstance(value)) {
                     throw new ArrayStoreException(value.getClass().getName());
                 }
             }
         }
 
-        final T[][] result = Matrices.newMatrixArray(len, len, normalizedType);
+        final T[][] result = Matrices.newMatrixArray(len, len, elementType);
 
         if (hasAnti) {
             for (int i = 0, j = len - 1; i < len; i++, j--) {
@@ -1455,9 +1418,8 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      *
      * <p>This method modifies the matrix in-place.</p>
      *
-     * <p>If the supplied array is one of this matrix's live backing rows (for example a value returned
-     * by {@link #rowView(int)}), it is snapshotted first, so the values read are the ones in place when
-     * this method was called.</p>
+     * <p>The supplied array may be one of this matrix's live backing rows (for example a value returned
+     * by {@link #rowView(int)}); the values read are still the ones in place when this method was called.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4250,7 +4212,6 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * Matrix<Integer> reversible = Matrix.wrap(Integer.class, new Integer[][] {{1, 2}, {3, 4}});
      * reversible.mutateViaFlatArray(arr -> { for (int i = 0; i < arr.length / 2; i++) { Integer t = arr[i]; arr[i] = arr[arr.length - 1 - i]; arr[arr.length - 1 - i] = t; } });
      * reversible.rowCopy(0);   // returns [4, 3]
-     *
      * }</pre>
      *
      * @param <E> the type of exception that the operation may throw
@@ -6453,6 +6414,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     /**
      * Probes the first remaining element before allocating a resized destination array in {@code toArray(A[])}
      * so an incompatible target array fails immediately without a large throwaway allocation or element consumption.
+     *
+     * @param target the caller's non-{@code null} destination array, whose component type is checked
+     * @param elementType the matrix element type; every cell is an instance of it or {@code null}
+     * @param firstElement the first element that would be stored, possibly {@code null}
+     * @throws ArrayStoreException if {@code target} cannot hold every {@code elementType} value and {@code firstElement} is a non-{@code null}
+     *         value it cannot store
      */
     private static void checkDestinationElementAssignable(final Object[] target, final Class<?> elementType, final Object firstElement)
             throws ArrayStoreException {

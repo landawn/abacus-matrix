@@ -136,7 +136,7 @@ class ParallelMatrixMultiplyTest extends MatrixTestSupport {
                     { 7, 1000 }, { 64, 64 }, { 1, 100_000 }, { 63, 300 }, { 200, 7 } }) {
                 for (final int[] block : blocksOf(shape[0], shape[1], elementBytes)) {
                     final int width = block[3] - block[2];
-                    assertEquals(1, block[1] - block[0], "every block is a single result row");
+                    assertTrue(block[1] - block[0] == 1 || width == shape[1], "a block of several rows spans the full width");
                     assertTrue(width >= Math.min(minBandWidth, shape[1]), shape[0] + "x" + shape[1] + " band of " + width + " " + elementBytes + "-byte cells");
                 }
             }
@@ -157,9 +157,9 @@ class ParallelMatrixMultiplyTest extends MatrixTestSupport {
         assertEquals(8 * 4, blocksOf(8, 600, Byte.BYTES).size(), "600 bytes hold four 128-byte bands per row");
         assertEquals(2, blocksOf(2, 200, Byte.BYTES).size(), "200 bytes hold only one 128-byte band per row");
 
-        // Products with at least the target number of rows keep one full-width task per row.
+        // Products with at least the target number of rows get the target number of full-width row groups.
         assertEquals(target, blocksOf(target, 5, Double.BYTES).size());
-        assertEquals(target + 1, blocksOf(target + 1, 1000, Double.BYTES).size());
+        assertEquals(target, blocksOf(target + 1, 1000, Double.BYTES).size());
 
         // A single block runs on the calling thread instead of a one-task parallel stream.
         final Thread caller = Thread.currentThread();

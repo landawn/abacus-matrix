@@ -106,7 +106,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      *         different lengths (i.e. the array is not rectangular), or if two positions reference the same row array
      */
     public DoubleMatrix(final double[][] a) throws IllegalArgumentException {
-        super(N.checkArgNotNull(a, "Matrix array cannot be null"), double.class);
+        super(N.checkArgNotNull(a, cs.a), double.class);
     }
 
     /**
@@ -118,7 +118,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      *         is negative, a row's length differs from {@code columnCount}, or two positions share a row array
      */
     DoubleMatrix(final double[][] a, final int columnCount) throws IllegalArgumentException {
-        super(N.checkArgNotNull(a, "Matrix array cannot be null"), double.class, columnCount);
+        super(N.checkArgNotNull(a, cs.a), double.class, columnCount);
     }
 
     /**
@@ -136,7 +136,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      *         its length differs from {@code columnCount}, or two logical rows share the same array object
      */
     private DoubleMatrix(final double[][] a, final int columnCount, final boolean rowsAreKnownDistinct) throws IllegalArgumentException {
-        super(N.checkArgNotNull(a, "Matrix array cannot be null"), double.class, columnCount, rowsAreKnownDistinct);
+        super(N.checkArgNotNull(a, cs.a), double.class, columnCount, rowsAreKnownDistinct);
     }
 
     /**
@@ -206,7 +206,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      *         different lengths (i.e. the array is not rectangular), or if two positions reference the same row array
      */
     public static DoubleMatrix wrap(final double[]... a) throws IllegalArgumentException {
-        N.checkArgNotNull(a, "Matrix array cannot be null");
+        N.checkArgNotNull(a, cs.a);
         return a.length == 0 ? EMPTY_DOUBLE_MATRIX : new DoubleMatrix(a);
     }
 
@@ -240,7 +240,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * @see #copy()
      */
     public static DoubleMatrix copyOf(final double[]... a) throws IllegalArgumentException {
-        N.checkArgNotNull(a, "Matrix array cannot be null");
+        N.checkArgNotNull(a, cs.a);
 
         if (a.length == 0) {
             return EMPTY_DOUBLE_MATRIX;
@@ -295,6 +295,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
 
     /**
      * Creates a {@code DoubleMatrix} from a two-dimensional int array by converting int values to double.
+     * The widening conversion is exact: every {@code int} needs at most 31 significant bits, which fit
+     * in a {@code double}'s 53-bit significand, so no precision is lost (unlike {@link #from(long[][])}).
      *
      * <p>All rows must have the same length as the first row (rectangular array required).</p>
      *
@@ -303,6 +305,11 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix matrix = DoubleMatrix.from(new int[][] {{1, 2}, {3, 4}});
      * matrix.get(0, 1);            // returns 2.0
      * matrix.get(1, 0);            // returns 3.0
+     *
+     * // Exact even at the int extremes:
+     * DoubleMatrix extremes = DoubleMatrix.from(new int[][] {{Integer.MAX_VALUE, Integer.MIN_VALUE}});
+     * extremes.get(0, 0);          // returns 2.147483647E9
+     * extremes.get(0, 1);          // returns -2.147483648E9
      *
      * DoubleMatrix.from((int[][]) null); // throws IllegalArgumentException
      *
@@ -315,7 +322,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * @see IntMatrix#toDoubleMatrix()
      */
     public static DoubleMatrix from(final int[]... a) throws IllegalArgumentException {
-        N.checkArgNotNull(a, "Matrix array cannot be null");
+        N.checkArgNotNull(a, cs.a);
 
         if (a.length == 0) {
             return EMPTY_DOUBLE_MATRIX;
@@ -437,7 +444,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * @see LongMatrix#toDoubleMatrix()
      */
     public static DoubleMatrix from(final long[]... a) throws IllegalArgumentException {
-        N.checkArgNotNull(a, "Matrix array cannot be null");
+        N.checkArgNotNull(a, cs.a);
 
         if (a.length == 0) {
             return EMPTY_DOUBLE_MATRIX;
@@ -557,7 +564,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * @see FloatMatrix#toDoubleMatrix()
      */
     public static DoubleMatrix from(final float[]... a) throws IllegalArgumentException {
-        N.checkArgNotNull(a, "Matrix array cannot be null");
+        N.checkArgNotNull(a, cs.a);
 
         if (a.length == 0) {
             return EMPTY_DOUBLE_MATRIX;
@@ -887,7 +894,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * @see #ofAntiDiagonal(double[])
      */
     public static DoubleMatrix ofDiagonals(final double[] mainDiagonal, final double[] antiDiagonal) throws IllegalArgumentException {
-        N.checkArgument(mainDiagonal != null || antiDiagonal != null, "Both 'mainDiagonal' and 'antiDiagonal' can't be null");
+        N.checkArgument(mainDiagonal != null || antiDiagonal != null, "Both '{}' and '{}' cannot be null", cs.mainDiagonal, cs.antiDiagonal);
 
         N.checkArgument(N.isEmpty(mainDiagonal) || N.isEmpty(antiDiagonal) || mainDiagonal.length == antiDiagonal.length,
                 "The lengths of 'mainDiagonal' and 'antiDiagonal' must be the same: mainDiagonal length={}, antiDiagonal length={}", N.len(mainDiagonal),
@@ -927,6 +934,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * Converts a boxed {@code Matrix<Double>} to a primitive {@code DoubleMatrix}. This conversion
      * improves memory efficiency and performance when working with large matrices.
      * {@code null} elements in the input matrix are converted to {@code 0.0}.
+     *
+     * <p>The operation may be performed in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4104,9 +4113,11 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
         // terms would drop NaN propagation.
         // Deliberately NOT column-tiled: tiling the j loop breaks the contiguous streaming read of
         // right[k] and measured ~2x slower for results wider than the tile (e.g. 8x2048 * 2048x8192).
+        // The unroll covers rows of up to 4096 doubles (four 32 KB output rows): widening it from 2048 measured
+        // 2.1-2.7x faster on 32x512x2560, 64x1024x3000 and 256x256x4096 products (sequential, order-balanced runs).
         int i = fromRowIndex;
 
-        if (colCount <= 2048) {
+        if (colCount <= 4096) {
             final int unrollLimit = toRowIndex - 3;
 
             for (; i < unrollLimit; i += 4) {
@@ -5691,8 +5702,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
 
     /**
      * Returns the length of the given row array.
-     * This is a hook called by {@link AbstractMatrix} during construction to determine the column
-     * count of each row when validating the rectangular shape of the backing array.
+     * This is a hook {@link AbstractMatrix} calls to measure a row: during construction, to validate the rectangular
+     * shape of the backing array, and when {@code copyFrom} checks whether a source row is one of this matrix's rows.
      *
      * @param row the row array to measure; may be {@code null}
      * @return the length of {@code row}, or {@code 0} if {@code row} is {@code null}
@@ -5857,7 +5868,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
 
     /**
      * Returns a hash code value for this matrix.
-     * The hash code is computed from the deep contents of the internal two-dimensional array. A matrix
+     * The hash code is computed from the deep contents of the internal two-dimensional array using
+     * {@link Double#doubleToLongBits(double)} semantics (the same rule used by
+     * {@link java.util.Arrays#hashCode(double[])}), so all {@code NaN} bit patterns hash identically
+     * while {@code +0.0} and {@code -0.0} hash differently, matching {@link #equals(Object)}. A matrix
      * with no rows but some columns has no contents to hash, so its column count participates instead, keeping
      * {@code 0 x 3} and {@code 0 x 5} -- which {@code equals} distinguishes -- apart.
      * Matrices with the same dimensions and element values will have equal hash codes,

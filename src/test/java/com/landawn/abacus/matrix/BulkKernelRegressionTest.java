@@ -285,8 +285,14 @@ class BulkKernelRegressionTest extends MatrixTestSupport {
         }
     }
 
+    private static String joined(final List<String> tokens) {
+        final StringBuilder sb = new StringBuilder();
+        tokens.forEach(token -> sb.append(token, 2, token.length()));
+        return sb.toString();
+    }
+
     @Test
-    void charAndObjectRowsRenderWithTheSameAppendCallsAsTheElementByElementPath() throws IOException {
+    void charAndObjectRowsRenderLikeTheElementByElementPath() throws IOException {
         final char[][] everyCodeUnit = new char[256][256];
 
         for (int c = 0; c <= Character.MAX_VALUE; c++) {
@@ -313,6 +319,19 @@ class BulkKernelRegressionTest extends MatrixTestSupport {
 
             final RecordingAppendable expected = new RecordingAppendable(-1);
             appendElementByElement(matrix, expected, cells);
+
+            if (matrix instanceof CharMatrix && matrix.rowCount() > 0) {
+                // Primitive rows reach an Appendable other than a StringBuilder in staged chunks (a single append for a
+                // rendering this small), so the text and the wrapped failure are compared rather than the call sequence.
+                final RecordingAppendable actual = new RecordingAppendable(-1);
+                matrix.appendTo(actual);
+                assertEquals(joined(expected.tokens), joined(actual.tokens));
+                assertEquals(1, actual.tokens.size());
+
+                final UncheckedIOException failure = assertThrows(UncheckedIOException.class, () -> matrix.appendTo(new RecordingAppendable(0)));
+                assertEquals("append 0", failure.getCause().getMessage());
+                continue;
+            }
 
             for (int failAfter = -1; failAfter <= expected.tokens.size(); failAfter++) {
                 final RecordingAppendable actual = new RecordingAppendable(failAfter);

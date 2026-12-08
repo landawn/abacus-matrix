@@ -1099,9 +1099,9 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
         final ByteMatrix bWideProd = bWideL.matrixMultiplyExact(bWideR);
         assertEquals((byte) 2, bWideProd.get(0, 49_999));
 
-        // ByteMatrix worst case around MAX_EXACT_INT_DOT_LENGTH (131,071 terms of (-128) * (-128) = 16,384 still fit in an int;
-        // one more term needs the long accumulator). Widened results are exact on both sides of the boundary; Exact rejects
-        // them, and accepts a cancelling dot product of the same length.
+        // ByteMatrix worst case around 131,071 terms, where a former int accumulator ran out (131,071 terms of (-128) * (-128) = 16,384
+        // still fit in an int; one more did not). Every dot product now accumulates in a long. Widened results are exact on both sides
+        // of that boundary; Exact rejects them, and accepts a cancelling dot product of the same length.
         for (final int k : new int[] { 131_071, 131_072 }) {
             final byte[][] minLeft = new byte[1][k];
             final byte[][] minRight = new byte[k][1];
@@ -1442,8 +1442,8 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
             assertEquals(Double.doubleToLongBits(ref), Double.doubleToLongBits(dVecProd.get(i, 0)), "double vec " + i);
         }
 
-        // Past 4096 float / 2048 double result columns the four-row unroll falls back to the plain row loop; 5 rows also leave
-        // an unroll remainder on the narrower side of each boundary.
+        // Past 4096 result columns (float and double) the four-row unroll falls back to the plain row loop; 5 rows also leave
+        // an unroll remainder on the narrower side of each boundary. Doubles also keep the former 2048-column boundary.
         final Random fr = new Random(29);
         for (final int width : new int[] { 4096, 4097 }) {
             final float[][] l = new float[5][3];
@@ -1469,7 +1469,7 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
                 }
             }
         }
-        for (final int width : new int[] { 2048, 2049 }) {
+        for (final int width : new int[] { 2048, 2049, 4096, 4097 }) {
             final double[][] l = new double[5][3];
             final double[][] r = new double[3][width];
             for (final double[] row : l) {

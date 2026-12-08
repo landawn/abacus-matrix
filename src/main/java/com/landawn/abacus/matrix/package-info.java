@@ -31,7 +31,9 @@
  * traversal. Every primitive specialization supports boxing via {@code boxed()} and unboxing via static
  * {@code unbox(Matrix)}. The non-boolean primitive types also
  * support element-wise addition and subtraction, matrix multiplication, and numeric conversion.
- * {@link com.landawn.abacus.matrix.BooleanMatrix} provides boolean operations and reductions.</p>
+ * {@link com.landawn.abacus.matrix.BooleanMatrix} provides boolean operations and reductions instead, and
+ * converts to an {@link com.landawn.abacus.matrix.IntMatrix} of {@code 0} and {@code 1} values through
+ * {@code toIntMatrix()}.</p>
  *
  * <h2>Shape and indexing</h2>
  *
@@ -56,7 +58,8 @@
  * {@link com.landawn.abacus.matrix.Matrices#newMatrixArray(int, int, Class)} or from
  * {@link com.landawn.abacus.matrix.AbstractMatrix#unsafeBackingArray()} must be paired with the column
  * count by the caller; the {@code wrap(...)} and {@code copyOf(...)} factories, which take no explicit
- * column count, therefore report {@code 0 x 0} for a zero-row input.</p>
+ * column count, therefore report {@code 0 x 0} for a zero-row input. A {@code 0 x N} reference matrix is
+ * created with {@link com.landawn.abacus.matrix.Matrix#empty(Class, int)}.</p>
  *
  * <h2>Storage ownership and mutation</h2>
  *
@@ -82,9 +85,10 @@
  * <p>A caller-supplied array may still contain one of a matrix's live rows -- {@code m.setColumn(0, m.rowView(1))}
  * is legal for a square matrix -- so the writers that need it snapshot such a source before writing.</p>
  *
- * <p>{@link com.landawn.abacus.matrix.AbstractMatrix#unsafeBackingArray()} and methods whose names end
- * in {@code View}, such as {@link com.landawn.abacus.matrix.AbstractMatrix#rowView(int)}, expose live
- * storage. Methods whose names end in {@code Copy}, together with
+ * <p>Methods whose names end in {@code View}, such as {@link com.landawn.abacus.matrix.AbstractMatrix#rowView(int)},
+ * expose live element storage, as do the rows of the new outer array returned by
+ * {@link com.landawn.abacus.matrix.AbstractMatrix#unsafeBackingArray()}; replacing an entry of that outer array
+ * does not affect the matrix. Methods whose names end in {@code Copy}, together with
  * {@link com.landawn.abacus.matrix.AbstractMatrix#flatten()}, return independent containers.</p>
  *
  * <p>On a matrix instance, methods named {@code set*}, {@code update*}, {@code fill}, {@code replaceIf},
@@ -94,7 +98,20 @@
  * receiver unchanged and return a separate matrix instead, except that a {@code 0 x 0} primitive result is
  * the shared empty instance of the returned matrix type. Matrix instances are mutable and are not thread-safe.</p>
  *
- * <h2>Null handling</h2>
+ * <h2>Exceptions and null handling</h2>
+ *
+ * <p>Argument validation follows one convention throughout the package. An invalid argument value, such as a
+ * negative size or count, a zero {@code step}, mismatched shapes, a result dimension beyond
+ * {@code Integer.MAX_VALUE}, a non-rectangular array, or a row-sharing array given to a constructor or a
+ * {@code wrap(...)} factory (a {@code copyOf(...)} factory copies each row instead), is rejected with
+ * {@code IllegalArgumentException}. A row index, column index, or index range outside the matrix is rejected with
+ * {@code IndexOutOfBoundsException}; the element accessors {@code get} and {@code set}, by index or by
+ * {@code Point}, leave bounds checking to the array access and throw its subclass
+ * {@code ArrayIndexOutOfBoundsException}. An operation that gathers every element into one Java array or list,
+ * such as {@code flatten()} or {@code mutateViaFlatArray(...)}, throws {@code IllegalStateException} when there are
+ * more than {@code Integer.MAX_VALUE} elements. The {@code *Exact} arithmetic methods throw {@code ArithmeticException}
+ * on overflow, a {@link com.landawn.abacus.matrix.Matrix} write throws {@code ArrayStoreException} for a value its
+ * row storage cannot hold, and an exhausted iterator throws {@code NoSuchElementException}.</p>
  *
  * <p>The public matrix operations reject a {@code null} argument they do not accept with {@code IllegalArgumentException}
  * rather than {@code NullPointerException}. The same applies to a {@code null} element of an array or collection
@@ -130,11 +147,17 @@
  * visit elements in the order documented by the method. An operation may instead execute in parallel
  * according to the current thread's {@link com.landawn.abacus.matrix.ParallelMode}, runtime support,
  * and the amount of work involved. In that case, callback invocation order is unspecified and the
- * callback must be thread-safe.</p>
+ * callback must be thread-safe. Every thread starts in {@link com.landawn.abacus.matrix.ParallelMode#FORCE_OFF},
+ * so these operations run sequentially until the caller opts in to
+ * {@link com.landawn.abacus.matrix.ParallelMode#AUTO} or {@link com.landawn.abacus.matrix.ParallelMode#FORCE_ON}.
+ * The {@link com.landawn.abacus.matrix.Matrices} index helpers that take an explicit {@code inParallel} argument
+ * follow that argument instead of the thread's mode.</p>
  *
  * <p>Use {@link com.landawn.abacus.matrix.Matrices#setParallelMode(ParallelMode)} to configure the
  * current thread, or
  * {@link com.landawn.abacus.matrix.Matrices#runWithParallelMode(ParallelMode, com.landawn.abacus.util.Throwables.Runnable)}
+ * and its value-returning counterpart
+ * {@link com.landawn.abacus.matrix.Matrices#callWithParallelMode(ParallelMode, com.landawn.abacus.util.Throwables.Supplier)}
  * to apply a mode for the duration of an action and restore the previous mode afterward.</p>
  *
  * <h2>Example</h2>
@@ -145,12 +168,12 @@
  *     { 4, 5, 6 }
  * };
  *
- * IntMatrix wrapped = IntMatrix.wrap(source);      // shares source's row arrays
+ * IntMatrix wrapped = IntMatrix.wrap(source);    // shares source's row arrays
  * IntMatrix owned = IntMatrix.copyOf(source);    // owns its row arrays
  * source[0][0] = 10;
  *
- * wrapped.get(0, 0); // 10
- * owned.get(0, 0);   // 1
+ * wrapped.get(0, 0);                             // returns 10
+ * owned.get(0, 0);                               // returns 1
  *
  * IntMatrix right = IntMatrix.wrap(new int[][] {
  *     { 7, 8 },
@@ -158,6 +181,7 @@
  *     { 11, 12 }
  * });
  * IntMatrix product = owned.matrixMultiply(right);
+ * // product is [[58, 64], [139, 154]]
  * }</pre>
  *
  * @see com.landawn.abacus.matrix.AbstractMatrix

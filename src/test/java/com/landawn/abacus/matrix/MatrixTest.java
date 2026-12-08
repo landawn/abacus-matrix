@@ -8287,7 +8287,8 @@ class MatrixTest extends MatrixTestSupport {
         @Test
         @SuppressWarnings({ "rawtypes", "unchecked" })
         public void testStorabilityAndStackElementTypeChecksKeepTheirMessages() {
-            final IllegalArgumentException storability = assertThrows(IllegalArgumentException.class, () -> new Matrix(new String[0][], Integer.class, 0));
+            final IllegalArgumentException storability = assertThrows(IllegalArgumentException.class,
+                    () -> Matrix.newResult(new String[0][], (Class) Integer.class, 0));
             assertEquals("Element type java.lang.Integer is not storable in backing rows of type java.lang.String[]", storability.getMessage());
 
             final Matrix numbers = Matrix.wrap(Number.class, new Number[][] { { 1 } });
