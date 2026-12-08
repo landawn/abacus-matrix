@@ -665,6 +665,9 @@ public final class Matrices {
         /** Takes and computes blocks until none is left or a worker has failed. */
         void work() {
             S scratch = null;
+            // A flag rather than a null check: newScratch may return null for a kernel that needs none, and it is still made
+            // only once per worker.
+            boolean scratchMade = false;
 
             while (!stopped) {
                 final long unit = nextUnit.getAndIncrement();
@@ -683,8 +686,9 @@ public final class Matrices {
                         return;
                     }
 
-                    if (scratch == null) {
+                    if (!scratchMade) {
                         scratch = newScratch.apply(chunkWidth);
+                        scratchMade = true;
                     }
 
                     final int fromRowIndex = (int) ((long) rowBlock * blockRows);

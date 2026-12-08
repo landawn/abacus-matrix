@@ -19,22 +19,20 @@ import com.landawn.abacus.util.stream.Stream;
 
 /**
  * Review pass 31 tests for {@link IntMatrix}: the packed matrix-vector path of
- * {@link IntMatrix#matrixMultiplyExact(IntMatrix)} (values, cancellation of partial sums outside the int range, and
- * overflow reporting, sequential and parallel, for columns packed whole and for longer ones packed in chunks), and the
- * per-row and per-column stream iterators after their dead {@code null}-backing branches were removed.
+ * {@link IntMatrix#matrixMultiplyExact(IntMatrix)} (values, cancellation across packed chunks of partial sums outside the
+ * int range, overflow reporting, and the bounded column copy, sequential and parallel, including columns of several
+ * chunks that rows go through in groups), and the per-row and per-column stream iterators after their dead
+ * {@code null}-backing branches were removed.
  */
 class IntMatrixReviewPass31Test extends MatrixTestSupport {
 
     private static final ParallelMode[] MODES = { ParallelMode.FORCE_OFF, ParallelMode.FORCE_ON };
 
-    /** The chunk length IntMatrix packs a right-hand column in when the column is too long to pack whole. */
-    private static final int CHUNK = 1 << 16;
-
     /**
-     * The longest right-hand column the exact matrix-vector product packs whole; a longer one goes in {@link #CHUNK}-entry
-     * chunks, which rows go through in groups.
+     * The chunk length IntMatrix packs a right-hand column in; inner dimensions around it cross a chunk boundary, and a
+     * column of several chunks is gone through by rows in groups (sequentially of 1, 2, 4, ... rows).
      */
-    private static final int WHOLE_COLUMN = 1 << 20;
+    private static final int CHUNK = 1 << 16;
 
     @SuppressWarnings("unchecked")
     private static <T> T under(final ParallelMode mode, final Supplier<T> supplier) {
@@ -100,19 +98,28 @@ class IntMatrixReviewPass31Test extends MatrixTestSupport {
 
     @Test
     public void exactMatrixVectorProductKeepsPartialSumsOutsideIntRangeThatCancelAcrossChunks() {
-        // The first half of each dot product sums to 65536 * 2.5e9 (far outside int), the second cancels it exactly.
+        // Rows 0, 2, 3, 5 and 6: the first packed chunk sums to +-65536 * 2.5e9 (far outside int) and the second cancels it
+        // exactly. Rows 1 and 4 alternate, finishing at 50_000. Sequentially the seven rows go through both chunks in groups
+        // of 1, 2 and 4 rows, so every group carries a running sum outside int from one chunk to the next.
+        final int rowCount = 7;
         final int innerCount = 2 * CHUNK;
-        final int[][] left = new int[3][innerCount];
+        final int[][] left = new int[rowCount][innerCount];
         final int[][] right = new int[innerCount][1];
 
         for (int k = 0; k < innerCount; k++) {
             right[k][0] = 50_000;
-            left[0][k] = k < CHUNK ? 50_000 : -50_000;
-            left[1][k] = k % 2 == 0 ? 50_000 : -50_000;
-            left[2][k] = k < CHUNK ? -50_000 : 50_000;
+
+            for (int i = 0; i < rowCount; i++) {
+                left[i][k] = switch (i % 3) {
+                    case 0 -> k < CHUNK ? 50_000 : -50_000;
+                    case 1 -> k % 2 == 0 ? 50_000 : -50_000;
+                    default -> k < CHUNK ? -50_000 : 50_000;
+                };
+            }
         }
 
-        left[1][0] = 50_001; // row 1 finishes at 50_000, inside int
+        left[1][0] = 50_001; // rows 1 and 4 finish at 50_000, inside int
+        left[4][0] = 50_001;
 
         final IntMatrix a = IntMatrix.wrap(left);
         final IntMatrix b = IntMatrix.wrap(right);
@@ -120,7 +127,37 @@ class IntMatrixReviewPass31Test extends MatrixTestSupport {
         for (final ParallelMode mode : MODES) {
             final IntMatrix product = under(mode, () -> a.matrixMultiplyExact(b));
 
-            assertArrayEquals(new int[] { 0, 50_000, 0 }, product.columnCopy(0), mode.toString());
+            assertArrayEquals(new int[] { 0, 50_000, 0, 0, 50_000, 0, 0 }, product.columnCopy(0), mode.toString());
+        }
+    }
+
+    @Test
+    public void exactMatrixVectorProductPacksTheColumnInBoundedChunks() {
+        // Packing a long column whole held a copy of up to 4 MB, which the general kernel never needed, enough to run a
+        // 2 x 1048576 product out of a tight heap. The product packs one chunk of CHUNK ints (256 KB) at a time instead.
+        final int innerCount = 1 << 20;
+        final int[][] left = new int[2][innerCount];
+        final int[][] right = new int[innerCount][1];
+        left[0][0] = 50_000;
+        left[1][1] = 2;
+        right[0][0] = 1;
+        right[1][0] = 1;
+        final IntMatrix a = IntMatrix.wrap(left);
+        final IntMatrix b = IntMatrix.wrap(right);
+        final long budget = (long) CHUNK * Integer.BYTES + (1 << 20);
+
+        for (final ParallelMode mode : MODES) {
+            // Warm up so that class loading and compilation are not counted.
+            under(mode, () -> a.matrixMultiplyExact(b));
+
+            final IntMatrix[] product = new IntMatrix[1];
+            final long[] allocated = allocatedBy(() -> product[0] = under(mode, () -> a.matrixMultiplyExact(b)));
+
+            assertArrayEquals(new int[] { 50_000, 2 }, product[0].columnCopy(0), mode.toString());
+
+            if (allocated != null) {
+                assertTrue(allocated[0] < budget, mode + ": allocated " + allocated[0] + " bytes; at most " + budget + " expected");
+            }
         }
     }
 
@@ -154,10 +191,10 @@ class IntMatrixReviewPass31Test extends MatrixTestSupport {
     }
 
     @Test
-    public void exactMatrixVectorProductOfAColumnTooLongToPackWholeMatchesWidenedProductAndReportsOverflowInAnyRow() {
-        // Sequentially, the 11 rows go through the chunks in groups of 1, 2, 4 and 4 rows, each with its own running sums.
+    public void exactMatrixVectorProductOfSeveralChunksMatchesWidenedProductAndReportsOverflowInAnyRow() {
+        // Sequentially, the 11 rows go through the four chunks in groups of 1, 2, 4 and 4 rows, each with its own running sums.
         final int rowCount = 11;
-        final int innerCount = WHOLE_COLUMN + 3;
+        final int innerCount = 3 * CHUNK + 3;
         final IntMatrix[] operands = fitsInLongOperands(new Random(3_131), rowCount, innerCount);
         final IntMatrix left = operands[0];
         final IntMatrix right = operands[1];

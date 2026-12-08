@@ -241,6 +241,8 @@ class ExactProductAndRenderingFixesTest extends MatrixTestSupport {
 
     @Test
     void parallelExactProductsMakeScratchOncePerWorker() {
+        // Without parallel streams, FORCE_ON products run sequentially, so there is no worker scratch to measure.
+        org.junit.jupiter.api.Assumptions.assumeTrue(Matrices.IS_PARALLEL_STREAM_SUPPORTED, "needs parallel streams");
         // Rows 64 chunks wide, every cell overflowing. Scratch as wide as a row per running task, or fresh scratch per band,
         // allocated far more than the sequential product; each worker now makes one chunk of scratch and reuses it.
         final int rows = 64;

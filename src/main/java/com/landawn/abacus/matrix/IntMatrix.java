@@ -4174,9 +4174,9 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      * The most rows that an exact matrix-vector product whose column takes more than one {@link #MATRIX_VECTOR_CHUNK}
      * carries through all of its chunks before finishing any: only the last chunk finishes a row. With every row going
      * through the first chunk before any finished, a {@code 384 x 65537} product whose first row overflowed took 26-42 ms
-     * instead of 4-6; packing the whole column instead held a 4 MB copy, which ran a {@code 2 x 1048576} product out of a
-     * 45 MB heap in which the general kernel had needed none. Groups start small and double up to this many, so an
-     * overflow is found after about twice the work up to its row at most, while the column is packed once per group and
+     * instead of 4-6; packing the whole column instead held a copy of up to 4 MB, which the general kernel never needed,
+     * enough to run a {@code 2 x 1048576} product out of a tight heap. Groups start small and grow up to this many, so an
+     * overflow is found after a small multiple of the work up to its row, while the column is packed once per group and
      * the running sums stay within 32 KB.
      */
     private static final int MATRIX_VECTOR_ROW_GROUP = 1 << 12;
@@ -5036,9 +5036,11 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
         final long[] sums = innerCount > rhs.length ? new long[Math.min(rowCount, MATRIX_VECTOR_ROW_GROUP)] : null;
         final int[][] result = new int[rowCount][];
         final java.util.concurrent.atomic.AtomicBoolean failed = inParallel ? new java.util.concurrent.atomic.AtomicBoolean() : null;
-        // In parallel, a group starts at four rows a processor, as many as the scheduler needs to keep every worker busy, so
-        // that the column's serial packing is not repeated for groups that leave workers idle.
-        int groupRows = inParallel ? (int) Math.min(MATRIX_VECTOR_ROW_GROUP, 4L * Runtime.getRuntime().availableProcessors()) : 1;
+        // In parallel, a group's rows are split among the workers, so groups start at 16 rows a processor and grow 4x, which
+        // keeps the per-group cost (a serial repacking of the column and a parallel call per chunk) small: starting at four
+        // rows a processor and doubling, a parallel 300 x 131073 product ran about 18% slower than without groups, and this
+        // way about 8% (2-3% on 2000 x 70000), while an overflow in its first row was still found in 7 ms rather than 10.
+        int groupRows = inParallel ? (int) Math.min(MATRIX_VECTOR_ROW_GROUP, 16L * Runtime.getRuntime().availableProcessors()) : 1;
 
         for (int groupStart = 0; groupStart < rowCount;) {
             final int fromRow = groupStart;
@@ -5066,7 +5068,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
             }
 
             groupStart = toRow;
-            groupRows = Math.min(2 * groupRows, MATRIX_VECTOR_ROW_GROUP);
+            groupRows = Math.min((inParallel ? 4 : 2) * groupRows, MATRIX_VECTOR_ROW_GROUP);
         }
 
         return result;
@@ -5297,7 +5299,8 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
         final int[] carries = scratch.carries;
         long[] resultRow = null;
 
-        for (int from = fromColumnIndex, width; from < toColumnIndex; from += width) {
+        // Stop between chunks once another worker has failed, before computing or allocating more of this band.
+        for (int from = fromColumnIndex, width; from < toColumnIndex && !failed.get(); from += width) {
             width = Math.min(sums.length, toColumnIndex - from);
             java.util.Arrays.fill(sums, 0, width, 0L);
             accumulateExactRowBand(leftRow, rightRows, sums, carries, scratch.rightSlice, innerCount, from, width);
@@ -5342,7 +5345,26 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
             final java.util.concurrent.atomic.AtomicBoolean failed) throws ArithmeticException {
         int[] resultRow = null;
 
-        for (int from = fromColumnIndex, width; from < toColumnIndex; from += width) {
+        int firstNonZero = 0;
+
+        while (firstNonZero < innerCount && leftRow[firstNonZero] == 0) {
+            firstNonZero++;
+        }
+
+        if (firstNonZero == innerCount) {
+            // A row of zero left values has a zero result row, as a new row already is: clearing, checking and writing it
+            // chunk by chunk made a parallel product with many such rows slower than the sequential one.
+            if (fromColumnIndex == 0 && toColumnIndex == resultColumnCount) {
+                result[rowIndex] = new int[resultColumnCount];
+            } else {
+                sharedResultRow(result, rowIndex, resultColumnCount);
+            }
+
+            return;
+        }
+
+        // Stop between chunks once another worker has failed, before computing or allocating more of this band.
+        for (int from = fromColumnIndex, width; from < toColumnIndex && !failed.get(); from += width) {
             width = Math.min(sums.length, toColumnIndex - from);
             java.util.Arrays.fill(sums, 0, width, 0L);
 
@@ -5408,7 +5430,8 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
         final int[] carries = scratch.carries;
         int[] resultRow = null;
 
-        for (int from = fromColumnIndex, width; from < toColumnIndex; from += width) {
+        // Stop between chunks once another worker has failed, before computing or allocating more of this band.
+        for (int from = fromColumnIndex, width; from < toColumnIndex && !longOverflow.get(); from += width) {
             width = Math.min(sums.length, toColumnIndex - from);
             java.util.Arrays.fill(sums, 0, width, 0L);
             accumulateExactRowBand(leftRow, rightRows, sums, carries, scratch.rightSlice, innerCount, from, width);

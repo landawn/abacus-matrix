@@ -435,6 +435,9 @@ class DeepReviewFixesRegressionTest extends MatrixTestSupport {
      */
     @Test
     void forEachBlockInParallelKeepsEveryBlockAboveTheMinimumWorkOnAnyCoreCount() throws Exception {
+        // Without parallel streams, every region is one block on the calling thread: there is no split to check.
+        org.junit.jupiter.api.Assumptions.assumeTrue(Matrices.IS_PARALLEL_STREAM_SUPPORTED, "needs parallel streams");
+
         final int target = Matrices.MATRIX_MULTIPLY_TARGET_TASK_COUNT;
         final int minWork = Matrices.MIN_PARALLEL_BLOCK_WORK;
 
@@ -558,7 +561,8 @@ class DeepReviewFixesRegressionTest extends MatrixTestSupport {
      */
     @Test
     void collectionZipFoldOfManySmallMatricesStillRunsOnSeveralThreadsUnderAuto() {
-        org.junit.jupiter.api.Assumptions.assumeTrue(Runtime.getRuntime().availableProcessors() > 1, "needs two processors");
+        org.junit.jupiter.api.Assumptions.assumeTrue(Matrices.IS_PARALLEL_STREAM_SUPPORTED && Runtime.getRuntime().availableProcessors() > 1,
+                "needs parallel streams and two processors");
 
         final Random random = new Random(99);
         final List<ByteMatrix> byteInputs = new ArrayList<>();
@@ -1588,11 +1592,14 @@ class DeepReviewFixesRegressionTest extends MatrixTestSupport {
         final Object lock = new Object();
         final Matrix<Integer> zippedPar = under(ParallelMode.FORCE_ON, () -> Matrices.zip(List.of(p1, p2), arr -> {
             synchronized (lock) {
-                assertTrue(seenArrays.add(arr), "Parallel 5-arg zip must never share callback arrays");
+                assertTrue(seenArrays.add(arr) || !Matrices.IS_PARALLEL_STREAM_SUPPORTED, "Parallel 5-arg zip must never share callback arrays");
             }
             return arr[0] + arr[1];
         }, true, Integer.class, Integer.class));
-        assertEquals(8 * 32, seenArrays.size());
+        if (Matrices.IS_PARALLEL_STREAM_SUPPORTED) {
+            // Without parallel streams the callbacks run sequentially and may share one array.
+            assertEquals(8 * 32, seenArrays.size());
+        }
         assertEquals(p1.get(3, 7) + p2.get(3, 7), zippedPar.get(3, 7));
 
         // 5. Explicit-type Matrices.stackVertically / stackHorizontally(Collection, Class) & covariant stackHorizontally.

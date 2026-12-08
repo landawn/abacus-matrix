@@ -29,47 +29,6 @@ class ExactElementwiseParallelPass31Test extends MatrixTestSupport {
     }
 
     /**
-     * The bytes that every thread, and every thread but the caller, allocated while {@code action} ran, or {@code null}
-     * if the JVM cannot tell.
-     */
-    private static long[] allocatedBy(final Runnable action) {
-        final java.lang.management.ThreadMXBean bean = java.lang.management.ManagementFactory.getThreadMXBean();
-
-        if (!(bean instanceof final com.sun.management.ThreadMXBean threads) || !threads.isThreadAllocatedMemorySupported()
-                || !threads.isThreadAllocatedMemoryEnabled()) {
-            return null;
-        }
-
-        final long caller = Thread.currentThread().threadId();
-        final long[] idsBefore = threads.getAllThreadIds();
-        final long[] bytesBefore = threads.getThreadAllocatedBytes(idsBefore);
-        action.run();
-        final long[] idsAfter = threads.getAllThreadIds();
-        final long[] bytesAfter = threads.getThreadAllocatedBytes(idsAfter);
-        final long[] allocated = new long[2];
-
-        for (int i = 0; i < idsAfter.length; i++) {
-            long before = 0;
-
-            for (int k = 0; k < idsBefore.length; k++) {
-                if (idsBefore[k] == idsAfter[i]) {
-                    before = Math.max(0, bytesBefore[k]);
-                    break;
-                }
-            }
-
-            final long delta = Math.max(0, bytesAfter[i] - before);
-            allocated[0] += delta;
-
-            if (idsAfter[i] != caller) {
-                allocated[1] += delta;
-            }
-        }
-
-        return allocated;
-    }
-
-    /**
      * Checks an overflow's message. The int and long types overflow through the JDK's {@code Math.addExact} and
      * {@code Math.subtractExact} ("integer overflow", "long overflow"), and once compiled code has thrown from them often,
      * HotSpot throws its preallocated exception, which has no message ({@code -XX:+OmitStackTraceInFastThrow}, the
@@ -117,7 +76,7 @@ class ExactElementwiseParallelPass31Test extends MatrixTestSupport {
                 // The sequential path stays within the budget too, so check that the workers ran: the one that took the first
                 // block allocated its row, and the calling thread computes no block (the parallel streams this library uses
                 // run tasks on their own threads).
-                if (mode == ParallelMode.FORCE_ON && Runtime.getRuntime().availableProcessors() > 1) {
+                if (mode == ParallelMode.FORCE_ON && parallelWorkersAvailable()) {
                     assertTrue(allocated[1] >= (long) COLUMNS * elementBytes,
                             label + ": the workers allocated " + allocated[1] + " bytes; at least the first row expected");
                 }

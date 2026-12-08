@@ -4336,7 +4336,14 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
         final byte[][] otherArray = other.a;
 
-        if (Matrices.shouldRunMatrixMultiplyInParallel(this, newColumnCount)) {
+        // An outer product (inner dimension 1) does work only for its non-zero left values: a row of zero left values just
+        // gets a new zero row, which the sequential loop made twice as fast as the parallel scheduler (a 128 x 1 by
+        // 1 x 65536 short product of zero left values took 0.7-0.8 ms sequentially and 1.4-1.7 ms on four processors),
+        // so AUTO sizes an outer product by those values.
+        final boolean inParallel = columnCount == 1 ? Matrices.shouldRunInParallel(this, (long) countNonZeroFirstColumn(a) * newColumnCount)
+                : Matrices.shouldRunMatrixMultiplyInParallel(this, newColumnCount);
+
+        if (inParallel) {
             // As in the sequential path below, a cell is stored only once it is known to fit, and workers stop after the
             // first overflow. Matrices.matrixMultiplyExactInParallel bounds the rows in progress by a number of cells, and
             // each worker reuses one chunk of scratch, so neither depends on the processor count.
@@ -4464,7 +4471,26 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             final java.util.concurrent.atomic.AtomicBoolean failed) throws ArithmeticException {
         byte[] dstRow = null;
 
-        for (int from = fromColumnIndex, width; from < toColumnIndex; from += width) {
+        int firstNonZero = 0;
+
+        while (firstNonZero < innerCount && leftRow[firstNonZero] == 0) {
+            firstNonZero++;
+        }
+
+        if (firstNonZero == innerCount) {
+            // A row of zero left values has a zero result row, as a new row already is: clearing, checking and writing it
+            // chunk by chunk made a parallel product with many such rows slower than the sequential one.
+            if (fromColumnIndex == 0 && toColumnIndex == resultColumnCount) {
+                result[rowIndex] = new byte[resultColumnCount];
+            } else {
+                sharedResultRow(result, rowIndex, resultColumnCount);
+            }
+
+            return;
+        }
+
+        // Stop between chunks once another worker has failed, before computing or allocating more of this band.
+        for (int from = fromColumnIndex, width; from < toColumnIndex && !failed.get(); from += width) {
             width = Math.min(sums.length, toColumnIndex - from);
             java.util.Arrays.fill(sums, 0, width, 0L);
 
@@ -4570,6 +4596,24 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
             return row;
         }
+    }
+
+    /**
+     * Counts the rows whose first element is not zero: the left values of an outer product that do any work.
+     *
+     * @param rows the rows, each with at least one element
+     * @return the number of rows whose first element is not zero
+     */
+    private static int countNonZeroFirstColumn(final byte[][] rows) {
+        int count = 0;
+
+        for (final byte[] row : rows) {
+            if (row[0] != 0) {
+                count++;
+            }
+        }
+
+        return count;
     }
 
     /**

@@ -145,6 +145,8 @@ class ParallelMatrixMultiplyTest extends MatrixTestSupport {
 
     @Test
     void productsWithFewResultRowsStillSplitIntoSeveralTasks() {
+        // Without parallel streams, every product is one block on the calling thread: there is no split to check.
+        org.junit.jupiter.api.Assumptions.assumeTrue(Matrices.IS_PARALLEL_STREAM_SUPPORTED, "needs parallel streams");
         final int target = Matrices.MATRIX_MULTIPLY_TARGET_TASK_COUNT;
 
         // A single result row of 64 doubles used to be one 64-column block, so all of a 1 x 100000 * 100000 x 64

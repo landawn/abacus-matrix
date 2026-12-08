@@ -413,7 +413,8 @@ class MatricesTest extends MatrixTestSupport {
             Matrices.setParallelMode(ParallelMode.FORCE_ON);
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 } });
             boolean result = Matrices.shouldRunInParallel(m);
-            assertTrue(result);
+            // Without parallel streams, nothing runs in parallel, whatever the mode.
+            assertEquals(Matrices.IS_PARALLEL_STREAM_SUPPORTED, result);
         }
 
         @Test
@@ -546,8 +547,8 @@ class MatricesTest extends MatrixTestSupport {
             assertEquals(16_384L, matrix.elementCount());
 
             Matrices.setParallelMode(ParallelMode.AUTO);
-            assertTrue(Matrices.shouldRunMatrixMultiplyInParallel(matrix, 1_000_000_000));
-            assertTrue(Matrices.shouldRunMatrixMultiplyInParallel(matrix, Integer.MAX_VALUE));
+            assertEquals(Matrices.IS_PARALLEL_STREAM_SUPPORTED, Matrices.shouldRunMatrixMultiplyInParallel(matrix, 1_000_000_000));
+            assertEquals(Matrices.IS_PARALLEL_STREAM_SUPPORTED, Matrices.shouldRunMatrixMultiplyInParallel(matrix, Integer.MAX_VALUE));
 
             Matrices.setParallelMode(ParallelMode.FORCE_OFF);
             assertFalse(Matrices.shouldRunMatrixMultiplyInParallel(matrix, Integer.MAX_VALUE));
@@ -609,7 +610,7 @@ class MatricesTest extends MatrixTestSupport {
 
             // Test with forced parallel enabled
             Matrices.setParallelMode(ParallelMode.FORCE_ON);
-            assertTrue(Matrices.shouldRunInParallel(smallMatrix));
+            assertEquals(Matrices.IS_PARALLEL_STREAM_SUPPORTED, Matrices.shouldRunInParallel(smallMatrix));
 
             // Test with forced parallel disabled
             Matrices.setParallelMode(ParallelMode.FORCE_OFF);
@@ -681,13 +682,13 @@ class MatricesTest extends MatrixTestSupport {
 
             // With AUTO, large matrix should be parallelable
             Matrices.setParallelMode(ParallelMode.AUTO);
-            assertTrue(Matrices.shouldRunInParallel(largeMatrix));
+            assertEquals(Matrices.IS_PARALLEL_STREAM_SUPPORTED, Matrices.shouldRunInParallel(largeMatrix));
             assertFalse(Matrices.shouldRunInParallel(smallMatrix));
 
             // With FORCE_ON, both should be parallelable
             Matrices.setParallelMode(ParallelMode.FORCE_ON);
-            assertTrue(Matrices.shouldRunInParallel(largeMatrix));
-            assertTrue(Matrices.shouldRunInParallel(smallMatrix));
+            assertEquals(Matrices.IS_PARALLEL_STREAM_SUPPORTED, Matrices.shouldRunInParallel(largeMatrix));
+            assertEquals(Matrices.IS_PARALLEL_STREAM_SUPPORTED, Matrices.shouldRunInParallel(smallMatrix));
 
             // With FORCE_OFF, neither should be parallelable
             Matrices.setParallelMode(ParallelMode.FORCE_OFF);
@@ -701,14 +702,14 @@ class MatricesTest extends MatrixTestSupport {
 
             // Default: parallelable when count >= 8192
             Matrices.setParallelMode(ParallelMode.AUTO);
-            assertTrue(Matrices.shouldRunInParallel(matrix, 8192));
-            assertTrue(Matrices.shouldRunInParallel(matrix, 10000));
+            assertEquals(Matrices.IS_PARALLEL_STREAM_SUPPORTED, Matrices.shouldRunInParallel(matrix, 8192));
+            assertEquals(Matrices.IS_PARALLEL_STREAM_SUPPORTED, Matrices.shouldRunInParallel(matrix, 10000));
             assertFalse(Matrices.shouldRunInParallel(matrix, 100));
 
             // FORCE_ON: always parallelable
             Matrices.setParallelMode(ParallelMode.FORCE_ON);
-            assertTrue(Matrices.shouldRunInParallel(matrix, 1));
-            assertTrue(Matrices.shouldRunInParallel(matrix, 10000));
+            assertEquals(Matrices.IS_PARALLEL_STREAM_SUPPORTED, Matrices.shouldRunInParallel(matrix, 1));
+            assertEquals(Matrices.IS_PARALLEL_STREAM_SUPPORTED, Matrices.shouldRunInParallel(matrix, 10000));
 
             // FORCE_OFF: never parallelable
             Matrices.setParallelMode(ParallelMode.FORCE_OFF);
@@ -4748,7 +4749,7 @@ class MatricesTest extends MatrixTestSupport {
             Matrices.runWithParallelMode(ParallelMode.AUTO, () -> {
                 assertFalse(Matrices.shouldRunInParallel(first));
                 // ...but the work actually performed spans all `size` inputs and does reach it.
-                assertTrue(Matrices.shouldRunInParallel(first, first.elementCount() * size));
+                assertEquals(Matrices.IS_PARALLEL_STREAM_SUPPORTED, Matrices.shouldRunInParallel(first, first.elementCount() * size));
             });
 
             final Set<Thread> autoThreads = ConcurrentHashMap.newKeySet();
@@ -4796,11 +4797,14 @@ class MatricesTest extends MatrixTestSupport {
             Matrices.setParallelMode(ParallelMode.FORCE_ON);
             try {
                 final var result = Matrices.zip(List.of(first, second), (Integer[] values) -> {
-                    assertTrue(arrays.add(values), "Each parallel callback must receive its own argument array");
+                    assertTrue(arrays.add(values) || !Matrices.IS_PARALLEL_STREAM_SUPPORTED, "Each parallel callback must receive its own argument array");
                     return values[0] + values[1];
                 }, true, Integer.class);
                 assertEquals(Matrix.wrap(new Integer[][] { { 6, 8 }, { 10, 12 } }), result);
-                assertEquals(4, arrays.size());
+                if (Matrices.IS_PARALLEL_STREAM_SUPPORTED) {
+                    // Without parallel streams the callbacks run sequentially and may share one array.
+                    assertEquals(4, arrays.size());
+                }
                 assertEquals(Matrix.wrap(new Integer[][] { { 1, 2 }, { 3, 4 } }), first);
                 assertEquals(Matrix.wrap(new Integer[][] { { 5, 6 }, { 7, 8 } }), second);
             } finally {
@@ -5271,11 +5275,14 @@ class MatricesTest extends MatrixTestSupport {
             Matrices.setParallelMode(ParallelMode.FORCE_ON);
             try {
                 final var result = Matrices.zipToInt(List.of(first, second), (byte[] values) -> {
-                    assertTrue(arrays.add(values), "Each parallel callback must receive its own argument array");
+                    assertTrue(arrays.add(values) || !Matrices.IS_PARALLEL_STREAM_SUPPORTED, "Each parallel callback must receive its own argument array");
                     return values[0] + values[1];
                 }, true);
                 assertEquals(IntMatrix.wrap(new int[][] { { 6, 8 }, { 10, 12 } }), result);
-                assertEquals(4, arrays.size());
+                if (Matrices.IS_PARALLEL_STREAM_SUPPORTED) {
+                    // Without parallel streams the callbacks run sequentially and may share one array.
+                    assertEquals(4, arrays.size());
+                }
                 assertEquals(ByteMatrix.wrap(new byte[][] { { (byte) 1, (byte) 2 }, { (byte) 3, (byte) 4 } }), first);
                 assertEquals(ByteMatrix.wrap(new byte[][] { { (byte) 5, (byte) 6 }, { (byte) 7, (byte) 8 } }), second);
             } finally {
@@ -5543,11 +5550,14 @@ class MatricesTest extends MatrixTestSupport {
             Matrices.setParallelMode(ParallelMode.FORCE_ON);
             try {
                 final var result = Matrices.zipToObj(List.of(first, second), (byte[] values) -> {
-                    assertTrue(arrays.add(values), "Each parallel callback must receive its own argument array");
+                    assertTrue(arrays.add(values) || !Matrices.IS_PARALLEL_STREAM_SUPPORTED, "Each parallel callback must receive its own argument array");
                     return values[0] + values[1];
                 }, true, Integer.class);
                 assertEquals(Matrix.wrap(new Integer[][] { { 6, 8 }, { 10, 12 } }), result);
-                assertEquals(4, arrays.size());
+                if (Matrices.IS_PARALLEL_STREAM_SUPPORTED) {
+                    // Without parallel streams the callbacks run sequentially and may share one array.
+                    assertEquals(4, arrays.size());
+                }
                 assertEquals(ByteMatrix.wrap(new byte[][] { { (byte) 1, (byte) 2 }, { (byte) 3, (byte) 4 } }), first);
                 assertEquals(ByteMatrix.wrap(new byte[][] { { (byte) 5, (byte) 6 }, { (byte) 7, (byte) 8 } }), second);
             } finally {
@@ -5564,11 +5574,14 @@ class MatricesTest extends MatrixTestSupport {
             Matrices.setParallelMode(ParallelMode.FORCE_ON);
             try {
                 final var result = Matrices.zipToObj(List.of(first, second), (int[] values) -> {
-                    assertTrue(arrays.add(values), "Each parallel callback must receive its own argument array");
+                    assertTrue(arrays.add(values) || !Matrices.IS_PARALLEL_STREAM_SUPPORTED, "Each parallel callback must receive its own argument array");
                     return values[0] + values[1];
                 }, true, Integer.class);
                 assertEquals(Matrix.wrap(new Integer[][] { { 6, 8 }, { 10, 12 } }), result);
-                assertEquals(4, arrays.size());
+                if (Matrices.IS_PARALLEL_STREAM_SUPPORTED) {
+                    // Without parallel streams the callbacks run sequentially and may share one array.
+                    assertEquals(4, arrays.size());
+                }
                 assertEquals(IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } }), first);
                 assertEquals(IntMatrix.wrap(new int[][] { { 5, 6 }, { 7, 8 } }), second);
             } finally {
@@ -5585,11 +5598,14 @@ class MatricesTest extends MatrixTestSupport {
             Matrices.setParallelMode(ParallelMode.FORCE_ON);
             try {
                 final var result = Matrices.zipToObj(List.of(first, second), (long[] values) -> {
-                    assertTrue(arrays.add(values), "Each parallel callback must receive its own argument array");
+                    assertTrue(arrays.add(values) || !Matrices.IS_PARALLEL_STREAM_SUPPORTED, "Each parallel callback must receive its own argument array");
                     return values[0] + values[1];
                 }, true, Long.class);
                 assertEquals(Matrix.wrap(new Long[][] { { 6L, 8L }, { 10L, 12L } }), result);
-                assertEquals(4, arrays.size());
+                if (Matrices.IS_PARALLEL_STREAM_SUPPORTED) {
+                    // Without parallel streams the callbacks run sequentially and may share one array.
+                    assertEquals(4, arrays.size());
+                }
                 assertEquals(LongMatrix.wrap(new long[][] { { 1L, 2L }, { 3L, 4L } }), first);
                 assertEquals(LongMatrix.wrap(new long[][] { { 5L, 6L }, { 7L, 8L } }), second);
             } finally {
@@ -5606,11 +5622,14 @@ class MatricesTest extends MatrixTestSupport {
             Matrices.setParallelMode(ParallelMode.FORCE_ON);
             try {
                 final var result = Matrices.zipToObj(List.of(first, second), (double[] values) -> {
-                    assertTrue(arrays.add(values), "Each parallel callback must receive its own argument array");
+                    assertTrue(arrays.add(values) || !Matrices.IS_PARALLEL_STREAM_SUPPORTED, "Each parallel callback must receive its own argument array");
                     return values[0] + values[1];
                 }, true, Double.class);
                 assertEquals(Matrix.wrap(new Double[][] { { 6.0d, 8.0d }, { 10.0d, 12.0d } }), result);
-                assertEquals(4, arrays.size());
+                if (Matrices.IS_PARALLEL_STREAM_SUPPORTED) {
+                    // Without parallel streams the callbacks run sequentially and may share one array.
+                    assertEquals(4, arrays.size());
+                }
                 assertEquals(DoubleMatrix.wrap(new double[][] { { 1.0d, 2.0d }, { 3.0d, 4.0d } }), first);
                 assertEquals(DoubleMatrix.wrap(new double[][] { { 5.0d, 6.0d }, { 7.0d, 8.0d } }), second);
             } finally {
@@ -5790,11 +5809,14 @@ class MatricesTest extends MatrixTestSupport {
             Matrices.setParallelMode(ParallelMode.FORCE_ON);
             try {
                 final var result = Matrices.zipToLong(List.of(first, second), (int[] values) -> {
-                    assertTrue(arrays.add(values), "Each parallel callback must receive its own argument array");
+                    assertTrue(arrays.add(values) || !Matrices.IS_PARALLEL_STREAM_SUPPORTED, "Each parallel callback must receive its own argument array");
                     return (long) values[0] + values[1];
                 }, true);
                 assertEquals(LongMatrix.wrap(new long[][] { { 6L, 8L }, { 10L, 12L } }), result);
-                assertEquals(4, arrays.size());
+                if (Matrices.IS_PARALLEL_STREAM_SUPPORTED) {
+                    // Without parallel streams the callbacks run sequentially and may share one array.
+                    assertEquals(4, arrays.size());
+                }
                 assertEquals(IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } }), first);
                 assertEquals(IntMatrix.wrap(new int[][] { { 5, 6 }, { 7, 8 } }), second);
             } finally {
@@ -6070,11 +6092,14 @@ class MatricesTest extends MatrixTestSupport {
             Matrices.setParallelMode(ParallelMode.FORCE_ON);
             try {
                 final var result = Matrices.zipToDouble(List.of(first, second), (int[] values) -> {
-                    assertTrue(arrays.add(values), "Each parallel callback must receive its own argument array");
+                    assertTrue(arrays.add(values) || !Matrices.IS_PARALLEL_STREAM_SUPPORTED, "Each parallel callback must receive its own argument array");
                     return (double) values[0] + values[1];
                 }, true);
                 assertEquals(DoubleMatrix.wrap(new double[][] { { 6.0d, 8.0d }, { 10.0d, 12.0d } }), result);
-                assertEquals(4, arrays.size());
+                if (Matrices.IS_PARALLEL_STREAM_SUPPORTED) {
+                    // Without parallel streams the callbacks run sequentially and may share one array.
+                    assertEquals(4, arrays.size());
+                }
                 assertEquals(IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } }), first);
                 assertEquals(IntMatrix.wrap(new int[][] { { 5, 6 }, { 7, 8 } }), second);
             } finally {
@@ -6091,11 +6116,14 @@ class MatricesTest extends MatrixTestSupport {
             Matrices.setParallelMode(ParallelMode.FORCE_ON);
             try {
                 final var result = Matrices.zipToDouble(List.of(first, second), (long[] values) -> {
-                    assertTrue(arrays.add(values), "Each parallel callback must receive its own argument array");
+                    assertTrue(arrays.add(values) || !Matrices.IS_PARALLEL_STREAM_SUPPORTED, "Each parallel callback must receive its own argument array");
                     return (double) values[0] + values[1];
                 }, true);
                 assertEquals(DoubleMatrix.wrap(new double[][] { { 6.0d, 8.0d }, { 10.0d, 12.0d } }), result);
-                assertEquals(4, arrays.size());
+                if (Matrices.IS_PARALLEL_STREAM_SUPPORTED) {
+                    // Without parallel streams the callbacks run sequentially and may share one array.
+                    assertEquals(4, arrays.size());
+                }
                 assertEquals(LongMatrix.wrap(new long[][] { { 1L, 2L }, { 3L, 4L } }), first);
                 assertEquals(LongMatrix.wrap(new long[][] { { 5L, 6L }, { 7L, 8L } }), second);
             } finally {

@@ -4349,7 +4349,26 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             final java.util.concurrent.atomic.AtomicBoolean failed) throws ArithmeticException {
         char[] dstRow = null;
 
-        for (int from = fromColumnIndex, width; from < toColumnIndex; from += width) {
+        int firstNonZero = 0;
+
+        while (firstNonZero < innerCount && leftRow[firstNonZero] == 0) {
+            firstNonZero++;
+        }
+
+        if (firstNonZero == innerCount) {
+            // A row of zero left values has a zero result row, as a new row already is: clearing, checking and writing it
+            // chunk by chunk made a parallel product with many such rows slower than the sequential one.
+            if (fromColumnIndex == 0 && toColumnIndex == resultColumnCount) {
+                result[rowIndex] = new char[resultColumnCount];
+            } else {
+                sharedResultRow(result, rowIndex, resultColumnCount);
+            }
+
+            return;
+        }
+
+        // Stop between chunks once another worker has failed, before computing or allocating more of this band.
+        for (int from = fromColumnIndex, width; from < toColumnIndex && !failed.get(); from += width) {
             width = Math.min(accChunk.length, toColumnIndex - from);
             java.util.Arrays.fill(accChunk, 0, width, 0L);
 

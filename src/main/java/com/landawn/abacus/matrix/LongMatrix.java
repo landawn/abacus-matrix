@@ -4876,7 +4876,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
         final int[] carry = scratch.carry;
         long[] resultRow = null;
 
-        for (int from = fromColumnIndex, width; from < toColumnIndex; from += width) {
+        // Stop between chunks once another worker has failed, before computing or allocating more of this band.
+        for (int from = fromColumnIndex, width; from < toColumnIndex && !failed.get(); from += width) {
             width = Math.min(lo.length, toColumnIndex - from);
             java.util.Arrays.fill(lo, 0, width, 0L);
             java.util.Arrays.fill(hi, 0, width, 0L);

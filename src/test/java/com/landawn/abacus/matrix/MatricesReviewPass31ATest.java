@@ -67,9 +67,16 @@ class MatricesReviewPass31ATest extends MatrixTestSupport {
         // only groups of whole rows and column bands of a single row, but a short region too small for two row groups that
         // each reach the minimum work is cut into two full-height column bands when that leaves the larger smaller half.
         final List<int[]> blocks = blocksOf(5, 8, 10, 810, Long.BYTES);
-        assertEquals(2, blocks.size());
-        assertArrayEquals(new int[] { 5, 8, 10, 410 }, blocks.get(0));
-        assertArrayEquals(new int[] { 5, 8, 410, 810 }, blocks.get(1));
+
+        if (Matrices.IS_PARALLEL_STREAM_SUPPORTED) {
+            assertEquals(2, blocks.size());
+            assertArrayEquals(new int[] { 5, 8, 10, 410 }, blocks.get(0));
+            assertArrayEquals(new int[] { 5, 8, 410, 810 }, blocks.get(1));
+        } else {
+            // Without parallel streams, the whole region is one block on the calling thread.
+            assertEquals(1, blocks.size());
+            assertArrayEquals(new int[] { 5, 8, 10, 810 }, blocks.get(0));
+        }
 
         // And forEachIndices visits every position of that region exactly once.
         final AtomicIntegerArray visits = new AtomicIntegerArray(3 * 800);
@@ -167,6 +174,17 @@ class MatricesReviewPass31ATest extends MatrixTestSupport {
         // product ran slower than the sequential one. Tall products now get MATRIX_MULTIPLY_TARGET_TASK_COUNT groups of
         // consecutive full-width rows, whose sizes differ by at most one row.
         final int target = Matrices.MATRIX_MULTIPLY_TARGET_TASK_COUNT;
+
+        if (!Matrices.IS_PARALLEL_STREAM_SUPPORTED) {
+            // Without parallel streams, every product is one block on the calling thread.
+            for (final int[] shape : new int[][] { { target, 2 }, { 20_000, 2 }, { target - 1, 1000 } }) {
+                final List<int[]> blocks = productBlocksOf(shape[0], shape[1], Double.BYTES);
+                assertEquals(1, blocks.size(), shape[0] + " x " + shape[1]);
+                assertArrayEquals(new int[] { 0, shape[0], 0, shape[1] }, blocks.get(0), shape[0] + " x " + shape[1]);
+            }
+
+            return;
+        }
 
         for (final int rows : new int[] { target, target + 1, 3 * target + 5, 20_000 }) {
             final List<int[]> blocks = productBlocksOf(rows, 2, Double.BYTES);
