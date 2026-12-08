@@ -4171,20 +4171,13 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
     private static final int MATRIX_VECTOR_CHUNK = 1 << 16;
 
     /**
-     * The longest right-hand column that an exact matrix-vector product packs whole (4 MB of {@code int}s), so that it
-     * finishes every row in one pass, in row order, and the first overflow stops the work. Packed in chunks of
-     * {@link #MATRIX_VECTOR_CHUNK} entries, a row was finished only by the last chunk, after every row had gone through
-     * the first: a {@code 384 x 65537} product whose first row overflowed took 26-42 ms instead of 4-6. Products that
-     * succeed ran as fast with the whole column as with chunks. A longer column is packed in chunks after all, so that
-     * the copy stays bounded; see {@link #MATRIX_VECTOR_ROW_GROUP}.
-     */
-    private static final int MATRIX_VECTOR_EXACT_WHOLE_COLUMN = 1 << 20;
-
-    /**
-     * The most rows that an exact matrix-vector product whose column is longer than
-     * {@link #MATRIX_VECTOR_EXACT_WHOLE_COLUMN} carries through all of its chunks before finishing any: only the last
-     * chunk finishes a row. Groups start small and double up to this many, so an overflow is found after about twice the
-     * work up to its row at most, while the column is packed once per group and the running sums stay within 32 KB.
+     * The most rows that an exact matrix-vector product whose column takes more than one {@link #MATRIX_VECTOR_CHUNK}
+     * carries through all of its chunks before finishing any: only the last chunk finishes a row. With every row going
+     * through the first chunk before any finished, a {@code 384 x 65537} product whose first row overflowed took 26-42 ms
+     * instead of 4-6; packing the whole column instead held a 4 MB copy, which ran a {@code 2 x 1048576} product out of a
+     * 45 MB heap in which the general kernel had needed none. Groups start small and double up to this many, so an
+     * overflow is found after about twice the work up to its row at most, while the column is packed once per group and
+     * the running sums stay within 32 KB.
      */
     private static final int MATRIX_VECTOR_ROW_GROUP = 1 << 12;
 
@@ -5021,8 +5014,8 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      * proven overflow-free. Like the matrix-vector path of {@link #matrixMultiply(IntMatrix)}, it packs the column, so
      * every row computes a contiguous dot product instead of reading {@code rightRows[k][0]} on every inner step as the
      * general kernels do (they ran a {@code 4096 x 4096} by {@code 4096 x 1} product about 2.5x slower sequentially and
-     * 1.9x slower in parallel). It packs the column whole up to {@link #MATRIX_VECTOR_EXACT_WHOLE_COLUMN} entries, and a
-     * longer one in chunks, which rows go through in groups with one running {@code long} sum per row of a group: see
+     * 1.9x slower in parallel). It packs the column in bounded chunks of {@link #MATRIX_VECTOR_CHUNK} entries, and when
+     * there is more than one, rows go through them in groups, with one running {@code long} sum per row of a group: see
      * {@link #MATRIX_VECTOR_ROW_GROUP}. The last chunk finishes each row, which is allocated only once its cell is known to
      * fit, so the first overflow stops the work. In parallel, blocks of rows go to
      * {@link Matrices#matrixMultiplyExactInParallel}, which needs no scratch here, so no memory depends on the processor
@@ -5038,8 +5031,8 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      */
     private static int[][] multiplyExactVectorFromLong(final int[][] leftRows, final int[][] rightRows, final int rowCount, final int innerCount,
             final boolean inParallel) throws ArithmeticException {
-        final int[] rhs = new int[innerCount <= MATRIX_VECTOR_EXACT_WHOLE_COLUMN ? innerCount : MATRIX_VECTOR_CHUNK];
-        // A column packed whole finishes every row as it is computed, so all rows form one group.
+        final int[] rhs = new int[Math.min(innerCount, MATRIX_VECTOR_CHUNK)];
+        // A column of one chunk finishes every row as it is computed, so all rows form one group.
         final long[] sums = innerCount > rhs.length ? new long[Math.min(rowCount, MATRIX_VECTOR_ROW_GROUP)] : null;
         final int[][] result = new int[rowCount][];
         final java.util.concurrent.atomic.AtomicBoolean failed = inParallel ? new java.util.concurrent.atomic.AtomicBoolean() : null;
