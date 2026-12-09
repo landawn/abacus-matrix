@@ -149,6 +149,12 @@ class CharMatrixReviewPass31Test extends MatrixTestSupport {
             matrix.appendElementForOutput(cell, (char) i);
             assertEquals(referenceEscape((char) i), cell.toString());
         }
+
+        for (final char control : new char[] { '\b', '\t', '\n', '\f', '\r' }) {
+            final Writer cell = new StringWriter();
+            matrix.appendElementForOutput(cell, control);
+            assertEquals(referenceEscape(control), cell.toString());
+        }
     }
 
     private static String referenceEscape(final char value) {

@@ -1269,6 +1269,8 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
         final int[][] tiR = new int[1030][2050];
         fillRandom(tr, tiL);
         fillRandom(tr, tiR);
+        tiL[0][63] = 0;
+        tiL[69][1029] = 0;
         assertTrue(AbstractMatrix.shouldTileMatrixMultiply(70, 1030, 2050, 64, Integer.BYTES, intTileBytes));
         final IntMatrix tiledInt = under(ParallelMode.FORCE_OFF, () -> IntMatrix.wrap(tiL).matrixMultiply(IntMatrix.wrap(tiR)));
         final LongMatrix tiledIntWidened = under(ParallelMode.FORCE_OFF, () -> IntMatrix.wrap(tiL).matrixMultiplyWidened(IntMatrix.wrap(tiR)));

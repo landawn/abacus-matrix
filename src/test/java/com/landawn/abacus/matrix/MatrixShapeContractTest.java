@@ -6,9 +6,14 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.fail;
 
+import java.lang.reflect.Array;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.random.RandomGenerator;
 
 import org.junit.jupiter.api.Nested;
@@ -18,6 +23,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import com.landawn.abacus.util.Sheet.Point;
+import com.landawn.abacus.util.stream.Stream;
 
 /** Shared contracts intentionally exercised across matrix implementations. */
 class MatrixShapeContractTest extends MatrixTestSupport {
@@ -28,6 +34,199 @@ class MatrixShapeContractTest extends MatrixTestSupport {
                 Arguments.of("int", IntMatrix.wrap(new int[0][0])), Arguments.of("long", LongMatrix.wrap(new long[0][0])),
                 Arguments.of("float", FloatMatrix.wrap(new float[0][0])), Arguments.of("double", DoubleMatrix.wrap(new double[0][0])),
                 Arguments.of("object", Matrix.wrap(new Integer[0][0])));
+    }
+
+    private static java.util.stream.Stream<Arguments> oversizedMatrices() {
+        final int columns = 1 << 15;
+        return java.util.stream.Stream.of(Arguments.of("boolean", BooleanMatrix.wrapResult(repeatRow(new boolean[columns]), columns)),
+                Arguments.of("byte", ByteMatrix.wrapResult(repeatRow(new byte[columns]), columns)),
+                Arguments.of("char", CharMatrix.wrapResult(repeatRow(new char[columns]), columns)),
+                Arguments.of("short", ShortMatrix.wrapResult(repeatRow(new short[columns]), columns)),
+                Arguments.of("int", IntMatrix.wrapResult(repeatRow(new int[columns]), columns)),
+                Arguments.of("long", LongMatrix.wrapResult(repeatRow(new long[columns]), columns)),
+                Arguments.of("float", FloatMatrix.wrapResult(repeatRow(new float[columns]), columns)),
+                Arguments.of("double", DoubleMatrix.wrapResult(repeatRow(new double[columns]), columns)),
+                Arguments.of("object", Matrix.newResult(repeatRow(new Integer[columns]), Integer.class, columns)));
+    }
+
+    private static <R> R[] repeatRow(final R row) {
+        // Share one row in these synthetic fixtures. The overflow checks must run before accessing the backing rows.
+        @SuppressWarnings("unchecked")
+        final R[] rows = (R[]) Array.newInstance(row.getClass(), 1 << 16);
+        Arrays.fill(rows, row);
+        return rows;
+    }
+
+    @ParameterizedTest(name = "{0}: flatten rejects more than Integer.MAX_VALUE logical cells")
+    @MethodSource("oversizedMatrices")
+    void oversizedFlatOperationsFailBeforeVisitingCells(final String kind, final AbstractMatrix<?, ?, ?, ?, ?> matrix) {
+        assertEquals(1L << 31, (long) matrix.rowCount() * matrix.columnCount());
+        assertThrows(IllegalStateException.class, matrix::flatten);
+        assertThrows(IllegalStateException.class, () -> matrix.mutateViaFlatArray(array -> fail("callback on oversized matrix")));
+    }
+
+    @ParameterizedTest(name = "{0}: empty and zero-width matrices preserve their shape")
+    @MethodSource("emptyMatrices")
+    void emptyShapeOperations(final String kind, final AbstractMatrix<?, ?, ?, ?, ?> empty) {
+        assertEquals("[]", empty.toString());
+        assertEquals(empty, empty.flipHorizontally());
+        assertEquals(empty, empty.flipVertically());
+        assertEquals(empty, empty.rotate180());
+        assertEquals(empty, empty.rotate270());
+        assertEquals(empty, empty.reshapeAndPad(0, 0));
+        assertEquals(empty, empty.repeatElements(2, 2));
+        assertEquals(empty, empty.repeatMatrix(2, 2));
+        empty.mutateViaFlatArray(array -> fail("callback on matrix with no rows"));
+        assertEmptyStacks(empty);
+
+        final var zeroWidth = empty.resize(2, 0);
+        assertEquals(empty, zeroWidth.reshapeAndPad(0, 0));
+        assertEquals(0, Array.getLength(zeroWidth.rowView(0)));
+        assertEquals(2L, ((Stream<?>) empty.resize(0, 2).columnStreams()).count());
+        final AtomicInteger calls = new AtomicInteger();
+        zeroWidth.mutateViaFlatArray(array -> {
+            assertEquals(0, Array.getLength(array));
+            calls.incrementAndGet();
+        });
+        assertEquals(1, calls.get());
+    }
+
+    @ParameterizedTest(name = "{0}: parallel index traversal visits each cell exactly once")
+    @MethodSource("emptyMatrices")
+    void parallelIndexTraversal(final String kind, final AbstractMatrix<?, ?, ?, ?, ?> empty) {
+        final var visits = new AtomicIntegerArray(32 * 64);
+        final var matrix = empty.resize(32, 64);
+        Matrices.runWithParallelMode(ParallelMode.FORCE_ON, () -> matrix.forEachIndices((row, column) -> visits.incrementAndGet(row * 64 + column)));
+        for (int cell = 0; cell < visits.length(); cell++) {
+            assertEquals(1, visits.get(cell), "cell " + cell);
+        }
+    }
+
+    private static <M extends AbstractMatrix<?, ?, ?, ?, M>> void assertEmptyStacks(final AbstractMatrix<?, ?, ?, ?, M> empty) {
+        final M anotherEmpty = empty.copy();
+        assertEquals(empty, empty.stackVertically(anotherEmpty));
+        assertEquals(empty, empty.stackHorizontally(anotherEmpty));
+        final M rows = empty.resize(2, 0);
+        final M cells = empty.resize(2, 3);
+        assertEquals(cells, rows.stackHorizontally(cells));
+        assertEquals(cells, cells.stackHorizontally(rows));
+    }
+
+    @ParameterizedTest(name = "{0}: preserving width while adding rows makes independent copies")
+    @MethodSource("emptyMatrices")
+    void reshapeWithUnchangedWidthCopiesRows(final String kind, final AbstractMatrix<?, ?, ?, ?, ?> empty) {
+        final var original = empty.resize(2, 3);
+        final var grown = original.reshapeAndPad(4, 3);
+        assertEquals(original, grown.copyRows(0, 2));
+        assertEquals(empty.resize(2, 3), grown.copyRows(2, 4));
+        assertEquals(original, original.reshapeAndPad(2, 3));
+        assertEquals(original.copyRows(1, 2), original.copyRegion(1, 2, 0, 3));
+        assertNotSame(original.rowView(0), grown.rowView(0));
+        assertNotSame(grown.rowView(2), grown.rowView(3));
+    }
+
+    @Test
+    void objectStacksWithZeroWidthRowsUseTheRequestedWritableType() {
+        final var source = Matrix.wrap(new Integer[][] { { 1, 2 }, { 3, 4 } });
+        final var expected = Matrix.wrap(new Number[][] { { 1, 2 }, { 3, 4 } });
+        final var empty = Matrix.empty(Number.class).resize(2, 0);
+        final var sameType = Matrix.empty(Integer.class).resize(2, 0);
+        final List<Matrix<Number>> copies = List.of(source.stackHorizontally(empty, Number.class), empty.stackHorizontally(source, Number.class),
+                expected.stackHorizontally(empty, Number.class), empty.stackHorizontally(expected, Number.class));
+        for (final var copy : copies) {
+            assertEquals(expected, copy);
+            assertEquals(Number[].class, copy.rowView(0).getClass());
+            copy.set(0, 0, 9.5);
+            assertEquals(1, source.get(0, 0));
+            assertEquals(1, expected.get(0, 0));
+        }
+        assertEquals(source, sameType.stackHorizontally(source, Integer.class));
+        assertEquals(List.of(1, 2, 3, 4), expected.flatten());
+    }
+
+    @Test
+    void defensiveCopiesNormalizeNarrowerBackingRows() {
+        // Public factories enforce exact row types. Use the trusted constructor to exercise the copy kernels' defensive paths.
+        final var source = Matrix.newResult(new Number[][] { new Integer[] { 1, 2 }, new Number[] { 3, 4 } }, Number.class, 2);
+        final var copied = source.copyRows(0, 2);
+        final var grown = source.reshapeAndPad(3, 2);
+        final var repeatedRows = source.repeatElements(2, 1);
+        final var repeatedMatrix = source.repeatMatrix(2, 1);
+        assertEquals(Matrix.wrap(new Number[][] { { 1, 2 }, { 3, 4 } }), copied);
+        assertEquals(Matrix.wrap(new Number[][] { { 1, 2 }, { 3, 4 }, { null, null } }), grown);
+        assertEquals(Matrix.wrap(new Number[][] { { 1, 2 }, { 1, 2 }, { 3, 4 }, { 3, 4 } }), repeatedRows);
+        assertEquals(Matrix.wrap(new Number[][] { { 1, 2 }, { 3, 4 }, { 1, 2 }, { 3, 4 } }), repeatedMatrix);
+
+        for (final var result : List.of(copied, grown, repeatedRows, repeatedMatrix)) {
+            assertEquals(Number[].class, result.rowView(0).getClass());
+            result.set(0, 0, 2.5);
+            assertEquals(1, source.get(0, 0));
+        }
+        assertEquals(1, repeatedRows.get(1, 0));
+        assertEquals(1, repeatedMatrix.get(2, 0));
+    }
+
+    @Test
+    void paddingFillsNewCellsAndKeepsRowsIndependent() {
+        final var paddedBytes = ByteMatrix.empty().resize(2, 0).pad(1, 1, 1, 2, (byte) 7);
+        assertEquals(ByteMatrix.wrap(new byte[][] { { 7, 7, 7 }, { 7, 7, 7 }, { 7, 7, 7 }, { 7, 7, 7 } }), paddedBytes);
+        paddedBytes.set(0, 0, (byte) 3);
+        assertEquals((byte) 7, paddedBytes.get(1, 0));
+        assertEquals(ByteMatrix.wrap(new byte[][] { { 0, 0 }, { 1, 2 }, { 0, 0 } }), ByteMatrix.wrap(new byte[][] { { 1, 2 } }).pad(1, 1, 0, 0, (byte) 0));
+        assertEquals(ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 7, 7 }, { 7, 7 } }), ByteMatrix.wrap(new byte[][] { { 1, 2 } }).pad(0, 2, 0, 0, (byte) 7));
+        assertEquals(ByteMatrix.wrap(new byte[][] { { 7, 7 }, { 7, 7 }, { 1, 2 } }), ByteMatrix.wrap(new byte[][] { { 1, 2 } }).pad(2, 0, 0, 0, (byte) 7));
+
+        final var paddedShorts = ShortMatrix.empty().resize(0, 2).pad(1, 2, 0, 0, (short) 9);
+        assertEquals(ShortMatrix.wrap(new short[][] { { 9, 9 }, { 9, 9 }, { 9, 9 } }), paddedShorts);
+        paddedShorts.set(0, 0, (short) 1);
+        assertEquals((short) 9, paddedShorts.get(1, 0));
+        assertEquals(ShortMatrix.wrap(new short[][] { { 0, 0 }, { 1, 2 }, { 0, 0 } }), ShortMatrix.wrap(new short[][] { { 1, 2 } }).pad(1, 1, 0, 0, (short) 0));
+        assertEquals(ShortMatrix.wrap(new short[][] { { 1, 2 }, { 9, 9 }, { 9, 9 } }), ShortMatrix.wrap(new short[][] { { 1, 2 } }).pad(0, 2, 0, 0, (short) 9));
+        assertEquals(ShortMatrix.wrap(new short[][] { { 9, 9 }, { 9, 9 }, { 1, 2 } }), ShortMatrix.wrap(new short[][] { { 1, 2 } }).pad(2, 0, 0, 0, (short) 9));
+
+        final var paddedFloats = FloatMatrix.empty().pad(2, 1, 1, 1, -0.0f);
+        assertEquals(FloatMatrix.wrap(new float[][] { { -0.0f, -0.0f }, { -0.0f, -0.0f }, { -0.0f, -0.0f } }), paddedFloats);
+        paddedFloats.set(0, 0, 1);
+        assertEquals(-0.0f, paddedFloats.get(1, 0));
+        final var paddedNonempty = FloatMatrix.wrap(new float[][] { { 1, 2 } }).pad(2, 0, 1, 1, -0.0f);
+        assertArrayEquals(new float[] { -0.0f, 1, 2, -0.0f }, paddedNonempty.rowCopy(2));
+        assertArrayEquals(new float[] { -0.0f, -0.0f, -0.0f, -0.0f }, paddedNonempty.rowCopy(1));
+    }
+
+    @Test
+    void setColumnOnRectangularMatricesCopiesEachInputValue() {
+        final var shorts = ShortMatrix.empty().resize(3, 2);
+        final var floats = FloatMatrix.empty().resize(3, 2);
+        final var doubles = DoubleMatrix.empty().resize(3, 2);
+        shorts.setColumn(1, new short[] { 1, 2, 3 });
+        floats.setColumn(1, new float[] { -0.0f, 2, Float.NaN });
+        doubles.setColumn(1, new double[] { -0.0, 2, Double.NaN });
+        assertEquals(ShortMatrix.wrap(new short[][] { { 0, 1 }, { 0, 2 }, { 0, 3 } }), shorts);
+        assertEquals(FloatMatrix.wrap(new float[][] { { 0, -0.0f }, { 0, 2 }, { 0, Float.NaN } }), floats);
+        assertEquals(DoubleMatrix.wrap(new double[][] { { 0, -0.0 }, { 0, 2 }, { 0, Double.NaN } }), doubles);
+    }
+
+    @Test
+    void singleRowCopiesOwnTheirRowsAndPreserveZeroWidth() {
+        final boolean[] booleans = { true, false };
+        final char[] chars = { 'a', 'b' };
+        final double[] doubles = { -0.0, 1 };
+        final var boolCopy = BooleanMatrix.copyOf(booleans);
+        final var charCopy = CharMatrix.copyOf(chars);
+        final var doubleCopy = DoubleMatrix.copyOf(doubles);
+        booleans[0] = false;
+        chars[0] = 'x';
+        doubles[0] = 2;
+        assertEquals(true, boolCopy.get(0, 0));
+        assertArrayEquals(new boolean[] { true, false }, boolCopy.flatten().toArray());
+        assertEquals('a', charCopy.get(0, 0));
+        assertEquals(-0.0, doubleCopy.get(0, 0));
+        assertEquals(BooleanMatrix.empty().resize(1, 0), BooleanMatrix.copyOf(new boolean[0]));
+        assertEquals(CharMatrix.empty().resize(1, 0), CharMatrix.copyOf(new char[0]));
+        assertEquals(DoubleMatrix.empty().resize(1, 0), DoubleMatrix.copyOf(new double[0]));
+        assertThrows(IllegalArgumentException.class, () -> DoubleMatrix.copyOf((double[]) null));
+        assertThrows(IllegalArgumentException.class, () -> CharMatrix.copyOf(new char[][] { null, chars }));
+        assertThrows(IllegalArgumentException.class, () -> FloatMatrix.copyOf((float[]) null));
     }
 
     @Nested
