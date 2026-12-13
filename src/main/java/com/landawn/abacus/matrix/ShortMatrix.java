@@ -14,8 +14,6 @@
 
 package com.landawn.abacus.matrix;
 
-import java.util.ArrayList;
-import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.random.RandomGenerator;
@@ -24,12 +22,10 @@ import com.landawn.abacus.util.Array;
 import com.landawn.abacus.util.Arrays;
 import com.landawn.abacus.util.InternalUtil;
 import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.Sheet.Point;
 import com.landawn.abacus.util.ShortList;
 import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.u.OptionalShort;
-import com.landawn.abacus.util.stream.ObjIteratorEx;
 import com.landawn.abacus.util.stream.ShortIteratorEx;
 import com.landawn.abacus.util.stream.ShortStream;
 import com.landawn.abacus.util.stream.Stream;
@@ -42,8 +38,10 @@ import com.landawn.abacus.util.stream.Stream;
  * structure but share each row array, so cell changes remain visible through both views while caller
  * row reassignment does not change the matrix. Duplicate row identities are rejected.
  * {@link #copyOf(short[]...)}, conversions, and mapping operations do not share mutable cell storage.
- * Operations producing a {@code 0 x 0} matrix return the shared empty singleton, while {@code 0 x N}
- * and {@code N x 0} results keep their shape.</p>
+ * Primitive results of shape {@code 0 x 0} reuse the target type's empty singleton.
+ * {@link #boxed()} and {@link #mapToObj(Throwables.ShortFunction, Class)} create a typed
+ * {@link Matrix} even for {@code 0 x 0}. Results of shape {@code 0 x N} or {@code N x 0}
+ * retain both dimensions.</p>
  *
  * <p>Cells introduced by growth or reshaping default to {@code 0} unless an overload accepts an
  * explicit fill value.</p>
@@ -159,6 +157,23 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
         return a.length == 0 && columnCount == 0 ? EMPTY_SHORT_MATRIX : new ShortMatrix(a, columnCount, true);
     }
 
+    /** Returns a zero-filled result for a validated shape, sharing only the 0 x 0 singleton. */
+    private static ShortMatrix newBlankResult(final int rowCount, final int columnCount) {
+        return rowCount == 0 && columnCount == 0 ? EMPTY_SHORT_MATRIX : wrapResult(newRows(rowCount, columnCount), columnCount);
+    }
+
+    /**
+     * Allocates a validated shape one row at a time. This avoids the cost of a
+     * multidimensional allocation on tall matrices and keeps zero-length rows distinct.
+     */
+    private static short[][] newRows(final int rowCount, final int columnCount) {
+        final short[][] rows = new short[rowCount][];
+        for (int i = 0; i < rowCount; i++) {
+            rows[i] = new short[columnCount];
+        }
+        return rows;
+    }
+
     /**
      * Returns the shared empty {@code 0x0} matrix instance.
      *
@@ -242,38 +257,11 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
             return EMPTY_SHORT_MATRIX;
         }
 
-        // Snapshot the outer array before validation so a concurrent write to `a` cannot swap in a null
-        // or jagged row between the check pass and the clone pass.
-        final short[][] rows = a.clone();
-        final short[] firstRow = rows[0];
+        final short[][] rows = snapshotRectangularRows(a);
+        final int columnCount = rows[0].length;
 
-        if (firstRow == null) {
-            throw new IllegalArgumentException("Row 0 cannot be null");
-        }
-
-        final int columnCount = firstRow.length;
-        final int len = rows.length;
-
-        for (int i = 1; i < len; i++) {
-            final short[] row = rows[i];
-
-            if (row == null) {
-                throw new IllegalArgumentException(formatMsg("Row {} cannot be null", i));
-            }
-
-            if (row.length != columnCount) {
-                throw new IllegalArgumentException(formatMsg(MSG_NOT_RECTANGULAR, columnCount, i, row.length));
-            }
-        }
-
-        if (columnCount == 0) {
-            for (int i = 0; i < len; i++) {
-                rows[i] = new short[0];
-            }
-        } else {
-            for (int i = 0; i < len; i++) {
-                rows[i] = rows[i].clone();
-            }
+        for (int i = 0; i < rows.length; i++) {
+            rows[i] = columnCount == 0 ? new short[0] : rows[i].clone();
         }
 
         return wrapResult(rows, columnCount);
@@ -360,14 +348,13 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * @see #randomRow(int)
      */
     public static ShortMatrix random(final int rowCount, final int columnCount) throws IllegalArgumentException {
-        N.checkArgument(rowCount >= 0, MSG_NEGATIVE_DIMENSION, cs.rowCount, rowCount);
-        N.checkArgument(columnCount >= 0, MSG_NEGATIVE_DIMENSION, cs.columnCount, columnCount);
+        checkNonNegativeShape(rowCount, columnCount);
 
         if (rowCount == 0 && columnCount == 0) {
             return EMPTY_SHORT_MATRIX;
         }
 
-        final short[][] a = new short[rowCount][columnCount];
+        final short[][] a = newRows(rowCount, columnCount);
 
         if (rowCount > 0 && columnCount > 0) {
             // Unpack four uniform 16-bit shorts per nextLong() and carry leftover 16-bit chunks across row boundaries.
@@ -441,22 +428,25 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      */
     public static ShortMatrix random(final int rowCount, final int columnCount, final RandomGenerator randomGenerator)
             throws IllegalArgumentException, RuntimeException {
-        N.checkArgument(rowCount >= 0, MSG_NEGATIVE_DIMENSION, cs.rowCount, rowCount);
-        N.checkArgument(columnCount >= 0, MSG_NEGATIVE_DIMENSION, cs.columnCount, columnCount);
+        checkNonNegativeShape(rowCount, columnCount);
         N.checkArgNotNull(randomGenerator, cs.randomGenerator);
 
         if (rowCount == 0 && columnCount == 0) {
             return EMPTY_SHORT_MATRIX;
         }
 
-        final short[][] a = new short[rowCount][columnCount];
+        // A user-supplied generator can fail on any draw. Allocate each row only
+        // when it is reached, preserving row-major draw order and distinct empty rows.
+        final short[][] a = new short[rowCount][];
 
-        if (columnCount > 0) {
-            for (final short[] ea : a) {
-                for (int i = 0; i < columnCount; i++) {
-                    ea[i] = (short) (randomGenerator.nextInt(BOUND) + Short.MIN_VALUE);
-                }
+        for (int i = 0; i < rowCount; i++) {
+            final short[] row = new short[columnCount];
+
+            for (int j = 0; j < columnCount; j++) {
+                row[j] = (short) (randomGenerator.nextInt(BOUND) + Short.MIN_VALUE);
             }
+
+            a[i] = row;
         }
 
         return wrapResult(a, columnCount);
@@ -690,7 +680,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
             return EMPTY_SHORT_MATRIX;
         }
 
-        final short[][] result = new short[len][len];
+        final short[][] result = newRows(len, len);
 
         if (hasMain && hasAnti) {
             // Write anti-diagonal first so mainDiagonal wins at the center cell when len is odd.
@@ -731,30 +721,24 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * }</pre>
      *
      * @param x the boxed {@code Short} matrix to convert; must not be {@code null}
-     * @return a new {@code ShortMatrix} with primitive short values and the same shape as {@code x}
-     *         (preserving degenerate {@code 0 x N} and {@code N x 0} shapes), or the shared
-     *         {@link #empty()} instance if {@code x} is {@code 0 x 0}
+     * @return a {@code ShortMatrix} with the same shape as {@code x}, using the shared {@link #empty()}
+     *         instance for {@code 0 x 0} and independent rows for every other shape
      * @throws IllegalArgumentException if {@code x} is {@code null}
+     * @throws ClassCastException if an unchecked conversion left a non-null cell of a type other than {@code Short}
      * @see #boxed()
      */
     public static ShortMatrix unbox(final Matrix<Short> x) throws IllegalArgumentException {
         N.checkArgNotNull(x, cs.x);
 
+        if (x.isEmpty()) {
+            return newBlankResult(x.rowCount, x.columnCount);
+        }
+
         final int rows = x.rowCount;
         final int cols = x.columnCount;
+        final short[][] result = newRows(rows, cols);
 
-        if (rows == 0 && cols == 0) {
-            return EMPTY_SHORT_MATRIX;
-        }
-
-        final short[][] result = new short[rows][cols];
-
-        if (rows == 0 || cols == 0) {
-            return wrapResult(result, cols);
-        }
-
-        // Read as Object[][] to tolerate a heap-polluted Matrix<Short> backed by Object[][];
-        // each element is checked via (Short) cast just like mapToShort.
+        // Erased matrices can have Object[][] storage. Check the individual cells when unboxing.
         final Object[][] src = x.a;
 
         if (Matrices.shouldRunInParallel(x, x.elementCount / BOXED_CELLS_PER_WORK_UNIT)) {
@@ -1549,7 +1533,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
         }
 
         if (Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachBlockInParallel(rowCount, columnCount, Short.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+            Matrices.forEachCallbackBlock(rowCount, columnCount, Short.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final short[] row = a[i];
 
@@ -1613,7 +1597,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
         }
 
         if (Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachBlockInParallel(rowCount, columnCount, Short.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+            Matrices.forEachCallbackBlock(rowCount, columnCount, Short.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final short[] row = a[i];
 
@@ -1677,7 +1661,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
         }
 
         if (Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachBlockInParallel(rowCount, columnCount, Short.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+            Matrices.forEachCallbackBlock(rowCount, columnCount, Short.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final short[] row = a[i];
 
@@ -1745,7 +1729,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
         }
 
         if (Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachBlockInParallel(rowCount, columnCount, Short.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+            Matrices.forEachCallbackBlock(rowCount, columnCount, Short.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final short[] row = a[i];
 
@@ -1806,17 +1790,17 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
     public <E extends Exception> ShortMatrix map(final Throwables.ShortUnaryOperator<E> mapper) throws IllegalArgumentException, E {
         N.checkArgNotNull(mapper, cs.mapper);
 
-        if (isEmpty()) {
-            return rowCount == 0 && columnCount == 0 ? EMPTY_SHORT_MATRIX : wrapResult(new short[rowCount][columnCount], columnCount);
+        if (rowCount == 0 && columnCount == 0) {
+            return EMPTY_SHORT_MATRIX;
         }
 
-        final short[][] result = new short[rowCount][columnCount];
+        final short[][] result = new short[rowCount][];
 
-        if (Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachBlockInParallel(rowCount, columnCount, Short.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+        if (!isEmpty() && Matrices.shouldRunInParallel(this)) {
+            Matrices.forEachCallbackBlock(rowCount, columnCount, Short.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final short[] row = a[i];
-                    final short[] resultRow = result[i];
+                    final short[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, short[]::new);
 
                     for (int j = fromCol; j < toCol; j++) {
                         resultRow[j] = mapper.applyAsShort(row[j]);
@@ -1826,11 +1810,13 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
         } else {
             for (int i = 0; i < rowCount; i++) {
                 final short[] row = a[i];
-                final short[] resultRow = result[i];
+                final short[] resultRow = new short[columnCount];
 
                 for (int j = 0; j < columnCount; j++) {
                     resultRow[j] = mapper.applyAsShort(row[j]);
                 }
+
+                result[i] = resultRow;
             }
         }
 
@@ -1880,17 +1866,14 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
         N.checkArgNotNull(mapper, cs.mapper);
         N.checkArgNotNull(targetElementType, cs.targetElementType);
 
-        final R[][] result = Matrices.newMatrixArray(rowCount, columnCount, targetElementType);
+        final Class<R> resultElementType = Matrices.normalizeElementType(targetElementType);
+        final R[][] result = ResultRows.newTable(resultElementType, rowCount);
 
-        if (isEmpty()) {
-            return Matrix.newResult(result, targetElementType, columnCount);
-        }
-
-        if (Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+        if (!isEmpty() && Matrices.shouldRunInParallel(this)) {
+            Matrices.forEachCallbackBlock(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final short[] row = a[i];
-                    final R[] resultRow = result[i];
+                    final R[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, resultElementType);
 
                     for (int j = fromCol; j < toCol; j++) {
                         resultRow[j] = mapper.apply(row[j]);
@@ -1900,15 +1883,17 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
         } else {
             for (int i = 0; i < rowCount; i++) {
                 final short[] row = a[i];
-                final R[] resultRow = result[i];
+                final R[] resultRow = Matrix.newIndependentRow(resultElementType, columnCount);
 
                 for (int j = 0; j < columnCount; j++) {
                     resultRow[j] = mapper.apply(row[j]);
                 }
+
+                result[i] = resultRow;
             }
         }
 
-        return Matrix.newResult(result, targetElementType, columnCount);
+        return Matrix.newResult(result, null, columnCount);
     }
 
     /**
@@ -2007,31 +1992,22 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * @throws IllegalArgumentException if {@code source} is {@code null}
      */
     public void copyFrom(final int destRowIndex, final int destColumnIndex, final short[][] source) throws IndexOutOfBoundsException, IllegalArgumentException {
-        if (destRowIndex < 0 || destRowIndex > rowCount) {
-            throw new IndexOutOfBoundsException(formatMsg("destRowIndex({}) must be in [0, rowCount({})]", destRowIndex, rowCount));
-        }
-        if (destColumnIndex < 0 || destColumnIndex > columnCount) {
-            throw new IndexOutOfBoundsException(formatMsg("destColumnIndex({}) must be in [0, columnCount({})]", destColumnIndex, columnCount));
-        }
-        N.checkArgNotNull(source, cs.source);
+        copyRowsFrom(destRowIndex, destColumnIndex, source);
+    }
 
-        if (destRowIndex == rowCount || destColumnIndex == columnCount || source.length == 0) {
-            return;
-        }
+    @Override
+    void copyRowsForward(final short[][] source, final int destRowIndex, final int destColumnIndex, final int rows, final int columns) {
+        for (int i = 0; i < rows; i++) {
+            final short[] row = source[i];
+            if (row == null || row.length == 0) {
+                continue;
+            }
 
-        final short[][] sourceSnapshot = snapshotRowsIfBackingRows(source, destRowIndex, destColumnIndex);
-        final int maxCopyCols = columnCount - destColumnIndex;
-
-        for (int i = 0, minLen = Math.min(rowCount - destRowIndex, sourceSnapshot.length); i < minLen; i++) {
-            final short[] srcRow = sourceSnapshot[i];
-
-            if (srcRow != null) {
-                final short[] dstRow = a[i + destRowIndex];
-                final int copyLen = Math.min(srcRow.length, maxCopyCols);
-
-                if (copyLen > 0 && !(srcRow == dstRow && destColumnIndex == 0)) {
-                    System.arraycopy(srcRow, 0, dstRow, destColumnIndex, copyLen);
-                }
+            final short[] destination = a[destRowIndex + i];
+            if (columns == 1 || row.length == 1) {
+                destination[destColumnIndex] = row[0];
+            } else if (row != destination || destColumnIndex != 0) {
+                System.arraycopy(row, 0, destination, destColumnIndex, Math.min(row.length, columns));
             }
         }
     }
@@ -2060,17 +2036,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      */
     @Override
     public ShortMatrix copy() {
-        if (rowCount == 0 && columnCount == 0) {
-            return EMPTY_SHORT_MATRIX;
-        }
-
-        final short[][] c = new short[rowCount][];
-
-        for (int i = 0; i < rowCount; i++) {
-            c[i] = a[i].clone();
-        }
-
-        return wrapResult(c, columnCount);
+        return copyRows(0, rowCount);
     }
 
     /**
@@ -2153,28 +2119,22 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
         final int newRowCount = toRowIndex - fromRowIndex;
         final int newColumnCount = toColumnIndex - fromColumnIndex;
 
-        if (newRowCount == 0 && newColumnCount == 0) {
-            return EMPTY_SHORT_MATRIX;
+        if (newColumnCount == columnCount) {
+            return copyRows(fromRowIndex, toRowIndex);
         }
 
         if (newRowCount == 0) {
-            return wrapResult(new short[0][], newColumnCount);
+            return newColumnCount == 0 ? EMPTY_SHORT_MATRIX : wrapResult(new short[0][], newColumnCount);
         }
 
         if (newColumnCount == 0) {
-            return wrapResult(new short[newRowCount][0], 0);
+            return newBlankResult(newRowCount, 0);
         }
 
         final short[][] c = new short[newRowCount][];
 
-        if (fromColumnIndex == 0 && toColumnIndex == columnCount) {
-            for (int i = fromRowIndex; i < toRowIndex; i++) {
-                c[i - fromRowIndex] = a[i].clone();
-            }
-        } else {
-            for (int i = fromRowIndex; i < toRowIndex; i++) {
-                c[i - fromRowIndex] = java.util.Arrays.copyOfRange(a[i], fromColumnIndex, toColumnIndex);
-            }
+        for (int i = fromRowIndex; i < toRowIndex; i++) {
+            c[i - fromRowIndex] = java.util.Arrays.copyOfRange(a[i], fromColumnIndex, toColumnIndex);
         }
 
         return wrapResult(c, newColumnCount);
@@ -2277,43 +2237,13 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * @see #pad(int, int, int, int, short)
      */
     public ShortMatrix resize(final int newRowCount, final int newColumnCount, final short defaultValue) throws IllegalArgumentException {
-        N.checkArgument(newRowCount >= 0, MSG_NEGATIVE_DIMENSION, cs.newRowCount, newRowCount);
-        N.checkArgument(newColumnCount >= 0, MSG_NEGATIVE_DIMENSION, cs.newColumnCount, newColumnCount);
+        checkNewShape(newRowCount, newColumnCount);
 
         if (newRowCount <= rowCount && newColumnCount <= columnCount) {
             return copyRegion(0, newRowCount, 0, newColumnCount);
         }
 
-        if (newColumnCount == 0) {
-            return wrapResult(new short[newRowCount][0], 0);
-        }
-
-        final boolean fillDefaultValue = defaultValue != SHORT_0;
-        final short[][] result = new short[newRowCount][];
-        final int copiedRowCount = Math.min(rowCount, newRowCount);
-        final boolean fillTrailingCols = fillDefaultValue && columnCount < newColumnCount;
-
-        for (int i = 0; i < copiedRowCount; i++) {
-            final short[] row = java.util.Arrays.copyOf(a[i], newColumnCount);
-
-            if (fillTrailingCols) {
-                java.util.Arrays.fill(row, columnCount, newColumnCount, defaultValue);
-            }
-
-            result[i] = row;
-        }
-
-        for (int i = copiedRowCount; i < newRowCount; i++) {
-            final short[] row = new short[newColumnCount];
-
-            if (fillDefaultValue) {
-                java.util.Arrays.fill(row, defaultValue);
-            }
-
-            result[i] = row;
-        }
-
-        return wrapResult(result, newColumnCount);
+        return copyWithPadding(newRowCount, newColumnCount, 0, 0, defaultValue);
     }
 
     /**
@@ -2411,129 +2341,52 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      */
     public ShortMatrix pad(final int padTop, final int padBottom, final int padLeft, final int padRight, final short defaultValue)
             throws IllegalArgumentException {
-        N.checkArgument(padTop >= 0, MSG_NEGATIVE_DIMENSION, cs.padTop, padTop);
-        N.checkArgument(padBottom >= 0, MSG_NEGATIVE_DIMENSION, cs.padBottom, padBottom);
-        N.checkArgument(padLeft >= 0, MSG_NEGATIVE_DIMENSION, cs.padLeft, padLeft);
-        N.checkArgument(padRight >= 0, MSG_NEGATIVE_DIMENSION, cs.padRight, padRight);
-
-        if ((long) padTop + rowCount + padBottom > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException("Result row count overflow: " + padTop + " + " + rowCount + " + " + padBottom + " exceeds Integer.MAX_VALUE");
-        }
-
-        if ((long) padLeft + columnCount + padRight > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException(
-                    "Result column count overflow: " + padLeft + " + " + columnCount + " + " + padRight + " exceeds Integer.MAX_VALUE");
-        }
+        checkPadding(padTop, padBottom, padLeft, padRight);
 
         if (padTop == 0 && padBottom == 0 && padLeft == 0 && padRight == 0) {
             return copy();
         }
 
-        final int newRowCount = padTop + rowCount + padBottom;
-        final int newColumnCount = padLeft + columnCount + padRight;
-        final boolean fillDefaultValue = defaultValue != SHORT_0 && newColumnCount > 0;
+        return copyWithPadding(padTop + rowCount + padBottom, padLeft + columnCount + padRight, padTop, padLeft, defaultValue);
+    }
 
-        if (newRowCount == 0 || newColumnCount == 0 || ((rowCount == 0 || columnCount == 0) && !fillDefaultValue)) {
-            return wrapResult(new short[newRowCount][newColumnCount], newColumnCount);
+    /** Copies the retained rectangle and fills only the cells outside it. Both resize and pad validate the dimensions first. */
+    private ShortMatrix copyWithPadding(final int newRowCount, final int newColumnCount, final int padTop, final int padLeft, final short defaultValue) {
+        if (newRowCount == 0 || newColumnCount == 0) {
+            return newBlankResult(newRowCount, newColumnCount);
         }
 
-        if (rowCount == 0 || columnCount == 0) {
-            // Every cell in the padded matrix is defaultValue: fill one template row and clone the rest.
-            final short[][] b = new short[newRowCount][];
-            final short[] template = new short[newColumnCount];
-            java.util.Arrays.fill(template, defaultValue);
-            b[0] = template;
+        final boolean fill = defaultValue != SHORT_0;
+        final short[][] result = new short[newRowCount][];
+        final int retainedRows = columnCount == 0 ? 0 : Math.min(rowCount, newRowCount - padTop);
+        final int retainedColumns = Math.min(columnCount, newColumnCount - padLeft);
+        final int rightStart = padLeft + retainedColumns;
+        final boolean fillLeft = fill && padLeft > 0;
+        final boolean fillRight = fill && rightStart < newColumnCount;
 
-            for (int i = 1; i < newRowCount; i++) {
-                b[i] = template.clone();
+        for (int i = 0; i < retainedRows; i++) {
+            final short[] row = new short[newColumnCount];
+            System.arraycopy(a[i], 0, row, padLeft, retainedColumns);
+            if (fillLeft) {
+                java.util.Arrays.fill(row, 0, padLeft, defaultValue);
             }
-
-            return wrapResult(b, newColumnCount);
+            if (fillRight) {
+                java.util.Arrays.fill(row, rightStart, newColumnCount, defaultValue);
+            }
+            result[padTop + i] = row;
         }
 
-        if (!fillDefaultValue) {
-            if (padLeft == 0 && padRight == 0) {
-                final short[][] b = new short[newRowCount][];
-
-                for (int i = 0; i < padTop; i++) {
-                    b[i] = new short[newColumnCount];
-                }
-
-                for (int i = 0; i < rowCount; i++) {
-                    b[padTop + i] = a[i].clone();
-                }
-
-                for (int i = padTop + rowCount; i < newRowCount; i++) {
-                    b[i] = new short[newColumnCount];
-                }
-
-                return wrapResult(b, newColumnCount);
+        // Walk the top and bottom padding as one range, skipping the retained rows.
+        final int paddingRows = newRowCount - retainedRows;
+        for (int i = 0; i < paddingRows; i++) {
+            final short[] row = new short[newColumnCount];
+            if (fill) {
+                java.util.Arrays.fill(row, defaultValue);
             }
-
-            final short[][] b = new short[newRowCount][newColumnCount];
-
-            for (int i = 0; i < rowCount; i++) {
-                System.arraycopy(a[i], 0, b[padTop + i], padLeft, columnCount);
-            }
-
-            return wrapResult(b, newColumnCount);
+            result[i < padTop ? i : i + retainedRows] = row;
         }
 
-        final short[][] b = new short[newRowCount][];
-        short[] filledRowTemplate = null;
-
-        if (padTop + padBottom > 0) {
-            filledRowTemplate = new short[newColumnCount];
-            java.util.Arrays.fill(filledRowTemplate, defaultValue);
-        }
-
-        boolean templateUsed = false;
-
-        if (padTop > 0) {
-            b[0] = filledRowTemplate;
-            templateUsed = true;
-
-            for (int i = 1; i < padTop; i++) {
-                b[i] = filledRowTemplate.clone();
-            }
-        }
-
-        final int rightStart = padLeft + columnCount;
-
-        if (padLeft == 0 && padRight == 0) {
-            for (int i = 0; i < rowCount; i++) {
-                b[padTop + i] = a[i].clone();
-            }
-        } else {
-            for (int i = 0; i < rowCount; i++) {
-                final short[] destRow = new short[newColumnCount];
-                System.arraycopy(a[i], 0, destRow, padLeft, columnCount);
-
-                if (padLeft > 0) {
-                    java.util.Arrays.fill(destRow, 0, padLeft, defaultValue);
-                }
-
-                if (padRight > 0) {
-                    java.util.Arrays.fill(destRow, rightStart, newColumnCount, defaultValue);
-                }
-
-                b[padTop + i] = destRow;
-            }
-        }
-
-        if (padBottom > 0) {
-            int i = padTop + rowCount;
-
-            if (!templateUsed) {
-                b[i++] = filledRowTemplate;
-            }
-
-            for (; i < newRowCount; i++) {
-                b[i] = filledRowTemplate.clone();
-            }
-        }
-
-        return wrapResult(b, newColumnCount);
+        return wrapResult(result, newColumnCount);
     }
 
     /**
@@ -2571,43 +2424,6 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
     }
 
     /**
-     * Reverses the order of rows in-place (vertical flip).
-     * This modifies the current matrix; the order of rows is reversed top-to-bottom
-     * while the order of elements within each row remains unchanged.
-     *
-     * <p>This is an in-place operation that modifies the current matrix.
-     * For a non-destructive version that returns a new matrix, use {@link #flipVertically()}.</p>
-     *
-     * <p>This operation swaps backing row array references rather than copying elements. Any live row
-     * reference previously obtained via {@link #rowView(int)} or {@link #unsafeBackingArray()} therefore
-     * moves with its row to the reflected row index.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * ShortMatrix matrix = ShortMatrix.wrap(new short[][] {{1, 2}, {3, 4}, {5, 6}});
-     * matrix.flipVerticallyInPlace();
-     * matrix.rowCopy(0);                      // returns [5, 6]
-     * matrix.rowCopy(2);                      // returns [1, 2]
-     *
-     * ShortMatrix single = ShortMatrix.wrap(new short[][] {{1, 2}});
-     * single.flipVerticallyInPlace();
-     * single.rowCopy(0);                           // returns [1, 2] (single row unchanged)
-     * ShortMatrix.empty().flipVerticallyInPlace(); // no-op on empty matrix
-     * }</pre>
-     *
-     * @see #flipVertically()
-     * @see #flipHorizontallyInPlace()
-     */
-    @Override
-    public void flipVerticallyInPlace() {
-        for (int l = 0, h = rowCount - 1; l < h; l++, h--) {
-            final short[] tmp = a[l];
-            a[l] = a[h];
-            a[h] = tmp;
-        }
-    }
-
-    /**
      * Returns a new matrix that is a horizontal flip of this matrix (columns in reversed order).
      * Each row is reversed left-to-right (the leftmost element becomes rightmost).
      * The original matrix is not modified.
@@ -2631,23 +2447,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      */
     @Override
     public ShortMatrix flipHorizontally() {
-        if (columnCount < 2) {
-            return copy();
-        }
-
-        final short[][] c = new short[rowCount][columnCount];
-        final int lastCol = columnCount - 1;
-
-        for (int i = 0; i < rowCount; i++) {
-            final short[] srcRow = a[i];
-            final short[] dstRow = c[i];
-
-            for (int j = 0; j < columnCount; j++) {
-                dstRow[j] = srcRow[lastCol - j];
-            }
-        }
-
-        return wrapResult(c, columnCount);
+        return reverseColumns(false);
     }
 
     /**
@@ -2716,79 +2516,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      */
     @Override
     public ShortMatrix rotate90() {
-        if (rowCount == 0 && columnCount == 0) {
-            return EMPTY_SHORT_MATRIX;
-        }
-
-        final short[][] c = new short[columnCount][rowCount];
-
-        if (isEmpty()) {
-            return wrapResult(c, rowCount);
-        }
-
-        if (shouldTileTranspose(rowCount, columnCount)) {
-            // Put whichever matrix has more rows on the outer tile loop so its row headers are swept once,
-            // while keeping destination row i outer inside each tile for sequential stores into dstRow.
-            if (rowCount <= columnCount) {
-                for (int bi = 0; bi < columnCount;) {
-                    final int iEnd = columnCount - bi > TRANSPOSE_TILE_SIZE ? bi + TRANSPOSE_TILE_SIZE : columnCount;
-
-                    for (int bj = 0; bj < rowCount;) {
-                        final int jEnd = rowCount - bj > TRANSPOSE_TILE_SIZE ? bj + TRANSPOSE_TILE_SIZE : rowCount;
-
-                        for (int i = bi; i < iEnd; i++) {
-                            final short[] dstRow = c[i];
-
-                            for (int j = bj; j < jEnd; j++) {
-                                dstRow[j] = a[rowCount - j - 1][i];
-                            }
-                        }
-
-                        bj = jEnd;
-                    }
-
-                    bi = iEnd;
-                }
-            } else {
-                for (int bj = 0; bj < rowCount;) {
-                    final int jEnd = rowCount - bj > TRANSPOSE_TILE_SIZE ? bj + TRANSPOSE_TILE_SIZE : rowCount;
-
-                    for (int bi = 0; bi < columnCount;) {
-                        final int iEnd = columnCount - bi > TRANSPOSE_TILE_SIZE ? bi + TRANSPOSE_TILE_SIZE : columnCount;
-
-                        for (int i = bi; i < iEnd; i++) {
-                            final short[] dstRow = c[i];
-
-                            for (int j = bj; j < jEnd; j++) {
-                                dstRow[j] = a[rowCount - j - 1][i];
-                            }
-                        }
-
-                        bi = iEnd;
-                    }
-
-                    bj = jEnd;
-                }
-            }
-        } else if (rowCount <= columnCount) {
-            for (int j = 0; j < rowCount; j++) {
-                final short[] srcRow = a[rowCount - j - 1];
-
-                for (int i = 0; i < columnCount; i++) {
-                    c[i][j] = srcRow[i];
-                }
-            }
-        } else {
-            for (int i = 0; i < columnCount; i++) {
-                final short[] dstRow = c[i];
-
-                for (int j = 0; j < rowCount; j++) {
-                    dstRow[j] = a[rowCount - j - 1][i];
-                }
-            }
-        }
-
-        return wrapResult(c, rowCount);
+        return transposeCopy(TransposeOrder.CLOCKWISE);
     }
 
     /**
@@ -2815,27 +2543,30 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      */
     @Override
     public ShortMatrix rotate180() {
-        if (rowCount == 0 && columnCount == 0) {
-            return EMPTY_SHORT_MATRIX;
-        }
+        return reverseColumns(true);
+    }
 
+    /** A half turn reverses both axes, so only the source row differs from a horizontal flip. */
+    private ShortMatrix reverseColumns(final boolean reverseRowOrder) {
         if (columnCount < 2) {
-            return flipVertically();
+            return reverseRowOrder ? flipVertically() : copy();
         }
 
-        final short[][] c = new short[rowCount][columnCount];
-        final int lastCol = columnCount - 1;
+        final short[][] result = new short[rowCount][];
+        final int lastColumn = columnCount - 1;
 
         for (int i = 0; i < rowCount; i++) {
-            final short[] srcRow = a[rowCount - i - 1];
-            final short[] dstRow = c[i];
+            final short[] srcRow = a[reverseRowOrder ? rowCount - i - 1 : i];
+            final short[] dstRow = new short[columnCount];
 
             for (int j = 0; j < columnCount; j++) {
-                dstRow[j] = srcRow[lastCol - j];
+                dstRow[j] = srcRow[lastColumn - j];
             }
+
+            result[i] = dstRow;
         }
 
-        return wrapResult(c, columnCount);
+        return wrapResult(result, columnCount);
     }
 
     /**
@@ -2868,82 +2599,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      */
     @Override
     public ShortMatrix rotate270() {
-        if (rowCount == 0 && columnCount == 0) {
-            return EMPTY_SHORT_MATRIX;
-        }
-
-        final short[][] c = new short[columnCount][rowCount];
-
-        if (isEmpty()) {
-            return wrapResult(c, rowCount);
-        }
-
-        if (shouldTileTranspose(rowCount, columnCount)) {
-            // Put whichever matrix has more rows on the outer tile loop so its row headers are swept once,
-            // while keeping destination row i outer inside each tile for sequential stores into dstRow.
-            if (rowCount <= columnCount) {
-                for (int bi = 0; bi < columnCount;) {
-                    final int iEnd = columnCount - bi > TRANSPOSE_TILE_SIZE ? bi + TRANSPOSE_TILE_SIZE : columnCount;
-
-                    for (int bj = 0; bj < rowCount;) {
-                        final int jEnd = rowCount - bj > TRANSPOSE_TILE_SIZE ? bj + TRANSPOSE_TILE_SIZE : rowCount;
-
-                        for (int i = bi; i < iEnd; i++) {
-                            final short[] dstRow = c[i];
-                            final int srcCol = columnCount - i - 1;
-
-                            for (int j = bj; j < jEnd; j++) {
-                                dstRow[j] = a[j][srcCol];
-                            }
-                        }
-
-                        bj = jEnd;
-                    }
-
-                    bi = iEnd;
-                }
-            } else {
-                for (int bj = 0; bj < rowCount;) {
-                    final int jEnd = rowCount - bj > TRANSPOSE_TILE_SIZE ? bj + TRANSPOSE_TILE_SIZE : rowCount;
-
-                    for (int bi = 0; bi < columnCount;) {
-                        final int iEnd = columnCount - bi > TRANSPOSE_TILE_SIZE ? bi + TRANSPOSE_TILE_SIZE : columnCount;
-
-                        for (int i = bi; i < iEnd; i++) {
-                            final short[] dstRow = c[i];
-                            final int srcCol = columnCount - i - 1;
-
-                            for (int j = bj; j < jEnd; j++) {
-                                dstRow[j] = a[j][srcCol];
-                            }
-                        }
-
-                        bi = iEnd;
-                    }
-
-                    bj = jEnd;
-                }
-            }
-        } else if (rowCount <= columnCount) {
-            for (int j = 0; j < rowCount; j++) {
-                final short[] srcRow = a[j];
-
-                for (int i = 0; i < columnCount; i++) {
-                    c[i][j] = srcRow[columnCount - i - 1];
-                }
-            }
-        } else {
-            for (int i = 0; i < columnCount; i++) {
-                final short[] dstRow = c[i];
-                final int srcCol = columnCount - i - 1;
-
-                for (int j = 0; j < rowCount; j++) {
-                    dstRow[j] = a[j][srcCol];
-                }
-            }
-        }
-
-        return wrapResult(c, rowCount);
+        return transposeCopy(TransposeOrder.COUNTERCLOCKWISE);
     }
 
     /**
@@ -2970,79 +2626,67 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      */
     @Override
     public ShortMatrix transpose() {
+        return transposeCopy(TransposeOrder.PLAIN);
+    }
+
+    /**
+     * Copies columns into rows. A clockwise turn reverses the source rows, and a
+     * counterclockwise turn reverses the destination rows.
+     */
+    private ShortMatrix transposeCopy(final TransposeOrder order) {
         if (rowCount == 0 && columnCount == 0) {
             return EMPTY_SHORT_MATRIX;
         }
 
-        final short[][] c = new short[columnCount][rowCount];
+        final short[][] result = newRows(columnCount, rowCount);
 
-        if (isEmpty()) {
-            return wrapResult(c, rowCount);
+        final boolean reverseRows = order == TransposeOrder.CLOCKWISE;
+        final boolean reverseColumns = order == TransposeOrder.COUNTERCLOCKWISE;
+        // On a wide matrix, finish a group of destination rows together. On a tall
+        // matrix, sweep all columns of each source strip before loading the next strip.
+        final boolean tiled = shouldTileTranspose(rowCount, columnCount);
+        final int columnStep = tiled && columnCount >= rowCount ? TRANSPOSE_TILE_SIZE : columnCount;
+        final int rowStep = tiled ? TRANSPOSE_TILE_SIZE : rowCount;
+
+        for (int col = 0; col < columnCount;) {
+            final int colEnd = col + Math.min(columnStep, columnCount - col);
+
+            for (int row = 0; row < rowCount;) {
+                final int rowEnd = row + Math.min(rowStep, rowCount - row);
+                transposeTile(a, result, row, rowEnd, col, colEnd, reverseRows, reverseColumns);
+                row = rowEnd;
+            }
+
+            col = colEnd;
         }
 
-        if (shouldTileTranspose(rowCount, columnCount)) {
-            // Put whichever matrix has more rows on the outer tile loop so its row headers are swept once,
-            // while keeping destination row i outer inside each tile for sequential stores into dstRow.
-            if (rowCount <= columnCount) {
-                for (int bi = 0; bi < columnCount;) {
-                    final int iEnd = columnCount - bi > TRANSPOSE_TILE_SIZE ? bi + TRANSPOSE_TILE_SIZE : columnCount;
+        return wrapResult(result, rowCount);
+    }
 
-                    for (int bj = 0; bj < rowCount;) {
-                        final int jEnd = rowCount - bj > TRANSPOSE_TILE_SIZE ? bj + TRANSPOSE_TILE_SIZE : rowCount;
+    /** Writes contiguous destination slices, choosing the source direction once per tile. */
+    private static void transposeTile(final short[][] src, final short[][] dst, final int row, final int rowEnd, final int col, final int colEnd,
+            final boolean reverseRows, final boolean reverseColumns) {
+        if (reverseRows) {
+            final int lastRow = src.length - 1;
 
-                        for (int i = bi; i < iEnd; i++) {
-                            final short[] dstRow = c[i];
+            for (int i = col; i < colEnd; i++) {
+                final short[] dstRow = dst[i];
 
-                            for (int j = bj; j < jEnd; j++) {
-                                dstRow[j] = a[j][i];
-                            }
-                        }
-
-                        bj = jEnd;
-                    }
-
-                    bi = iEnd;
-                }
-            } else {
-                for (int bj = 0; bj < rowCount;) {
-                    final int jEnd = rowCount - bj > TRANSPOSE_TILE_SIZE ? bj + TRANSPOSE_TILE_SIZE : rowCount;
-
-                    for (int bi = 0; bi < columnCount;) {
-                        final int iEnd = columnCount - bi > TRANSPOSE_TILE_SIZE ? bi + TRANSPOSE_TILE_SIZE : columnCount;
-
-                        for (int i = bi; i < iEnd; i++) {
-                            final short[] dstRow = c[i];
-
-                            for (int j = bj; j < jEnd; j++) {
-                                dstRow[j] = a[j][i];
-                            }
-                        }
-
-                        bi = iEnd;
-                    }
-
-                    bj = jEnd;
-                }
-            }
-        } else if (rowCount <= columnCount) {
-            for (int j = 0; j < rowCount; j++) {
-                final short[] srcRow = a[j];
-
-                for (int i = 0; i < columnCount; i++) {
-                    c[i][j] = srcRow[i];
+                for (int j = row; j < rowEnd; j++) {
+                    dstRow[j] = src[lastRow - j][i];
                 }
             }
         } else {
-            for (int i = 0; i < columnCount; i++) {
-                final short[] dstRow = c[i];
+            final int lastColumn = dst.length - 1;
 
-                for (int j = 0; j < rowCount; j++) {
-                    dstRow[j] = a[j][i];
+            for (int i = col; i < colEnd; i++) {
+                final short[] dstRow = dst[reverseColumns ? lastColumn - i : i];
+
+                for (int j = row; j < rowEnd; j++) {
+                    dstRow[j] = src[j][i];
                 }
             }
         }
-
-        return wrapResult(c, rowCount);
     }
 
     /**
@@ -3069,26 +2713,20 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      *
      * @param newRowCount the number of rows in the reshaped matrix; must be {@code >= 0}
      * @param newColumnCount the number of columns in the reshaped matrix; must be {@code >= 0}
-     * @return a new {@code ShortMatrix} with the specified dimensions
+     * @return a {@code ShortMatrix} with the requested dimensions and independent rows,
+     *         or the shared {@link #empty()} instance when both dimensions are zero
      * @throws IllegalArgumentException if either dimension is negative or the new shape is too small to hold every existing element
      */
     @Override
     public ShortMatrix reshapeAndPad(final int newRowCount, final int newColumnCount) throws IllegalArgumentException {
-        N.checkArgument(newRowCount >= 0, MSG_NEGATIVE_DIMENSION, cs.newRowCount, newRowCount);
-        N.checkArgument(newColumnCount >= 0, MSG_NEGATIVE_DIMENSION, cs.newColumnCount, newColumnCount);
-        N.checkArgument((long) newRowCount * newColumnCount >= elementCount, "New shape [{}x{}={}] is too small to hold all {} elements", newRowCount,
-                newColumnCount, (long) newRowCount * newColumnCount, elementCount);
+        checkReshapeAndPadShape(newRowCount, newColumnCount);
 
         if (newRowCount == rowCount && newColumnCount == columnCount) {
             return copy();
         }
 
-        if (newRowCount == 0 && newColumnCount == 0) {
-            return EMPTY_SHORT_MATRIX;
-        }
-
-        if (newRowCount == 0 || newColumnCount == 0 || isEmpty()) {
-            return wrapResult(new short[newRowCount][newColumnCount], newColumnCount);
+        if (isEmpty()) {
+            return newBlankResult(newRowCount, newColumnCount);
         }
 
         if (newColumnCount == columnCount) {
@@ -3105,10 +2743,41 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
             return wrapResult(c, columnCount);
         }
 
-        final short[][] c = new short[newRowCount][newColumnCount];
-        final int rowLen = (int) Math.min(newRowCount, ceilDiv(elementCount, newColumnCount));
+        if (newColumnCount == 1) {
+            // Build each single-cell row directly. The shape check guarantees that
+            // every source cell fits and that the destination index fits in an int.
+            final short[][] c = new short[newRowCount][];
+            int dest = 0;
 
-        if (rowCount == 1) {
+            for (final short[] row : a) {
+                for (final short value : row) {
+                    c[dest++] = new short[] { value };
+                }
+            }
+
+            while (dest < newRowCount) {
+                c[dest++] = new short[1];
+            }
+
+            return wrapResult(c, 1);
+        }
+
+        final short[][] c = newRows(newRowCount, newColumnCount);
+        final int rowLen = (int) ceilDiv(elementCount, newColumnCount);
+
+        if (columnCount == 1) {
+            // A scalar load avoids one arraycopy per source cell.
+            int src = 0;
+
+            for (int i = 0; i < rowLen; i++) {
+                final short[] dstRow = c[i];
+                final int limit = Math.min(newColumnCount, rowCount - src);
+
+                for (int j = 0; j < limit; j++) {
+                    dstRow[j] = a[src++][0];
+                }
+            }
+        } else if (rowCount == 1) {
             final short[] srcRow0 = a[0];
 
             for (int i = 0; i < rowLen; i++) {
@@ -3167,7 +2836,8 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      *
      * @param rowRepeats number of times to repeat each element in row direction; must be {@code > 0}
      * @param columnRepeats number of times to repeat each element in column direction; must be {@code > 0}
-     * @return a new {@code ShortMatrix} with dimensions {@code (rowCount * rowRepeats) × (columnCount * columnRepeats)}
+     * @return a matrix of shape {@code (rowCount * rowRepeats) × (columnCount * columnRepeats)}.
+     *         Each dimension scales independently, including when one is zero. A {@code 0 x 0} result uses {@link #empty()}.
      * @throws IllegalArgumentException if rowRepeats or columnRepeats is not positive,
      *         or if the resulting dimensions would overflow {@code Integer.MAX_VALUE}
      * @see #repeatMatrix(int, int)
@@ -3175,15 +2845,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      */
     @Override
     public ShortMatrix repeatElements(final int rowRepeats, final int columnRepeats) throws IllegalArgumentException {
-        N.checkArgument(rowRepeats > 0 && columnRepeats > 0, MSG_REPEATS_NOT_POSITIVE, rowRepeats, columnRepeats);
-
-        // Check for overflow before allocation
-        if ((long) rowCount * rowRepeats > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException("Result row count overflow: " + rowCount + " * " + rowRepeats + " exceeds Integer.MAX_VALUE");
-        }
-        if ((long) columnCount * columnRepeats > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException("Result column count overflow: " + columnCount + " * " + columnRepeats + " exceeds Integer.MAX_VALUE");
-        }
+        checkRepeatShape(rowRepeats, columnRepeats);
 
         if (rowRepeats == 1 && columnRepeats == 1) {
             return copy();
@@ -3192,12 +2854,8 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
         final int newRowCount = rowCount * rowRepeats;
         final int newColumnCount = columnCount * columnRepeats;
 
-        if (newRowCount == 0 && newColumnCount == 0) {
-            return EMPTY_SHORT_MATRIX;
-        }
-
         if (isEmpty()) {
-            return wrapResult(new short[newRowCount][newColumnCount], newColumnCount);
+            return newBlankResult(newRowCount, newColumnCount);
         }
 
         // Allocate rows lazily and clone repeated rows to skip upfront zero-filling of destination storage.
@@ -3259,7 +2917,8 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      *
      * @param rowRepeats number of times to repeat the matrix vertically; must be {@code > 0}
      * @param columnRepeats number of times to repeat the matrix horizontally; must be {@code > 0}
-     * @return a new {@code ShortMatrix} with dimensions {@code (rowCount * rowRepeats) × (columnCount * columnRepeats)}
+     * @return a matrix of shape {@code (rowCount * rowRepeats) × (columnCount * columnRepeats)}.
+     *         Each dimension scales independently, including when one is zero. A {@code 0 x 0} result uses {@link #empty()}.
      * @throws IllegalArgumentException if rowRepeats or columnRepeats is not positive,
      *         or if the resulting dimensions would overflow {@code Integer.MAX_VALUE}
      * @see #repeatElements(int, int)
@@ -3267,15 +2926,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      */
     @Override
     public ShortMatrix repeatMatrix(final int rowRepeats, final int columnRepeats) throws IllegalArgumentException {
-        N.checkArgument(rowRepeats > 0 && columnRepeats > 0, MSG_REPEATS_NOT_POSITIVE, rowRepeats, columnRepeats);
-
-        // Check for overflow before allocation
-        if ((long) rowCount * rowRepeats > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException("Result row count overflow: " + rowCount + " * " + rowRepeats + " exceeds Integer.MAX_VALUE");
-        }
-        if ((long) columnCount * columnRepeats > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException("Result column count overflow: " + columnCount + " * " + columnRepeats + " exceeds Integer.MAX_VALUE");
-        }
+        checkRepeatShape(rowRepeats, columnRepeats);
 
         if (rowRepeats == 1 && columnRepeats == 1) {
             return copy();
@@ -3284,12 +2935,8 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
         final int newRowCount = rowCount * rowRepeats;
         final int newColumnCount = columnCount * columnRepeats;
 
-        if (newRowCount == 0 && newColumnCount == 0) {
-            return EMPTY_SHORT_MATRIX;
-        }
-
         if (isEmpty()) {
-            return wrapResult(new short[newRowCount][newColumnCount], newColumnCount);
+            return newBlankResult(newRowCount, newColumnCount);
         }
 
         // Outer-j keeps each tiled template row hot in L1 while cloning all vertical repeats,
@@ -3338,26 +2985,35 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      */
     @Override
     public ShortList flatten() throws IllegalStateException {
-        // Check for overflow before allocation
-        if (elementCount > Integer.MAX_VALUE) {
-            throw new IllegalStateException("Matrix too large to flatten: " + rowCount + " x " + columnCount);
+        return isEmpty() ? new ShortList(0) : ShortList.of(copyRowMajor(a, 0, 0, flatArrayLength()));
+    }
+
+    /** Copies a non-empty row-major range ending at a row boundary. Only the first row can be partial. */
+    private static short[] copyRowMajor(final short[][] rows, int row, final int column, final int length) {
+        final int width = rows[row].length;
+        if (column == 0 && length == width) {
+            return rows[row].clone();
         }
 
-        if (elementCount == 0) {
-            return new ShortList();
+        final short[] result = new short[length];
+        if (width == 1) {
+            // A scalar load avoids one arraycopy call per element on a column vector.
+            for (int i = 0; i < length; i++) {
+                result[i] = rows[row + i][0];
+            }
+        } else {
+            int offset = 0;
+            if (column != 0) {
+                offset = width - column;
+                System.arraycopy(rows[row++], column, result, 0, offset);
+            }
+
+            for (; offset < length; offset += width) {
+                System.arraycopy(rows[row++], 0, result, offset, width);
+            }
         }
 
-        if (rowCount == 1) {
-            return ShortList.of(a[0].clone());
-        }
-
-        final short[] result = new short[(int) elementCount];
-
-        for (int i = 0, offset = 0; i < rowCount; i++, offset += columnCount) {
-            System.arraycopy(a[i], 0, result, offset, columnCount);
-        }
-
-        return ShortList.of(result);
+        return result;
     }
 
     /**
@@ -3403,25 +3059,22 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
             return;
         }
 
-        if (elementCount > Integer.MAX_VALUE) {
-            throw new IllegalStateException("Matrix too large to flatten: " + rowCount + " x " + columnCount);
-        }
-
         if (columnCount == 0) {
             action.accept(new short[0]);
             return;
         }
 
-        final short[] flat = new short[(int) elementCount];
-
-        for (int i = 0, offset = 0; i < rowCount; i++, offset += columnCount) {
-            System.arraycopy(a[i], 0, flat, offset, columnCount);
-        }
-
+        final short[] flat = copyRowMajor(a, 0, 0, flatArrayLength());
         action.accept(flat);
 
-        for (int i = 0, offset = 0; i < rowCount; i++, offset += columnCount) {
-            System.arraycopy(flat, offset, a[i], 0, columnCount);
+        if (columnCount == 1) {
+            for (int i = 0; i < rowCount; i++) {
+                a[i][0] = flat[i];
+            }
+        } else {
+            for (int i = 0, offset = 0; i < rowCount; i++, offset += columnCount) {
+                System.arraycopy(flat, offset, a[i], 0, columnCount);
+            }
         }
     }
 
@@ -3455,16 +3108,13 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      */
     @Override
     public ShortMatrix stackVertically(final ShortMatrix other) throws IllegalArgumentException {
-        N.checkArgNotNull(other, cs.other);
-        N.checkArgument(columnCount == other.columnCount, MSG_VSTACK_COLUMN_MISMATCH, columnCount, other.columnCount);
-        final long mergedRowCount = (long) rowCount + other.rowCount;
-        N.checkArgument(mergedRowCount <= Integer.MAX_VALUE, "Merged row count overflow: {} + {} = {}", rowCount, other.rowCount, mergedRowCount);
+        final int newRowCount = checkVerticalStackShape(other);
 
-        if (mergedRowCount == 0 && columnCount == 0) {
+        if (newRowCount == 0 && columnCount == 0) {
             return EMPTY_SHORT_MATRIX;
         }
 
-        final short[][] c = new short[(int) mergedRowCount][];
+        final short[][] c = new short[newRowCount][];
         int j = 0;
 
         for (int i = 0; i < rowCount; i++) {
@@ -3508,11 +3158,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      */
     @Override
     public ShortMatrix stackHorizontally(final ShortMatrix other) throws IllegalArgumentException {
-        N.checkArgNotNull(other, cs.other);
-        N.checkArgument(rowCount == other.rowCount, MSG_HSTACK_ROW_MISMATCH, rowCount, other.rowCount);
-        final long mergedColumnCount = (long) columnCount + other.columnCount;
-        N.checkArgument(mergedColumnCount <= Integer.MAX_VALUE, "Merged column count overflow: {} + {} = {}", columnCount, other.columnCount,
-                mergedColumnCount);
+        final int newColumnCount = checkHorizontalStackShape(other);
 
         if (columnCount == 0) {
             return other.copy();
@@ -3520,12 +3166,6 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
 
         if (other.columnCount == 0) {
             return copy();
-        }
-
-        final int newColumnCount = (int) mergedColumnCount;
-
-        if (rowCount == 0) {
-            return wrapResult(new short[0][], newColumnCount);
         }
 
         final short[][] c = new short[rowCount][];
@@ -3577,42 +3217,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * @see #addExact(ShortMatrix)
      */
     public ShortMatrix add(final ShortMatrix other) throws IllegalArgumentException {
-        N.checkArgNotNull(other, cs.other);
-        N.checkArgument(isSameShape(other), "Cannot add matrices with different shapes: this is {}x{} but other is {}x{}", rowCount, columnCount,
-                other.rowCount, other.columnCount);
-
-        if (isEmpty()) {
-            return rowCount == 0 && columnCount == 0 ? EMPTY_SHORT_MATRIX : wrapResult(new short[rowCount][columnCount], columnCount);
-        }
-
-        final short[][] otherArray = other.a;
-        final short[][] result = new short[rowCount][columnCount];
-
-        if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-            Matrices.forEachBlockInParallel(rowCount, columnCount, Short.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                for (int i = fromRow; i < toRow; i++) {
-                    final short[] row = a[i];
-                    final short[] otherRow = otherArray[i];
-                    final short[] resultRow = result[i];
-
-                    for (int j = fromCol; j < toCol; j++) {
-                        resultRow[j] = (short) (row[j] + otherRow[j]);
-                    }
-                }
-            });
-        } else {
-            for (int i = 0; i < rowCount; i++) {
-                final short[] row = a[i];
-                final short[] otherRow = otherArray[i];
-                final short[] resultRow = result[i];
-
-                for (int j = 0; j < columnCount; j++) {
-                    resultRow[j] = (short) (row[j] + otherRow[j]);
-                }
-            }
-        }
-
-        return wrapResult(result, columnCount);
+        return addOrSubtract(other, false);
     }
 
     /**
@@ -3635,42 +3240,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * @see #subtractWidened(ShortMatrix)
      */
     public IntMatrix addWidened(final ShortMatrix other) throws IllegalArgumentException {
-        N.checkArgNotNull(other, cs.other);
-        N.checkArgument(isSameShape(other), "Cannot add matrices with different shapes: this is {}x{} but other is {}x{}", rowCount, columnCount,
-                other.rowCount, other.columnCount);
-
-        if (isEmpty()) {
-            return rowCount == 0 && columnCount == 0 ? IntMatrix.empty() : IntMatrix.wrapResult(new int[rowCount][columnCount], columnCount);
-        }
-
-        final short[][] otherArray = other.a;
-        final int[][] result = new int[rowCount][columnCount];
-
-        if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-            Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                for (int i = fromRow; i < toRow; i++) {
-                    final short[] row = a[i];
-                    final short[] otherRow = otherArray[i];
-                    final int[] resultRow = result[i];
-
-                    for (int j = fromCol; j < toCol; j++) {
-                        resultRow[j] = row[j] + otherRow[j];
-                    }
-                }
-            });
-        } else {
-            for (int i = 0; i < rowCount; i++) {
-                final short[] row = a[i];
-                final short[] otherRow = otherArray[i];
-                final int[] resultRow = result[i];
-
-                for (int j = 0; j < columnCount; j++) {
-                    resultRow[j] = row[j] + otherRow[j];
-                }
-            }
-        }
-
-        return IntMatrix.wrapResult(result, columnCount);
+        return addOrSubtractWidened(other, false);
     }
 
     /**
@@ -3697,44 +3267,9 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * @see #subtractExact(ShortMatrix)
      */
     public ShortMatrix addExact(final ShortMatrix other) throws IllegalArgumentException, ArithmeticException {
-        N.checkArgNotNull(other, cs.other);
-        N.checkArgument(isSameShape(other), "Cannot add matrices with different shapes: this is {}x{} but other is {}x{}", rowCount, columnCount,
-                other.rowCount, other.columnCount);
+        checkSameShape(other, "add");
 
-        if (isEmpty()) {
-            return rowCount == 0 && columnCount == 0 ? EMPTY_SHORT_MATRIX : wrapResult(new short[rowCount][columnCount], columnCount);
-        }
-
-        final short[][] otherArray = other.a;
-
-        if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-            // The exact products' windowed scheduler, so that the rows allocated before an overflow is found stay within
-            // its window at any processor count. With the whole result allocated up front, a 2600 x 4096 short sum
-            // whose first cell overflowed ran out of a 40 MB heap in which the sequential path reported the overflow.
-            final short[][] c = new short[rowCount][];
-
-            Matrices.matrixMultiplyExactInParallel(rowCount, columnCount, Short.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol,
-                    toCol) -> addOrSubtractExactBlock(a, otherArray, false, c, columnCount, fromRow, toRow, fromCol, toCol));
-
-            return wrapResult(c, columnCount);
-        }
-
-        // Allocate each destination row lazily so an early overflow uses O(rowCount + columnCount) memory.
-        final short[][] c = new short[rowCount][];
-
-        for (int i = 0; i < rowCount; i++) {
-            final short[] row = a[i];
-            final short[] otherRow = otherArray[i];
-            final short[] dstRow = new short[columnCount];
-
-            for (int j = 0; j < columnCount; j++) {
-                dstRow[j] = toShortExact(row[j] + otherRow[j]);
-            }
-
-            c[i] = dstRow;
-        }
-
-        return wrapResult(c, columnCount);
+        return addOrSubtractExact(other, false);
     }
 
     /**
@@ -3774,42 +3309,44 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * @see #subtractExact(ShortMatrix)
      */
     public ShortMatrix subtract(final ShortMatrix other) throws IllegalArgumentException {
-        N.checkArgNotNull(other, cs.other);
-        N.checkArgument(isSameShape(other), "Cannot subtract matrices with different shapes: this is {}x{} but other is {}x{}", rowCount, columnCount,
-                other.rowCount, other.columnCount);
+        return addOrSubtract(other, true);
+    }
 
-        if (other == this || isEmpty()) {
-            return rowCount == 0 && columnCount == 0 ? EMPTY_SHORT_MATRIX : wrapResult(new short[rowCount][columnCount], columnCount);
+    private ShortMatrix addOrSubtract(final ShortMatrix other, final boolean subtract) {
+        checkSameShape(other, subtract ? "subtract" : "add");
+
+        if (isEmpty() || (subtract && other == this)) {
+            return newBlankResult(rowCount, columnCount);
         }
 
-        final short[][] otherArray = other.a;
-        final short[][] result = new short[rowCount][columnCount];
-
+        final short[][] result = new short[rowCount][];
         if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-            Matrices.forEachBlockInParallel(rowCount, columnCount, Short.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                for (int i = fromRow; i < toRow; i++) {
-                    final short[] row = a[i];
-                    final short[] otherRow = otherArray[i];
-                    final short[] resultRow = result[i];
-
-                    for (int j = fromCol; j < toCol; j++) {
-                        resultRow[j] = (short) (row[j] - otherRow[j]);
-                    }
-                }
-            });
+            Matrices.forEachBlockInParallel(rowCount, columnCount, Short.BYTES,
+                    (fromRow, toRow, fromCol, toCol) -> addOrSubtractBlock(other.a, subtract, result, fromRow, toRow, fromCol, toCol));
         } else {
-            for (int i = 0; i < rowCount; i++) {
-                final short[] row = a[i];
-                final short[] otherRow = otherArray[i];
-                final short[] resultRow = result[i];
-
-                for (int j = 0; j < columnCount; j++) {
-                    resultRow[j] = (short) (row[j] - otherRow[j]);
-                }
-            }
+            addOrSubtractBlock(other.a, subtract, result, 0, rowCount, 0, columnCount);
         }
 
         return wrapResult(result, columnCount);
+    }
+
+    private void addOrSubtractBlock(final short[][] other, final boolean subtract, final short[][] result, final int fromRow, final int toRow,
+            final int fromCol, final int toCol) {
+        for (int i = fromRow; i < toRow; i++) {
+            final short[] row = a[i];
+            final short[] otherRow = other[i];
+            final short[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, short[]::new);
+
+            if (subtract) {
+                for (int j = fromCol; j < toCol; j++) {
+                    resultRow[j] = (short) (row[j] - otherRow[j]);
+                }
+            } else {
+                for (int j = fromCol; j < toCol; j++) {
+                    resultRow[j] = (short) (row[j] + otherRow[j]);
+                }
+            }
+        }
     }
 
     /**
@@ -3832,42 +3369,44 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * @see #addWidened(ShortMatrix)
      */
     public IntMatrix subtractWidened(final ShortMatrix other) throws IllegalArgumentException {
-        N.checkArgNotNull(other, cs.other);
-        N.checkArgument(isSameShape(other), "Cannot subtract matrices with different shapes: this is {}x{} but other is {}x{}", rowCount, columnCount,
-                other.rowCount, other.columnCount);
+        return addOrSubtractWidened(other, true);
+    }
 
-        if (other == this || isEmpty()) {
-            return rowCount == 0 && columnCount == 0 ? IntMatrix.empty() : IntMatrix.wrapResult(new int[rowCount][columnCount], columnCount);
+    private IntMatrix addOrSubtractWidened(final ShortMatrix other, final boolean subtract) {
+        checkSameShape(other, subtract ? "subtract" : "add");
+
+        if (isEmpty() || (subtract && other == this)) {
+            return IntMatrix.newBlankResult(rowCount, columnCount);
         }
 
-        final short[][] otherArray = other.a;
-        final int[][] result = new int[rowCount][columnCount];
-
+        final int[][] result = new int[rowCount][];
         if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-            Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                for (int i = fromRow; i < toRow; i++) {
-                    final short[] row = a[i];
-                    final short[] otherRow = otherArray[i];
-                    final int[] resultRow = result[i];
-
-                    for (int j = fromCol; j < toCol; j++) {
-                        resultRow[j] = row[j] - otherRow[j];
-                    }
-                }
-            });
+            Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES,
+                    (fromRow, toRow, fromCol, toCol) -> addOrSubtractWidenedBlock(other.a, subtract, result, fromRow, toRow, fromCol, toCol));
         } else {
-            for (int i = 0; i < rowCount; i++) {
-                final short[] row = a[i];
-                final short[] otherRow = otherArray[i];
-                final int[] resultRow = result[i];
-
-                for (int j = 0; j < columnCount; j++) {
-                    resultRow[j] = row[j] - otherRow[j];
-                }
-            }
+            addOrSubtractWidenedBlock(other.a, subtract, result, 0, rowCount, 0, columnCount);
         }
 
         return IntMatrix.wrapResult(result, columnCount);
+    }
+
+    private void addOrSubtractWidenedBlock(final short[][] other, final boolean subtract, final int[][] result, final int fromRow, final int toRow,
+            final int fromCol, final int toCol) {
+        for (int i = fromRow; i < toRow; i++) {
+            final short[] row = a[i];
+            final short[] otherRow = other[i];
+            final int[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, int[]::new);
+
+            if (subtract) {
+                for (int j = fromCol; j < toCol; j++) {
+                    resultRow[j] = row[j] - otherRow[j];
+                }
+            } else {
+                for (int j = fromCol; j < toCol; j++) {
+                    resultRow[j] = row[j] + otherRow[j];
+                }
+            }
+        }
     }
 
     /**
@@ -3894,43 +3433,29 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * @see #addExact(ShortMatrix)
      */
     public ShortMatrix subtractExact(final ShortMatrix other) throws IllegalArgumentException, ArithmeticException {
-        N.checkArgNotNull(other, cs.other);
-        N.checkArgument(isSameShape(other), "Cannot subtract matrices with different shapes: this is {}x{} but other is {}x{}", rowCount, columnCount,
-                other.rowCount, other.columnCount);
+        checkSameShape(other, "subtract");
 
-        if (other == this || isEmpty()) {
-            return rowCount == 0 && columnCount == 0 ? EMPTY_SHORT_MATRIX : wrapResult(new short[rowCount][columnCount], columnCount);
+        return addOrSubtractExact(other, true);
+    }
+
+    /** Uses the same range checks for whole rows and for disjoint column bands. */
+    private ShortMatrix addOrSubtractExact(final ShortMatrix other, final boolean subtract) throws ArithmeticException {
+        if (isEmpty() || (subtract && other == this)) {
+            return newBlankResult(rowCount, columnCount);
         }
 
-        final short[][] otherArray = other.a;
+        // Allocate rows as their first band starts. The parallel scheduler bounds the
+        // number of rows in flight so an early overflow need not allocate the whole result.
+        final short[][] result = new short[rowCount][];
 
         if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-            // As in addExact: the exact products' windowed scheduler keeps the rows allocated before an overflow is found
-            // within its window at any processor count.
-            final short[][] c = new short[rowCount][];
-
             Matrices.matrixMultiplyExactInParallel(rowCount, columnCount, Short.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol,
-                    toCol) -> addOrSubtractExactBlock(a, otherArray, true, c, columnCount, fromRow, toRow, fromCol, toCol));
-
-            return wrapResult(c, columnCount);
+                    toCol) -> addOrSubtractExactBlock(a, other.a, subtract, result, columnCount, fromRow, toRow, fromCol, toCol));
+        } else {
+            addOrSubtractExactBlock(a, other.a, subtract, result, columnCount, 0, rowCount, 0, columnCount);
         }
 
-        // Allocate each destination row lazily so an early overflow uses O(rowCount + columnCount) memory.
-        final short[][] c = new short[rowCount][];
-
-        for (int i = 0; i < rowCount; i++) {
-            final short[] row = a[i];
-            final short[] otherRow = otherArray[i];
-            final short[] dstRow = new short[columnCount];
-
-            for (int j = 0; j < columnCount; j++) {
-                dstRow[j] = toShortExact(row[j] - otherRow[j]);
-            }
-
-            c[i] = dstRow;
-        }
-
-        return wrapResult(c, columnCount);
+        return wrapResult(result, columnCount);
     }
 
     /**
@@ -3948,7 +3473,8 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * {@link #matrixMultiplyExact(ShortMatrix)} to throw when any final dot product falls outside the
      * {@code short} range.</p>
      *
-     * <p>The operation may be performed in parallel for large matrices.</p>
+     * <p>With {@link ParallelMode#AUTO}, outer products (one column on the left) estimate work
+     * from nonzero left factors because zero factors skip an entire output row.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3975,26 +3501,21 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * @see #matrixMultiplyExact(ShortMatrix)
      */
     public ShortMatrix matrixMultiply(final ShortMatrix other) throws IllegalArgumentException {
-        N.checkArgNotNull(other, cs.other);
-        N.checkArgument(columnCount == other.rowCount,
-                "Matrix dimensions incompatible for multiplication: this is {}x{}, other is {}x{} (this.columnCount must equal other.rowCount)", rowCount,
-                columnCount, other.rowCount, other.columnCount);
+        final int newColumnCount = checkProductShape(other);
 
-        final int newColumnCount = other.columnCount;
-
-        if (rowCount == 0 && newColumnCount == 0) {
-            return EMPTY_SHORT_MATRIX;
+        if (isEmpty() || newColumnCount == 0) {
+            return newBlankResult(rowCount, newColumnCount);
         }
 
-        final short[][] result = new short[rowCount][newColumnCount];
-
-        if (rowCount == 0 || columnCount == 0 || newColumnCount == 0) {
-            return wrapResult(result, newColumnCount);
-        }
+        final short[][] result = newRows(rowCount, newColumnCount);
 
         final short[][] otherArray = other.a;
 
-        if (Matrices.shouldRunMatrixMultiplyInParallel(this, newColumnCount)) {
+        // With one inner column a zero left value skips an entire result row.
+        final boolean inParallel = columnCount == 1 ? Matrices.shouldRunOuterProductInParallel(this, newColumnCount, i -> a[i][0] != 0)
+                : Matrices.shouldRunMatrixMultiplyInParallel(this, newColumnCount);
+
+        if (inParallel) {
             final int commonCount = columnCount;
 
             // The sequential kernel below, restricted to one block of result cells.
@@ -4024,6 +3545,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      */
     private static void multiplyBlock(final short[][] leftRows, final short[][] rightRows, final short[][] resultRows, final int fromRowIndex,
             final int toRowIndex, final int fromColumnIndex, final int toColumnIndex, final int commonCount) {
+        // The non-exact product keeps the low 16 bits after each multiply-add.
         final int colSpan = toColumnIndex - fromColumnIndex;
 
         if (commonCount > 1 && colSpan > MATRIX_MULTIPLY_SHORT_TILE_J) {
@@ -4046,7 +3568,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
                         final short[] otherRow = rightRows[k];
 
                         for (int j = j0; j < jMax; j++) {
-                            resultRow[j] += aik * otherRow[j];
+                            resultRow[j] = (short) (resultRow[j] + aik * otherRow[j]);
                         }
                     }
 
@@ -4069,7 +3591,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
                     final short[] otherRow = rightRows[k];
 
                     for (int j = fromColumnIndex; j < toColumnIndex; j++) {
-                        resultRow[j] += aik * otherRow[j];
+                        resultRow[j] = (short) (resultRow[j] + aik * otherRow[j]);
                     }
                 }
             }
@@ -4081,7 +3603,8 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * A dot product of two {@code short} vectors whose length is representable by Java arrays
      * cannot overflow {@code long}.
      *
-     * <p>The operation may be performed in parallel for large matrices.</p>
+     * <p>With {@link ParallelMode#AUTO}, outer products (one column on the left) estimate work
+     * from nonzero left factors because zero factors skip an entire output row.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4099,27 +3622,21 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * @see #matrixMultiplyExact(ShortMatrix)
      */
     public LongMatrix matrixMultiplyWidened(final ShortMatrix other) throws IllegalArgumentException {
-        N.checkArgNotNull(other, cs.other);
-        N.checkArgument(columnCount == other.rowCount,
-                "Matrix dimensions incompatible for multiplication: this is {}x{}, other is {}x{} (this.columnCount must equal other.rowCount)", rowCount,
-                columnCount, other.rowCount, other.columnCount);
+        final int newColumnCount = checkProductShape(other);
 
-        final int newColumnCount = other.columnCount;
-
-        if (rowCount == 0 && newColumnCount == 0) {
-            return LongMatrix.empty();
+        if (isEmpty() || newColumnCount == 0) {
+            return LongMatrix.newBlankResult(rowCount, newColumnCount);
         }
 
-        final long[][] result = new long[rowCount][newColumnCount];
-
-        if (rowCount == 0 || columnCount == 0 || newColumnCount == 0) {
-            return LongMatrix.wrapResult(result, newColumnCount);
-        }
+        final long[][] result = LongMatrix.newRows(rowCount, newColumnCount);
 
         final short[][] otherArray = other.a;
 
         // The largest possible short dot product still fits in long for any Java-array length.
-        if (Matrices.shouldRunMatrixMultiplyInParallel(this, newColumnCount)) {
+        final boolean inParallel = columnCount == 1 ? Matrices.shouldRunOuterProductInParallel(this, newColumnCount, i -> a[i][0] != 0)
+                : Matrices.shouldRunMatrixMultiplyInParallel(this, newColumnCount);
+
+        if (inParallel) {
             final int commonCount = columnCount;
 
             Matrices.matrixMultiplyInParallel(rowCount, newColumnCount, Long.BYTES, (fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex) -> {
@@ -4175,7 +3692,12 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * {@code short} range. Intermediate dot products are accumulated in {@code long}, so values that
      * temporarily exceed the short range but later cancel are accepted.
      *
-     * <p>The operation may be performed in parallel for large matrices.</p>
+     * <p>For an outer product ({@code this.columnCount() == 1}), the method checks the range
+     * before allocating the result and reports the first overflow in row-major order.
+     * The operation may be performed in parallel for large matrices.</p>
+     *
+     * <p>For wide results, the checked accumulation uses bounded chunks of columns. Each chunk
+     * includes the full inner dimension, so only the completed dot products are checked for overflow.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4197,103 +3719,56 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * @see #matrixMultiplyWidened(ShortMatrix)
      */
     public ShortMatrix matrixMultiplyExact(final ShortMatrix other) throws IllegalArgumentException, ArithmeticException {
-        N.checkArgNotNull(other, cs.other);
-        N.checkArgument(columnCount == other.rowCount,
-                "Matrix dimensions incompatible for multiplication: this is {}x{}, other is {}x{} (this.columnCount must equal other.rowCount)", rowCount,
-                columnCount, other.rowCount, other.columnCount);
+        final int newColumnCount = checkProductShape(other);
 
-        final int newColumnCount = other.columnCount;
-
-        if (rowCount == 0 && newColumnCount == 0) {
-            return EMPTY_SHORT_MATRIX;
+        if (isEmpty() || newColumnCount == 0) {
+            return newBlankResult(rowCount, newColumnCount);
         }
 
-        if (rowCount == 0 || newColumnCount == 0 || columnCount == 0) {
-            return wrapResult(new short[rowCount][newColumnCount], newColumnCount);
+        if (columnCount == 1) {
+            final short[] right = other.a[0];
+            checkOuterProduct(i -> a[i][0], j -> right[j], other.columnCount, Short.MIN_VALUE, Short.MAX_VALUE);
+            return matrixMultiply(other);
         }
 
         final short[][] otherArray = other.a;
+        final short[][] result = new short[rowCount][];
+        final boolean inParallel = Matrices.shouldRunMatrixMultiplyInParallel(this, newColumnCount);
 
-        // An outer product (inner dimension 1) does work only for its non-zero left values: a row of zero left values just
-        // gets a new zero row, which the sequential loop made twice as fast as the parallel scheduler (a 128 x 1 by
-        // 1 x 65536 short product of zero left values took 0.7-0.8 ms sequentially and 1.4-1.7 ms on four processors),
-        // so AUTO sizes an outer product by those values.
-        final boolean inParallel = columnCount == 1 ? Matrices.shouldRunOuterProductInParallel(this, newColumnCount, i -> a[i][0] != 0)
-                : Matrices.shouldRunMatrixMultiplyInParallel(this, newColumnCount);
-
-        if (inParallel) {
-            // As in the sequential path below, a cell is stored only once it is known to fit, and workers stop after the
-            // first overflow. Matrices.matrixMultiplyExactInParallel bounds the rows in progress by a number of cells, and
-            // each worker reuses one chunk of scratch, so neither depends on the processor count.
-            final short[][] result = new short[rowCount][];
-            final int innerCount = columnCount;
+        if (inParallel || newColumnCount > Matrices.MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH) {
+            // Bound the temporary sums even for a single wide row. Each worker reuses one chunk.
             final java.util.concurrent.atomic.AtomicBoolean failed = new java.util.concurrent.atomic.AtomicBoolean();
 
-            Matrices.matrixMultiplyExactInParallel(rowCount, newColumnCount, Short.BYTES, long[]::new, (sums, fromRow, toRow, fromCol, toCol) -> {
+            Matrices.matrixMultiplyExactInBands(inParallel, rowCount, newColumnCount, Short.BYTES, long[]::new, (sums, fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow && !failed.get(); i++) {
-                    multiplyExactRowBand(a[i], otherArray, sums, innerCount, result, i, newColumnCount, fromCol, toCol, failed);
+                    multiplyExactRowBand(a[i], otherArray, sums, columnCount, result, i, newColumnCount, fromCol, toCol, failed);
                 }
             });
 
             return wrapResult(result, newColumnCount);
         }
 
-        final short[][] c = new short[rowCount][];
+        // Whole rows avoid chunk bookkeeping on the narrow sequential path.
+        final long[] sums = new long[newColumnCount];
 
-        if (columnCount == 1) {
-            // Outer product: compute exact 32-bit products directly without allocating a temporary long[] accumulator.
-            final short[] rightRow = otherArray[0];
-
-            for (int i = 0; i < rowCount; i++) {
-                final short[] dstRow = new short[newColumnCount];
-                final int left = a[i][0];
-
-                if (left != 0) {
-                    for (int j = 0; j < newColumnCount; j++) {
-                        dstRow[j] = toShortExact(left * rightRow[j]);
-                    }
-                }
-
-                c[i] = dstRow;
+        for (int i = 0; i < rowCount; i++) {
+            if (i > 0) {
+                java.util.Arrays.fill(sums, 0L);
             }
 
-            return wrapResult(c, newColumnCount);
+            accumulateExactRow(a[i], otherArray, sums, columnCount);
+
+            final short[] dstRow = new short[newColumnCount];
+
+            for (int j = 0; j < newColumnCount; j++) {
+                // Check only complete dot products because out-of-range partial sums may still cancel.
+                dstRow[j] = toShortExact(sums[j]);
+            }
+
+            result[i] = dstRow;
         }
 
-        // A row of long sums is reused for every row. One wider than Matrices.MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH is
-        // accumulated a chunk at a time, as each parallel worker does: a row of sums as wide as the result (8 bytes a
-        // column) ran a [[1, 1]] by 2 x 4000000 product out of a 48 MB heap that held the result.
-        // Narrower rows keep the whole-row loop, which ran narrow rows about 1.5x faster than the chunked kernel.
-        // A long left operand, not column tiles of int products: those were not vectorized and measured 3.5-4x slower.
-        if (newColumnCount > Matrices.MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH) {
-            final long[] sums = new long[Matrices.MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH];
-            final java.util.concurrent.atomic.AtomicBoolean failed = new java.util.concurrent.atomic.AtomicBoolean();
-
-            for (int i = 0; i < rowCount; i++) {
-                multiplyExactRowBand(a[i], otherArray, sums, columnCount, c, i, newColumnCount, 0, newColumnCount, failed);
-            }
-        } else {
-            final long[] sums = new long[newColumnCount];
-
-            for (int i = 0; i < rowCount; i++) {
-                if (i > 0) {
-                    java.util.Arrays.fill(sums, 0L);
-                }
-
-                accumulateExactRow(a[i], otherArray, sums, columnCount);
-
-                final short[] dstRow = new short[newColumnCount];
-
-                for (int j = 0; j < newColumnCount; j++) {
-                    // Check only complete dot products: out-of-range partial sums may still cancel.
-                    dstRow[j] = toShortExact(sums[j]);
-                }
-
-                c[i] = dstRow;
-            }
-        }
-
-        return wrapResult(c, newColumnCount);
+        return wrapResult(result, newColumnCount);
     }
 
     /**
@@ -4362,7 +3837,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
             // A row of zero left values has a zero result row, as a new row already is (unless a worker has failed, when it
             // gets none): clearing, checking and writing it chunk by chunk made a parallel product with many such rows
             // slower than the sequential one.
-            resultRow(result, rowIndex, resultColumnCount, fromColumnIndex == 0 && toColumnIndex == resultColumnCount, failed);
+            ResultRows.acquire(result, rowIndex, resultColumnCount, fromColumnIndex, toColumnIndex, failed, short[]::new);
             return;
         }
 
@@ -4399,7 +3874,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
             if (dstRow == null) {
                 // Allocate the row only while no worker has failed: one may have failed while this chunk was computed,
                 // or while this band waited for the row's lock.
-                dstRow = resultRow(result, rowIndex, resultColumnCount, fromColumnIndex == 0 && toColumnIndex == resultColumnCount, failed);
+                dstRow = ResultRows.acquire(result, rowIndex, resultColumnCount, fromColumnIndex, toColumnIndex, failed, short[]::new);
 
                 if (dstRow == null) {
                     return;
@@ -4413,10 +3888,9 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
     }
 
     /**
-     * Computes rows {@code [fromRowIndex, toRowIndex)} of a parallel {@link #addExact(ShortMatrix)} or
-     * {@link #subtractExact(ShortMatrix)} in columns {@code [fromColumnIndex, toColumnIndex)}, allocating each result row as
-     * the first block of it starts. It lives in a method of its own, as the exact products' row kernels do (written
-     * inside the scheduler's lambda, their loops were compiled about 2x slower).
+     * Computes rows {@code [fromRowIndex, toRowIndex)} and columns {@code [fromColumnIndex, toColumnIndex)}
+     * of {@link #addExact(ShortMatrix)} or {@link #subtractExact(ShortMatrix)}. Each row belongs to a single
+     * block or is shared by disjoint bands. The operation is selected outside the inner loop.
      *
      * @param left the left-hand rows
      * @param right the right-hand rows
@@ -4432,12 +3906,10 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
     private static void addOrSubtractExactBlock(final short[][] left, final short[][] right, final boolean subtract, final short[][] result,
             final int columnCount, final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex)
             throws ArithmeticException {
-        final boolean wholeRows = fromColumnIndex == 0 && toColumnIndex == columnCount;
-
         for (int i = fromRowIndex; i < toRowIndex; i++) {
             final short[] row = left[i];
             final short[] otherRow = right[i];
-            final short[] dstRow = resultRow(result, i, columnCount, wholeRows, null);
+            final short[] dstRow = ResultRows.acquire(result, i, columnCount, fromColumnIndex, toColumnIndex, null, short[]::new);
 
             if (subtract) {
                 for (int j = fromColumnIndex; j < toColumnIndex; j++) {
@@ -4448,57 +3920,6 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
                     dstRow[j] = toShortExact(row[j] + otherRow[j]);
                 }
             }
-        }
-    }
-
-    /**
-     * Returns row {@code i} of the result of a parallel exact product, sum or difference, allocating it on first use, or
-     * {@code null} once {@code failed} is set, so that a band that has seen a failure allocates no row. A task covering
-     * the whole row is its only writer and allocates it without a lock; the bands of a shared row allocate it under one,
-     * and check {@code failed} again under it, since a band may have waited for the lock while another worker failed. A
-     * band that already has its row checks the flag only before each chunk, so after a failure it may still write the
-     * chunk it was computing; its result is discarded with the rest.
-     *
-     * @param result the result rows, {@code null} until allocated
-     * @param i the row index
-     * @param resultColumnCount the number of result columns
-     * @param wholeRow whether the calling task covers the whole row
-     * @param failed set once a worker has failed, or {@code null} for a task that never stops early
-     * @return row {@code i}, or {@code null} if {@code failed} is set
-     */
-    private static short[] resultRow(final short[][] result, final int i, final int resultColumnCount, final boolean wholeRow,
-            final java.util.concurrent.atomic.AtomicBoolean failed) {
-        if (failed != null && failed.get()) {
-            return null;
-        }
-
-        if (wholeRow) {
-            final short[] row = new short[resultColumnCount];
-            result[i] = row;
-            return row;
-        }
-
-        // Most calls find the row allocated, so they skip the lock: a row read without it is the published one or null,
-        // and its zeroed elements are visible either way (default values are visible to every thread).
-        final short[] allocated = result[i];
-
-        if (allocated != null) {
-            return allocated;
-        }
-
-        synchronized (result) {
-            if (failed != null && failed.get()) {
-                return null;
-            }
-
-            short[] row = result[i];
-
-            if (row == null) {
-                row = new short[resultColumnCount];
-                result[i] = row;
-            }
-
-            return row;
         }
     }
 
@@ -4518,12 +3939,16 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * ShortMatrix.empty().boxed().isEmpty();                  // returns true
      * }</pre>
      *
-     * @return a new {@link Matrix Matrix&lt;Short&gt;} containing the same values as boxed {@code Short} instances
-     *         with the same shape (preserving degenerate {@code 0 x N} and {@code N x 0} shapes)
+     * @return a new {@code Matrix<Short>} with independent rows and the same shape and values,
+     *         retaining {@code Short.class} as its element type even when empty
      * @see #unbox(Matrix)
      */
     public Matrix<Short> boxed() {
-        final Short[][] c = new Short[rowCount][columnCount];
+        // Individual allocations avoid the JVM's multidimensional array overhead on tall matrices.
+        final Short[][] c = new Short[rowCount][];
+        for (int i = 0; i < rowCount; i++) {
+            c[i] = new Short[columnCount];
+        }
 
         if (!isEmpty()) {
             if (Matrices.shouldRunInParallel(this, elementCount / BOXED_CELLS_PER_WORK_UNIT)) {
@@ -4581,7 +4006,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
             return IntMatrix.empty();
         }
 
-        final int[][] c = new int[rowCount][columnCount];
+        final int[][] c = IntMatrix.newRows(rowCount, columnCount);
 
         if (!isEmpty()) {
             if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
@@ -4639,7 +4064,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
             return LongMatrix.empty();
         }
 
-        final long[][] c = new long[rowCount][columnCount];
+        final long[][] c = LongMatrix.newRows(rowCount, columnCount);
 
         if (!isEmpty()) {
             if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
@@ -4697,7 +4122,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
             return FloatMatrix.empty();
         }
 
-        final float[][] c = new float[rowCount][columnCount];
+        final float[][] c = FloatMatrix.newRows(rowCount, columnCount);
 
         if (!isEmpty()) {
             if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
@@ -4754,7 +4179,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
             return DoubleMatrix.empty();
         }
 
-        final double[][] c = new double[rowCount][columnCount];
+        final double[][] c = DoubleMatrix.newRows(rowCount, columnCount);
 
         if (!isEmpty()) {
             if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
@@ -4829,24 +4254,22 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      */
     public <E extends Exception> ShortMatrix zipWith(final ShortMatrix other, final Throwables.ShortBinaryOperator<E> zipFunction)
             throws IllegalArgumentException, E {
-        N.checkArgNotNull(other, cs.other);
-        N.checkArgument(isSameShape(other), "Cannot zip matrices with different shapes: this is {}x{} but other is {}x{}", rowCount, columnCount,
-                other.rowCount, other.columnCount);
+        checkZipShape(other);
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        if (isEmpty()) {
-            return rowCount == 0 && columnCount == 0 ? EMPTY_SHORT_MATRIX : wrapResult(new short[rowCount][columnCount], columnCount);
+        if (rowCount == 0 && columnCount == 0) {
+            return EMPTY_SHORT_MATRIX;
         }
 
         final short[][] arrayB = other.a;
-        final short[][] result = new short[rowCount][columnCount];
+        final short[][] result = new short[rowCount][];
 
-        if (Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachBlockInParallel(rowCount, columnCount, Short.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+        if (!isEmpty() && Matrices.shouldRunInParallel(this)) {
+            Matrices.forEachCallbackBlock(rowCount, columnCount, Short.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final short[] row = a[i];
                     final short[] otherRow = arrayB[i];
-                    final short[] resultRow = result[i];
+                    final short[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, short[]::new);
 
                     for (int j = fromCol; j < toCol; j++) {
                         resultRow[j] = zipFunction.applyAsShort(row[j], otherRow[j]);
@@ -4857,11 +4280,13 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
             for (int i = 0; i < rowCount; i++) {
                 final short[] row = a[i];
                 final short[] otherRow = arrayB[i];
-                final short[] resultRow = result[i];
+                final short[] resultRow = new short[columnCount];
 
                 for (int j = 0; j < columnCount; j++) {
                     resultRow[j] = zipFunction.applyAsShort(row[j], otherRow[j]);
                 }
+
+                result[i] = resultRow;
             }
         }
 
@@ -4917,29 +4342,24 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      */
     public <E extends Exception> ShortMatrix zipWith(final ShortMatrix other, final ShortMatrix third, final Throwables.ShortTernaryOperator<E> zipFunction)
             throws IllegalArgumentException, E {
-        N.checkArgNotNull(other, cs.other);
-        N.checkArgument(isSameShape(other), "Cannot zip matrices with different shapes: this is {}x{} but other is {}x{}", rowCount, columnCount,
-                other.rowCount, other.columnCount);
-        N.checkArgNotNull(third, cs.third);
-        N.checkArgument(isSameShape(third), "Cannot zip matrices with different shapes: this is {}x{} but third is {}x{}", rowCount, columnCount,
-                third.rowCount, third.columnCount);
+        checkZipShape(other, third);
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        if (isEmpty()) {
-            return rowCount == 0 && columnCount == 0 ? EMPTY_SHORT_MATRIX : wrapResult(new short[rowCount][columnCount], columnCount);
+        if (rowCount == 0 && columnCount == 0) {
+            return EMPTY_SHORT_MATRIX;
         }
 
         final short[][] arrayB = other.a;
         final short[][] arrayC = third.a;
-        final short[][] result = new short[rowCount][columnCount];
+        final short[][] result = new short[rowCount][];
 
-        if (Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachBlockInParallel(rowCount, columnCount, Short.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+        if (!isEmpty() && Matrices.shouldRunInParallel(this)) {
+            Matrices.forEachCallbackBlock(rowCount, columnCount, Short.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final short[] row = a[i];
                     final short[] otherRow = arrayB[i];
                     final short[] thirdRow = arrayC[i];
-                    final short[] resultRow = result[i];
+                    final short[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, short[]::new);
 
                     for (int j = fromCol; j < toCol; j++) {
                         resultRow[j] = zipFunction.applyAsShort(row[j], otherRow[j], thirdRow[j]);
@@ -4951,11 +4371,13 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
                 final short[] row = a[i];
                 final short[] otherRow = arrayB[i];
                 final short[] thirdRow = arrayC[i];
-                final short[] resultRow = result[i];
+                final short[] resultRow = new short[columnCount];
 
                 for (int j = 0; j < columnCount; j++) {
                     resultRow[j] = zipFunction.applyAsShort(row[j], otherRow[j], thirdRow[j]);
                 }
+
+                result[i] = resultRow;
             }
         }
 
@@ -4984,101 +4406,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      */
     @Override
     public ShortStream mainDiagonalStream() {
-        final int diagonalLength = diagonalLength();
-
-        if (diagonalLength == 0) {
-            return ShortStream.empty();
-        }
-
-        return ShortStream.of(mainDiagonalIterator(a, diagonalLength));
-    }
-
-    /**
-     * Creates a static-factory iterator over main-diagonal elements so the stream never retains
-     * {@code ShortMatrix.this} and releases the backing row array once exhausted.
-     *
-     * @param backingRows the matrix's backing rows
-     * @param diagonalLength the positive number of diagonal elements
-     * @return an iterator traversing the main diagonal
-     */
-    private static ShortIteratorEx mainDiagonalIterator(final short[][] backingRows, final int diagonalLength) {
-        return new RowsBackedShortIterator(backingRows) {
-            private final int toIndex = diagonalLength;
-            private int cursor = 0;
-
-            @Override
-            public boolean hasNext() {
-                return cursor < toIndex;
-            }
-
-            /**
-             * {@inheritDoc}
-             *
-             * @throws NoSuchElementException if no elements remain in this iterator
-             */
-            @Override
-            public short nextShort() throws NoSuchElementException {
-                if (cursor >= toIndex) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                final short result = rows[cursor][cursor++];
-
-                if (cursor >= toIndex) {
-                    rows = null;
-                }
-
-                return result;
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0) {
-                    return;
-                }
-
-                if (n < toIndex - cursor) {
-                    cursor += (int) n;
-                } else {
-                    cursor = toIndex;
-                    rows = null;
-                }
-            }
-
-            @Override
-            public long count() {
-                final long result = toIndex - cursor; // NOSONAR
-                cursor = toIndex;
-                rows = null;
-                return result;
-            }
-
-            @Override
-            public short[] toArray() {
-                final int len = toIndex - cursor;
-                final short[] result = new short[len];
-
-                if (len == 0) {
-                    return result;
-                }
-
-                final short[][] backing = rows;
-                int index = cursor;
-
-                for (int i = 0; i < len; i++, index++) {
-                    result[i] = backing[index][index];
-                }
-
-                cursor = toIndex;
-                rows = null;
-                return result;
-            }
-
-            @Override
-            public ShortList toList() {
-                return ShortList.of(toArray());
-            }
-        };
+        return isEmpty() ? ShortStream.empty() : lineStream(a, diagonalLength(), 0, 1);
     }
 
     /**
@@ -5104,53 +4432,47 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      */
     @Override
     public ShortStream antiDiagonalStream() {
-        final int diagonalLength = diagonalLength();
-
-        if (diagonalLength == 0) {
-            return ShortStream.empty();
-        }
-
-        return ShortStream.of(antiDiagonalIterator(a, diagonalLength, columnCount));
+        return isEmpty() ? ShortStream.empty() : lineStream(a, diagonalLength(), columnCount - 1, -1);
     }
 
     /**
-     * Creates a static-factory iterator over anti-diagonal elements so the stream never retains
-     * {@code ShortMatrix.this} and releases the backing row array once exhausted.
+     * Traverses one cell per row. The column step is 1 for the main diagonal, -1 for
+     * the anti-diagonal and 0 for a single column. Only the iterator's clearable
+     * field may retain the rows, so the iterator body must never capture backingRows.
      *
-     * @param backingRows the matrix's backing rows
-     * @param diagonalLength the positive number of anti-diagonal elements
-     * @param columnCount the logical column count of the matrix
-     * @return an iterator traversing the anti-diagonal
+     * @param backingRows the live row arrays
+     * @param end number of rows to visit from row zero
+     * @param firstColumn column in the first row
+     * @param columnStep change in column per row
+     * @return a stream over the selected cells
      */
-    private static ShortIteratorEx antiDiagonalIterator(final short[][] backingRows, final int diagonalLength, final int columnCount) {
-        return new RowsBackedShortIterator(backingRows) {
-            private final int toIndex = diagonalLength;
-            private int cursor = 0;
+    private static ShortStream lineStream(final short[][] backingRows, final int end, final int firstColumn, final int columnStep) {
+        return ShortStream.of(new RowsBackedShortIterator(backingRows) {
+            private int cursor;
+
+            private int columnAt(final int row) {
+                return firstColumn + row * columnStep;
+            }
 
             @Override
             public boolean hasNext() {
-                return cursor < toIndex;
+                return cursor < end;
             }
 
-            /**
-             * {@inheritDoc}
-             *
-             * @throws NoSuchElementException if no elements remain in this iterator
-             */
             @Override
             public short nextShort() throws NoSuchElementException {
-                if (cursor >= toIndex) {
+                if (cursor >= end) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final short result = rows[cursor][columnCount - cursor - 1];
-                cursor++;
+                final int row = cursor++;
+                final short value = rows[row][columnAt(row)];
 
-                if (cursor >= toIndex) {
+                if (cursor == end) {
                     rows = null;
                 }
 
-                return result;
+                return value;
             }
 
             @Override
@@ -5159,39 +4481,34 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
                     return;
                 }
 
-                if (n < toIndex - cursor) {
+                final int remaining = end - cursor;
+
+                if (n < remaining) {
                     cursor += (int) n;
                 } else {
-                    cursor = toIndex;
+                    cursor = end;
                     rows = null;
                 }
             }
 
             @Override
             public long count() {
-                final long result = toIndex - cursor; // NOSONAR
-                cursor = toIndex;
+                final int remaining = end - cursor;
+                cursor = end;
                 rows = null;
-                return result;
+                return remaining;
             }
 
             @Override
             public short[] toArray() {
-                final int len = toIndex - cursor;
-                final short[] result = new short[len];
+                final short[] result = new short[end - cursor];
+                final short[][] data = rows;
 
-                if (len == 0) {
-                    return result;
+                for (int i = 0, row = cursor; row < end; i++, row++) {
+                    result[i] = data[row][columnAt(row)];
                 }
 
-                final short[][] backing = rows;
-                int index = cursor;
-
-                for (int i = 0; i < len; i++, index++) {
-                    result[i] = backing[index][columnCount - index - 1];
-                }
-
-                cursor = toIndex;
+                cursor = end;
                 rows = null;
                 return result;
             }
@@ -5200,7 +4517,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
             public ShortList toList() {
                 return ShortList.of(toArray());
             }
-        };
+        });
     }
 
     /**
@@ -5213,6 +4530,10 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      *
      * <p>The stream reads this matrix's live backing storage as elements are consumed; it does not
      * snapshot cell values. Changes made before an element is read are visible in the traversal.</p>
+     *
+     * <p>Calling {@code toArray()} or {@code toShortList()} directly on this stream throws
+     * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.
+     * The boxed {@code toList()} collects values incrementally and does not perform this size check.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5242,6 +4563,10 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      *
      * <p>The stream reads this matrix's live backing storage as elements are consumed; it does not
      * snapshot cell values. Changes made before an element is read are visible in the traversal.</p>
+     *
+     * <p>Calling {@code toArray()} or {@code toShortList()} directly on this stream throws
+     * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.
+     * The boxed {@code toList()} collects values incrementally and does not perform this size check.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5350,33 +4675,11 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
             public short[] toArray() throws IllegalStateException {
                 // count() is terminal and consumes the iterator, so sizing must not call it.
                 final int len = toArrayLength(remainingCount());
-                final short[] c = new short[len];
-
-                if (len == 0) {
-                    return c;
-                }
-
-                final short[][] backing = rows;
-                int row = i;
-                int col = j;
-                int k = 0;
-
-                while (k < len) {
-                    final int chunk = Math.min(columnCount - col, len - k);
-                    System.arraycopy(backing[row], col, c, k, chunk);
-                    k += chunk;
-                    col += chunk;
-
-                    if (col >= columnCount) {
-                        row++;
-                        col = 0;
-                    }
-                }
-
+                final short[] result = len == 0 ? new short[0] : copyRowMajor(rows, i, j, len);
                 i = toRowIndex;
                 j = 0;
                 rows = null;
-                return c;
+                return result;
             }
 
             private long remainingCount() {
@@ -5399,6 +4702,10 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      *
      * <p>The stream reads this matrix's live backing storage as elements are consumed; it does not
      * snapshot cell values. Changes made before an element is read are visible in the traversal.</p>
+     *
+     * <p>Calling {@code toArray()} or {@code toShortList()} directly on this stream throws
+     * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.
+     * The boxed {@code toList()} collects values incrementally and does not perform this size check.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5427,6 +4734,10 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      *
      * <p>The stream reads this matrix's live backing storage as elements are consumed; it does not
      * snapshot cell values. Changes made before an element is read are visible in the traversal.</p>
+     *
+     * <p>Calling {@code toArray()} or {@code toShortList()} directly on this stream throws
+     * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.
+     * The boxed {@code toList()} collects values incrementally and does not perform this size check.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5619,9 +4930,11 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * <p>This yields one stream per row. To instead stream the elements of a single row as one
      * flat stream, use {@link #rowMajorStream(int, int) rowMajorStream(rowIndex, rowIndex + 1)}.</p>
      *
-     * <p>Each inner stream binds to the backing row selected when that inner stream is produced.
-     * Later row swaps do not retarget an already produced row stream; cell changes in its backing
-     * row remain visible.</p>
+     * <p>Each nonempty inner stream stays attached to the row selected when the outer stream
+     * produces it. Later row swaps leave that choice unchanged. Updates to unconsumed cells
+     * in the selected row remain visible. A collected inner stream can keep its array alive even
+     * after a terminal operation. To retain only a summary per row, map each stream to its
+     * summary before collecting.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5652,9 +4965,11 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * <p>This method allows for processing a subset of rows while maintaining the
      * ability to work with complete rows as individual streams.</p>
      *
-     * <p>Each inner stream binds to the backing row selected when that inner stream is produced.
-     * Later row swaps do not retarget an already produced row stream; cell changes in its backing
-     * row remain visible.</p>
+     * <p>Each nonempty inner stream stays attached to the row selected when the outer stream
+     * produces it. Later row swaps leave that choice unchanged. Updates to unconsumed cells
+     * in the selected row remain visible. A collected inner stream can keep its array alive even
+     * after a terminal operation. To retain only a summary per row, map each stream to its
+     * summary before collecting.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5684,128 +4999,10 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
         }
 
         if (columnCount == 0) {
-            return emptyInnerStreams(toRowIndex - fromRowIndex, ShortStream.class, ShortStream::empty);
+            return emptyInnerStreams(toRowIndex - fromRowIndex, ShortStream::empty);
         }
 
-        return Stream.of(rowStreamsIterator(a, fromRowIndex, toRowIndex));
-    }
-
-    /**
-     * Creates a static-factory iterator yielding one {@link ShortStream} per row so the stream never
-     * retains {@code ShortMatrix.this} and releases the backing row array once exhausted.
-     *
-     * @param backingRows the matrix's backing rows
-     * @param fromRowIndex the starting row index (inclusive)
-     * @param toRowIndex the ending row index (exclusive)
-     * @return an iterator yielding row streams for {@code [fromRowIndex, toRowIndex)}
-     */
-    private static ObjIteratorEx<ShortStream> rowStreamsIterator(final short[][] backingRows, final int fromRowIndex, final int toRowIndex) {
-        return new RowsBackedObjIterator<>(backingRows) {
-            private final int toIndex = toRowIndex;
-            private int cursor = fromRowIndex;
-
-            @Override
-            public boolean hasNext() {
-                return cursor < toIndex;
-            }
-
-            /**
-             * {@inheritDoc}
-             *
-             * @throws NoSuchElementException if no elements remain in this iterator
-             */
-            @Override
-            public ShortStream next() throws NoSuchElementException {
-                if (cursor >= toIndex) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                final ShortStream result = ShortStream.of(rows[cursor++]);
-
-                if (cursor >= toIndex) {
-                    rows = null;
-                }
-
-                return result;
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0) {
-                    return;
-                }
-
-                if (n < toIndex - cursor) {
-                    cursor += (int) n;
-                } else {
-                    cursor = toIndex;
-                    rows = null;
-                }
-            }
-
-            @Override
-            protected boolean advanceReportingEnd(final long n) {
-                if (n <= 0) {
-                    return false;
-                }
-
-                final int remaining = toIndex - cursor;
-                final boolean pastEnd = n > remaining;
-
-                if (n < remaining) {
-                    cursor += (int) n;
-                } else {
-                    cursor = toIndex;
-                    rows = null;
-                }
-
-                return pastEnd;
-            }
-
-            @Override
-            public long count() {
-                final long result = toIndex - cursor; // NOSONAR
-                cursor = toIndex;
-                rows = null;
-                return result;
-            }
-
-            @Override
-            public List<ShortStream> toList() {
-                final int size = toIndex - cursor;
-                final List<ShortStream> result = new ArrayList<>(size);
-                final short[][] backing = rows;
-
-                for (int index = cursor; index < toIndex; index++) {
-                    result.add(ShortStream.of(backing[index]));
-                }
-
-                cursor = toIndex;
-                rows = null;
-                return result;
-            }
-
-            @SuppressWarnings("unchecked")
-            @Override
-            public <A> A[] toArray(A[] c) throws NullPointerException, ArrayStoreException {
-                final int len = toIndex - cursor;
-                final short[][] backing = rows;
-                c = prepareStreamArray(c, len, ShortStream.class, () -> ShortStream.of(backing[cursor]));
-
-                for (int k = 0; k < len; k++) {
-                    c[k] = (A) ShortStream.of(backing[cursor]);
-                    cursor++;
-                }
-
-                rows = null;
-
-                if (c.length > len) {
-                    c[len] = null;
-                }
-
-                return c;
-            }
-        };
+        return IndexedStreamIterator.stream(a, fromRowIndex, toRowIndex, (rows, index) -> ShortStream.of(rows[index]));
     }
 
     /**
@@ -5882,223 +5079,10 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
         }
 
         if (rowCount == 0) {
-            return emptyInnerStreams(toColumnIndex - fromColumnIndex, ShortStream.class, ShortStream::empty);
+            return emptyInnerStreams(toColumnIndex - fromColumnIndex, ShortStream::empty);
         }
 
-        return Stream.of(columnStreamsIterator(a, rowCount, fromColumnIndex, toColumnIndex));
-    }
-
-    /**
-     * Creates a static-factory iterator yielding one {@link ShortStream} per column so the stream never
-     * retains {@code ShortMatrix.this} and releases the backing row array once exhausted.
-     *
-     * @param backingRows the matrix's backing rows
-     * @param rowCount the positive number of rows in the matrix
-     * @param fromColumnIndex the starting column index (inclusive)
-     * @param toColumnIndex the ending column index (exclusive)
-     * @return an iterator yielding column streams for {@code [fromColumnIndex, toColumnIndex)}
-     */
-    private static ObjIteratorEx<ShortStream> columnStreamsIterator(final short[][] backingRows, final int rowCount, final int fromColumnIndex,
-            final int toColumnIndex) {
-        return new RowsBackedObjIterator<>(backingRows) {
-            private final int toIndex = toColumnIndex;
-            private int cursor = fromColumnIndex;
-
-            @Override
-            public boolean hasNext() {
-                return cursor < toIndex;
-            }
-
-            /**
-             * {@inheritDoc}
-             *
-             * @throws NoSuchElementException if no elements remain in this iterator
-             */
-            @Override
-            public ShortStream next() throws NoSuchElementException {
-                if (cursor >= toIndex) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                final ShortStream result = columnStream(rows, rowCount, cursor++);
-
-                if (cursor >= toIndex) {
-                    rows = null;
-                }
-
-                return result;
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0) {
-                    return;
-                }
-
-                if (n < toIndex - cursor) {
-                    cursor += (int) n;
-                } else {
-                    cursor = toIndex;
-                    rows = null;
-                }
-            }
-
-            @Override
-            protected boolean advanceReportingEnd(final long n) {
-                if (n <= 0) {
-                    return false;
-                }
-
-                final int remaining = toIndex - cursor;
-                final boolean pastEnd = n > remaining;
-
-                if (n < remaining) {
-                    cursor += (int) n;
-                } else {
-                    cursor = toIndex;
-                    rows = null;
-                }
-
-                return pastEnd;
-            }
-
-            @Override
-            public long count() {
-                final long result = toIndex - cursor; // NOSONAR
-                cursor = toIndex;
-                rows = null;
-                return result;
-            }
-
-            @Override
-            public List<ShortStream> toList() {
-                final int size = toIndex - cursor;
-                final List<ShortStream> result = new ArrayList<>(size);
-                final short[][] backing = rows;
-
-                for (int index = cursor; index < toIndex; index++) {
-                    result.add(columnStream(backing, rowCount, index));
-                }
-
-                cursor = toIndex;
-                rows = null;
-                return result;
-            }
-
-            @SuppressWarnings("unchecked")
-            @Override
-            public <A> A[] toArray(A[] c) throws NullPointerException, ArrayStoreException {
-                final int len = toIndex - cursor;
-                final short[][] backing = rows;
-                c = prepareStreamArray(c, len, ShortStream.class, () -> columnStream(backing, rowCount, cursor));
-
-                for (int k = 0; k < len; k++) {
-                    c[k] = (A) columnStream(backing, rowCount, cursor);
-                    cursor++;
-                }
-
-                rows = null;
-
-                if (c.length > len) {
-                    c[len] = null;
-                }
-
-                return c;
-            }
-        };
-    }
-
-    /**
-     * Returns a live {@link ShortStream} over the elements in {@code columnIndex}.
-     * Static so the returned stream never captures {@code ShortMatrix.this} and releases the
-     * backing row array once exhausted.
-     *
-     * @param backingRows the matrix's backing rows
-     * @param rowCount the number of rows in the matrix
-     * @param columnIndex the validated column index
-     * @return a stream traversing rows {@code 0..rowCount - 1} at {@code columnIndex}, or an empty stream when {@code rowCount == 0}
-     */
-    private static ShortStream columnStream(final short[][] backingRows, final int rowCount, final int columnIndex) {
-        if (rowCount == 0) {
-            return ShortStream.empty();
-        }
-
-        return ShortStream.of(new RowsBackedShortIterator(backingRows) {
-            private final int toIndex2 = rowCount;
-            private int cursor2 = 0;
-
-            @Override
-            public boolean hasNext() {
-                return cursor2 < toIndex2;
-            }
-
-            /**
-             * {@inheritDoc}
-             *
-             * @throws NoSuchElementException if no elements remain in this iterator
-             */
-            @Override
-            public short nextShort() throws NoSuchElementException {
-                if (cursor2 >= toIndex2) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                final short result = rows[cursor2++][columnIndex];
-
-                if (cursor2 >= toIndex2) {
-                    rows = null;
-                }
-
-                return result;
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0) {
-                    return;
-                }
-
-                if (n < toIndex2 - cursor2) {
-                    cursor2 += (int) n;
-                } else {
-                    cursor2 = toIndex2;
-                    rows = null;
-                }
-            }
-
-            @Override
-            public long count() {
-                final long result = toIndex2 - cursor2; // NOSONAR
-                cursor2 = toIndex2;
-                rows = null;
-                return result;
-            }
-
-            @Override
-            public short[] toArray() {
-                final int len = toIndex2 - cursor2;
-                final short[] result = new short[len];
-
-                if (len == 0) {
-                    return result;
-                }
-
-                final short[][] backing = rows;
-
-                for (int i = 0; i < len; i++) {
-                    result[i] = backing[cursor2 + i][columnIndex];
-                }
-
-                cursor2 = toIndex2;
-                rows = null;
-                return result;
-            }
-
-            @Override
-            public ShortList toList() {
-                return ShortList.of(toArray());
-            }
-        });
+        return IndexedStreamIterator.stream(a, fromColumnIndex, toColumnIndex, (rows, index) -> lineStream(rows, rows.length, index, 0));
     }
 
     /**
@@ -6197,8 +5181,6 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * @see #forEach(int, int, int, int, Throwables.ShortConsumer)
      */
     public <E extends Exception> void forEach(final Throwables.ShortConsumer<E> action) throws IllegalArgumentException, E {
-        N.checkArgNotNull(action, cs.action);
-
         forEach(0, rowCount, 0, columnCount, action);
     }
 
@@ -6254,7 +5236,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
         }
 
         if (Matrices.shouldRunInParallel(this, ((long) (toRowIndex - fromRowIndex)) * (toColumnIndex - fromColumnIndex))) {
-            Matrices.forEachBlockInParallel(fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex, Short.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+            Matrices.forEachCallbackBlock(fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex, Short.BYTES, 1, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final short[] currentRow = a[i];
 
@@ -6282,36 +5264,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      */
     @Override
     String toMultilineString() {
-        if (rowCount == 0) {
-            return "[]";
-        } else {
-            final StringBuilder sb = Objectory.createStringBuilder(estimateStringCapacity(rowCount, elementCount, 6));
-
-            try {
-                for (int i = 0; i < rowCount; i++) {
-                    if (i > 0) {
-                        sb.append(ARRAY_PRINT_SEPARATOR);
-                    }
-
-                    final short[] row = a[i];
-                    sb.append('[');
-
-                    for (int j = 0; j < columnCount; j++) {
-                        if (j > 0) {
-                            sb.append(", ");
-                        }
-
-                        sb.append(row[j]);
-                    }
-
-                    sb.append(']');
-                }
-
-                return sb.toString();
-            } finally {
-                Objectory.recycle(sb);
-            }
-        }
+        return renderPrimitive(true);
     }
 
     /**
@@ -6432,39 +5385,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      */
     @Override
     public String toString() {
-        if (rowCount == 0) {
-            return "[]";
-        }
-
-        final StringBuilder sb = Objectory.createStringBuilder(estimateStringCapacity(rowCount, elementCount, 6));
-
-        try {
-            sb.append('[');
-
-            for (int i = 0; i < rowCount; i++) {
-                if (i > 0) {
-                    sb.append(", ");
-                }
-
-                sb.append('[');
-                final short[] row = a[i];
-
-                for (int j = 0; j < columnCount; j++) {
-                    if (j > 0) {
-                        sb.append(", ");
-                    }
-
-                    sb.append(row[j]);
-                }
-
-                sb.append(']');
-            }
-
-            sb.append(']');
-            return sb.toString();
-        } finally {
-            Objectory.recycle(sb);
-        }
+        return renderPrimitive(false);
     }
 
     /**
@@ -6478,23 +5399,6 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
         short[][] rows;
 
         RowsBackedShortIterator(final short[][] rows) {
-            this.rows = rows;
-        }
-    }
-
-    /**
-     * Base class for this class's stream iterators. The backing rows are passed to the constructor rather than captured by
-     * an anonymous subclass: javac keeps every captured local in a hidden final field, so an iterator that read
-     * {@code backingRows} directly (even only to initialize {@code rows}) kept the whole backing array reachable after it
-     * cleared {@code rows} on exhaustion. A superclass constructor argument is not captured.
-     *
-     * @param <T> the element type
-     */
-    private abstract static class RowsBackedObjIterator<T> extends ObjIteratorEx<T> {
-        /** The backing rows, or {@code null} once the iterator no longer needs them. */
-        short[][] rows;
-
-        RowsBackedObjIterator(final short[][] rows) {
             this.rows = rows;
         }
     }

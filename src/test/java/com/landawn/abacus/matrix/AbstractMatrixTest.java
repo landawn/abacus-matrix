@@ -195,7 +195,7 @@ class AbstractMatrixTest extends MatrixTestSupport {
             final IntMatrix matrix = IntMatrix.wrap(new int[] { 1 }, new int[] { 3 });
             final int[][] rows = { null, new int[] { 2 } };
             assertSame(rows, matrix.snapshotRowsIfBackingRows(rows, 0, 0));
-            assertNull(matrix.snapshotIfBackingRow(null, matrix.rowCount()));
+            assertThrows(IllegalArgumentException.class, () -> matrix.setAntiDiagonal(null));
         }
     }
 

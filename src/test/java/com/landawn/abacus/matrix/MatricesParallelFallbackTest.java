@@ -30,7 +30,7 @@ class MatricesParallelFallbackTest extends MatrixTestSupport {
         }) {
             final var probe = loader.loadClass(FallbackProbe.class.getName()).getDeclaredMethod("run");
             probe.setAccessible(true);
-            assertEquals(List.of(false, false, List.of(0, 2, 0, 3), List.of(2, 4, 1, 3), List.of(0, 1, 2, 3, 4, 5)), probe.invoke(null));
+            assertEquals(List.of(false, false, false, List.of(0, 2, 0, 3), List.of(2, 4, 1, 3), List.of(0, 1, 2, 3, 4, 5)), probe.invoke(null));
         }
     }
 
@@ -57,7 +57,10 @@ class MatricesParallelFallbackTest extends MatrixTestSupport {
                     }
                 }
             });
-            return List.of(Matrices.IS_PARALLEL_STREAM_SUPPORTED, Matrices.shouldRunInParallel(IntMatrix.empty()), multiply, blocks, exact);
+            final boolean outer = Matrices.shouldRunOuterProductInParallel(ByteMatrix.wrap(new byte[] { 1 }), 10000, i -> {
+                throw new AssertionError("The sequential fallback must skip sampling");
+            });
+            return List.of(Matrices.IS_PARALLEL_STREAM_SUPPORTED, Matrices.shouldRunInParallel(IntMatrix.empty()), outer, multiply, blocks, exact);
         }
     }
 }

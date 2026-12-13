@@ -727,7 +727,7 @@ class DeepReviewFixesRegressionTest extends MatrixTestSupport {
         final Double constant = 1.0;
 
         // { label, fold, callback arrays a sequential call allocates (none for binary folds; one per cell for an unshared
-        //   N-function fold, plus the typed template the Integer[] zip clones), bytes per result element }
+        //   N-function fold, including the typed Integer[] zip), bytes per result element }
         final Object[][] cases = { { "byte zip", (Runnable) () -> Matrices.zip(bytes, (x, y) -> (byte) (x ^ y)), 0L, 1 },
                 { "int zip", (Runnable) () -> Matrices.zip(ints, (x, y) -> x ^ y), 0L, 4 },
                 { "long zip", (Runnable) () -> Matrices.zip(longs, (x, y) -> x ^ y), 0L, 8 },
@@ -741,7 +741,7 @@ class DeepReviewFixesRegressionTest extends MatrixTestSupport {
                 { "long zipToDouble", (Runnable) () -> Matrices.zipToDouble(longs, v -> constant, false), width * longArr, 8 },
                 { "long zipToObj", (Runnable) () -> Matrices.zipToObj(longs, v -> (int) (v[0] & 0x3f), false, Integer.class), width * longArr, 4 },
                 { "double zipToObj", (Runnable) () -> Matrices.zipToObj(doubles, v -> v.length & 0x3f, false, Integer.class), width * doubleArr, 4 },
-                { "Integer[] zip", (Runnable) () -> Matrices.zip(boxed, v -> v[0], false, Integer.class, Integer.class), (width + 1) * integerArr, 4 } };
+                { "Integer[] zip", (Runnable) () -> Matrices.zip(boxed, v -> v[0], false, Integer.class, Integer.class), width * integerArr, 4 } };
 
         for (final Object[] c : cases) {
             final String label = (String) c[0];

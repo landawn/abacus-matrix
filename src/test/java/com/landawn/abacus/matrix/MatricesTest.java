@@ -3410,9 +3410,10 @@ class MatricesTest extends MatrixTestSupport {
             assertThrows(IllegalArgumentException.class, () -> Matrices.stackHorizontally(List.of(first, second, badRows)));
 
             // Zero rows allow testing column-count overflow without allocating enormous arrays.
-            final Matrix<Object> almostFull = Matrix.<Object> wrap(new String[0][0]).resize(0, Integer.MAX_VALUE - 1);
-            final Matrix<Object> oneMore = Matrix.<Object> wrap(new Integer[0][0]).resize(0, 1);
-            final Matrix<Object> overflowing = Matrix.<Object> wrap(new Long[0][0]).resize(0, 1);
+            // Pass each covariant array as the entire varargs argument, preserving its runtime element type.
+            final Matrix<Object> almostFull = Matrix.wrap((Object[][]) new String[0][0]).resize(0, Integer.MAX_VALUE - 1);
+            final Matrix<Object> oneMore = Matrix.wrap((Object[][]) new Integer[0][0]).resize(0, 1);
+            final Matrix<Object> overflowing = Matrix.wrap((Object[][]) new Long[0][0]).resize(0, 1);
             final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
                     () -> Matrices.stackHorizontally(List.of(almostFull, oneMore, overflowing)));
             assertEquals("Merged column count overflow: 2147483647 + 1 = 2147483648", failure.getMessage());
@@ -4669,8 +4670,8 @@ class MatricesTest extends MatrixTestSupport {
         @SuppressWarnings("deprecation")
         @Test
         public void testExplicitInputTypeAvoidsTheLegacyCallbackArrayCastFailure() {
-            final Matrix<Serializable> text = Matrix.wrap(new String[][] { { "text" } });
-            final Matrix<Serializable> builder = Matrix.wrap(new StringBuilder[][] { { new StringBuilder("builder") } });
+            final Matrix<Serializable> text = Matrix.wrap((Serializable[][]) new String[][] { { "text" } });
+            final Matrix<Serializable> builder = Matrix.wrap((Serializable[][]) new StringBuilder[][] { { new StringBuilder("builder") } });
             final Throwables.Function<Serializable[], Integer, RuntimeException> function = values -> values.length;
 
             assertThrows(ClassCastException.class, () -> Matrices.zip(List.of(text, builder), function, Integer.class));
@@ -6262,9 +6263,10 @@ class MatricesTest extends MatrixTestSupport {
 
         @SuppressWarnings({ "rawtypes", "unchecked" })
         @Test
-        public void testCommonElementTypeRejectsNullInputsAndPreservesTheEmptyArrayFailure() {
+        public void testCommonElementTypeRejectsNullAndEmptyInputs() {
             assertThrows(IllegalArgumentException.class, () -> Matrices.resolveCommonElementType(null));
-            assertThrows(ArrayIndexOutOfBoundsException.class, () -> Matrices.resolveCommonElementType(new Matrix[0]));
+            final IllegalArgumentException empty = assertThrows(IllegalArgumentException.class, () -> Matrices.resolveCommonElementType(new Matrix[0]));
+            assertTrue(empty.getMessage().contains("matrices"), empty.getMessage());
 
             final Matrix<String> matrix = Matrix.wrap(String.class, new String[][] { { null } });
             final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,

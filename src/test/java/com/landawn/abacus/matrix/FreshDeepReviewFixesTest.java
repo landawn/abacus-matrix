@@ -37,6 +37,7 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.Sheet.Point;
 import com.landawn.abacus.util.Throwables;
+import com.landawn.abacus.util.stream.BaseStream;
 import com.landawn.abacus.util.stream.ByteIteratorEx;
 import com.landawn.abacus.util.stream.CharIteratorEx;
 import com.landawn.abacus.util.stream.DoubleIteratorEx;
@@ -274,16 +275,20 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
                 source[i] = i % 3 == 0 ? shared : (i % 3 == 1 ? new int[] { 99, 98, 97 } : null);
             }
             final int[][] snapshot = matrix.snapshotRowsIfBackingRows(source, 0, 1);
+            // The first read precedes the write to row 1. Only later reads need its original prefix.
+            assertSame(shared, snapshot[0]);
+            if (rowCount == 2) {
+                assertSame(source, snapshot);
+                continue;
+            }
             assertNotSame(source, snapshot);
-            assertNotSame(shared, snapshot[0]);
-            assertArrayEquals(new int[] { 10, 11 }, snapshot[0]);
-            if (rowCount > 3) {
-                assertSame(snapshot[0], snapshot[3]);
+            assertNotSame(shared, snapshot[3]);
+            assertArrayEquals(new int[] { 10, 11 }, snapshot[3]);
+            for (int i = 6; i < rowCount; i += 3) {
+                assertSame(snapshot[3], snapshot[i]);
             }
             assertSame(source[1], snapshot[1]);
-            if (rowCount > 2) {
-                assertNull(snapshot[2]);
-            }
+            assertNull(snapshot[2]);
         }
     }
 
@@ -329,7 +334,7 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
         assertTrue(ex2.getMessage() == null || !ex2.getMessage().contains("targetElementType"),
                 "Expected inputElementType dimension failure before null target: " + ex2.getMessage());
 
-        // Empty matrices must not allocate the callback template (a 50,000-reference String[]) and must preserve degenerate
+        // Empty matrices must not allocate a callback buffer (a 50,000-reference String[]) and must preserve degenerate
         // shapes. The input snapshot is the only array of that size the call may allocate.
         final List<Matrix<String>> manyZeroByThree = Collections.nCopies(50_000, Matrix.empty(String.class, 3));
         final Matrix<Integer> zippedEmpty = Matrices.zip(manyZeroByThree, arr -> arr.length, false, String.class, Integer.class);
@@ -971,34 +976,96 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
      */
     @Test
     void primitiveStreamIteratorClassesCaptureNoBackingArrayInASyntheticField() throws Exception {
-        int iteratorClasses = 0;
-
-        for (final Class<?> matrixClass : new Class<?>[] { BooleanMatrix.class, ByteMatrix.class, CharMatrix.class, ShortMatrix.class, IntMatrix.class,
-                LongMatrix.class, FloatMatrix.class, DoubleMatrix.class }) {
-            for (int n = 1; n < 200; n++) {
-                final Class<?> inner;
-
-                try {
-                    inner = Class.forName(matrixClass.getName() + "$" + n);
-                } catch (final ClassNotFoundException e) {
-                    continue;
-                }
-
-                if (!java.util.Iterator.class.isAssignableFrom(inner) && !inner.getSuperclass().getSimpleName().endsWith("IteratorEx")
-                        && !inner.getSuperclass().getSimpleName().startsWith("RowsBacked")) {
-                    continue;
-                }
-
-                iteratorClasses++;
-
-                for (final Field field : inner.getDeclaredFields()) {
-                    assertFalse(field.isSynthetic() && field.getType().isArray() && field.getType().getComponentType().isArray(),
-                            inner.getName() + " captures the backing rows in synthetic field " + field.getName());
+        final IntMatrix ints = IntMatrix.empty().resize(2, 3);
+        for (final AbstractMatrix<?, ?, ?, ?, ?> matrix : List.<AbstractMatrix<?, ?, ?, ?, ?>> of(ints, ints.toLongMatrix(), ints.toFloatMatrix(),
+                ints.toDoubleMatrix(), BooleanMatrix.empty().resize(2, 3), ByteMatrix.empty().resize(2, 3), CharMatrix.empty().resize(2, 3),
+                ShortMatrix.empty().resize(2, 3))) {
+            // Inspect the actual iterators. The two diagonals and individual columns now share the same implementation.
+            for (final Object source : List.of(matrix.mainDiagonalStream(), matrix.antiDiagonalStream(), matrix.rowMajorStream(), matrix.columnMajorStream(),
+                    ((Stream<?>) matrix.columnStreams()).first().get())) {
+                try (var stream = (BaseStream<?, ?, ?, ?, ?, ?, ?, ?>) source) {
+                    final Iterator<?> iterator = matrixIterator(stream);
+                    for (final Field field : iterator.getClass().getDeclaredFields()) {
+                        assertFalse(field.isSynthetic() && field.getType().isArray() && field.getType().getComponentType().isArray(),
+                                iterator.getClass().getName() + " captures the backing rows in synthetic field " + field.getName());
+                    }
+                    assertTrue(retains(iterator, matrix.a));
+                    iterator.forEachRemaining(value -> {
+                    });
+                    assertFalse(retains(iterator, matrix.a));
+                    assertFalse(retains(iterator, matrix.rowView(0)));
                 }
             }
         }
+    }
 
-        assertTrue(iteratorClasses >= 8 * 7, "found only " + iteratorClasses + " iterator classes");
+    @Test
+    void booleanRowStreamsKeepTheSelectedRowUntilExhaustionAndRetryFailedArrayStores() throws Exception {
+        final boolean[] first = { true, false, false };
+        final BooleanMatrix matrix = BooleanMatrix.wrap(first, new boolean[3]);
+        try (Stream<Boolean> stream = matrix.rowStreams().first().get()) {
+            final ObjIteratorEx<Boolean> iterator = matrixIterator(stream);
+            assertTrue(retains(iterator, first));
+            assertFalse(retains(iterator, matrix.a));
+            assertTrue(iterator.next());
+            matrix.flipVerticallyInPlace();
+            first[2] = true;
+            assertThrows(ArrayStoreException.class, () -> iterator.toArray(new String[0]));
+            assertArrayEquals(new Boolean[] { false, true }, iterator.toArray(new Boolean[0]));
+            assertFalse(retains(iterator, first));
+            assertFalse(iterator.hasNext());
+        }
+    }
+
+    @Test
+    void resizingConcreteStreamArraysCreatesEachGroupOnlyOnce() {
+        final AtomicInteger created = new AtomicInteger();
+        final int[][] data = { { 1, 2 }, { 3, 4 } };
+        try (Stream<IntStream> stream = IndexedStreamIterator.stream(data, 0, data.length, (rows, index) -> {
+            created.incrementAndGet();
+            return IntStream.of(rows[index]);
+        });
+             IntStream sample = IntStream.of(data[0])) {
+            final ObjIteratorEx<IntStream> iterator = matrixIterator(stream);
+            final IntStream[] target = (IntStream[]) Array.newInstance(sample.getClass(), 0);
+            final IntStream[] groups = iterator.toArray(target);
+            assertEquals(data.length, created.get());
+            assertSame(target.getClass(), groups.getClass());
+            assertArrayEquals(data[0], groups[0].toArray());
+            assertArrayEquals(data[1], groups[1].toArray());
+        }
+    }
+
+    @Test
+    void groupedStreamsReleaseBackingDataOnEveryExhaustionPath() throws Exception {
+        final IntMatrix ints = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
+        for (final AbstractMatrix<?, ?, ?, ?, ?> matrix : List.<AbstractMatrix<?, ?, ?, ?, ?>> of(ints, ints.boxed(), ints.toLongMatrix(), ints.toFloatMatrix(),
+                ints.toDoubleMatrix(), BooleanMatrix.empty().resize(3, 3), ByteMatrix.empty().resize(3, 3), CharMatrix.empty().resize(3, 3),
+                ShortMatrix.empty().resize(3, 3))) {
+            for (int path = 0; path < 5; path++) {
+                for (final Object group : List.of(matrix.rowStreams(1, 3), matrix.columnStreams(1, 3))) {
+                    try (Stream<?> stream = (Stream<?>) group) {
+                        final ObjIteratorEx<?> iterator = matrixIterator(stream);
+                        assertFalse(retains(iterator, matrix));
+                        iterator.next();
+                        assertTrue(retains(iterator, matrix.a));
+                        switch (path) {
+                            case 0 -> iterator.next();
+                            case 1 -> iterator.advance(Long.MAX_VALUE);
+                            case 2 -> assertEquals(1, iterator.count());
+                            case 3 -> assertEquals(1, iterator.toList().size());
+                            case 4 -> {
+                                assertThrows(ArrayStoreException.class, () -> iterator.toArray(new String[0]));
+                                assertEquals(1, iterator.toArray(new Object[0]).length);
+                            }
+                        }
+                        assertFalse(iterator.hasNext());
+                        assertFalse(retains(iterator, matrix.a));
+                        assertFalse(retains(iterator, matrix.rowView(0)));
+                    }
+                }
+            }
+        }
     }
 
     @Test
@@ -1551,9 +1618,8 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
         if (threads != null) {
             // Warm up exception and lambda paths before measuring.
             final ObjIteratorEx<IntStream> warmup = (ObjIteratorEx<IntStream>) IntMatrix.wrap(new int[2][1]).rowStreams().iterator();
-            assertThrows(ArrayStoreException.class, () -> warmup.toArray(new String[0]));
-            assertThrows(ArrayStoreException.class, () -> it.toArray(new String[0]));
-            final long alloc = allocatedBytes(threads, () -> assertThrows(ArrayStoreException.class, () -> it.toArray(new String[0])));
+            incompatibleArrayCheck(warmup).run();
+            final long alloc = allocatedBytes(threads, incompatibleArrayCheck(it));
             assertTrue(alloc < 32_768, "rowStreams.toArray allocated too much before ArrayStoreException: " + alloc);
         } else {
             assertThrows(ArrayStoreException.class, () -> it.toArray(new String[0]));
@@ -1587,11 +1653,11 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
                 final String label = c[0] + (side == 1 ? " rowStreams" : " columnStreams");
                 final Supplier<Stream<?>> streams = (Supplier<Stream<?>>) c[side];
                 final ObjIteratorEx<?> warm = (ObjIteratorEx<?>) streams.get().iterator();
-                assertThrows(ArrayStoreException.class, () -> warm.toArray(new String[0]), label);
+                incompatibleArrayCheck(warm).run();
                 final ObjIteratorEx<?> target = (ObjIteratorEx<?>) streams.get().iterator();
 
                 if (threads != null) {
-                    final long alloc = allocatedBytes(threads, () -> assertThrows(ArrayStoreException.class, () -> target.toArray(new String[0])));
+                    final long alloc = allocatedBytes(threads, incompatibleArrayCheck(target));
                     assertTrue(alloc < 32_768, label + ".toArray allocated too much before ArrayStoreException: " + alloc);
                 } else {
                     assertThrows(ArrayStoreException.class, () -> target.toArray(new String[0]), label);
@@ -1608,6 +1674,12 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
         assertEquals(2, out.length);
         assertArrayEquals(new int[] { 1 }, out[0].toArray());
         assertArrayEquals(new int[] { 2 }, out[1].toArray());
+    }
+
+    // Warm the same lambda call site on a separate iterator. Linking a different assertion
+    // lambda inside the measurement can itself exceed the allocation budget.
+    private static Runnable incompatibleArrayCheck(final ObjIteratorEx<?> iterator) {
+        return () -> assertThrows(ArrayStoreException.class, () -> iterator.toArray(new String[0]));
     }
 
     @Test

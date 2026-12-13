@@ -154,7 +154,8 @@ class RowIdentityIndexTest extends MatrixTestSupport {
         final Random random = new Random(26);
 
         for (int trial = 0; trial < 3000; trial++) {
-            final int rowCount = 1 + random.nextInt(6);
+            // Exercise both the direct scan and the identity index, including sparse writes.
+            final int rowCount = 1 + random.nextInt(trial % 2 == 0 ? 6 : 64);
             final int columnCount = 1 + random.nextInt(5);
             final IntMatrix matrix = IntMatrix.random(rowCount, columnCount, random);
             final int[][] source = new int[1 + random.nextInt(rowCount + 2)][];

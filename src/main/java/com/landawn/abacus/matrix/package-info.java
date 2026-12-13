@@ -37,22 +37,32 @@
  *
  * <h2>Shape and indexing</h2>
  *
- * <p>A matrix is backed by a rectangular two-dimensional array: every row is non-{@code null} and has
+ * <p>A matrix is backed by a rectangular two-dimensional array. Every row is non-{@code null} and has
  * the same length. Rows and columns use zero-based indexes. Parameters named {@code fromRowIndex},
  * {@code toRowIndex}, {@code fromColumnIndex}, and {@code toColumnIndex} describe half-open ranges; the
  * {@code from} index is included and the {@code to} index is excluded.</p>
  *
- * <p>All degenerate shapes are supported and preserved: {@code 0 x 0}, {@code N x 0} and {@code 0 x N}.
- * A Java array cannot itself encode a non-zero column count when it has no rows, so a matrix carries its
- * logical column count alongside the backing array. Every operation propagates it: an {@code N x 0} matrix
- * transposes to {@code 0 x N}, a conversion or element-wise map of a {@code 0 x N} matrix is {@code 0 x N},
- * an empty row slice keeps the column count, and a {@code 0 x N} matrix yields {@code N} empty column
- * streams. Only a genuinely {@code 0 x 0} primitive result is canonicalized to its type's shared empty instance;
- * every derived {@link com.landawn.abacus.matrix.Matrix} operation returns a new typed instance. The shared
- * {@code 0 x 0} {@code Matrix<Object>} singleton comes only from {@link com.landawn.abacus.matrix.Matrix#empty()}
- * and {@code Matrix.empty(Object.class[, 0])}, and from the single-input
- * {@code Matrices.stackVertically(Collection)} and {@code Matrices.stackHorizontally(Collection)}, which return a
- * lone singleton input as-is because it has no cells to mutate.</p>
+ * <p>All three empty shapes have zero cells, but their dimensions still matter. A matrix carries its
+ * logical width separately because a Java array with zero rows cannot encode a column count.</p>
+ *
+ * <table>
+ * <caption>Empty shapes for positive {@code N}</caption>
+ * <thead><tr><th>Shape</th><th>Transpose</th><th>Row streams</th><th>Column streams</th><th>{@code mutateViaFlatArray} calls</th></tr></thead>
+ * <tbody>
+ * <tr><td>{@code 0 x 0}</td><td>{@code 0 x 0}</td><td>None</td><td>None</td><td>None</td></tr>
+ * <tr><td>{@code 0 x N}</td><td>{@code N x 0}</td><td>None</td><td>N empty streams</td><td>None</td></tr>
+ * <tr><td>{@code N x 0}</td><td>{@code 0 x N}</td><td>N empty streams</td><td>None</td><td>One, with an empty array</td></tr>
+ * </tbody>
+ * </table>
+ *
+ * <p>Conversions and element-wise maps preserve both dimensions. An empty row slice keeps the original
+ * width. Primitive operations returning a {@code 0 x 0} result use the result type's shared empty instance.
+ * Copies and shape transformations of a reference matrix preserve its runtime element type.
+ * Explicitly typed maps and conversions use their requested result type even when empty.
+ * The factories {@link com.landawn.abacus.matrix.Matrix#empty()}, {@code Matrix.empty(Object.class)}
+ * and {@code Matrix.empty(Object.class, 0)} share a {@code Matrix<Object>} instance.
+ * Stacking that instance alone through a collection overload without a target type returns
+ * it unchanged. Supplying a target type always creates a new reference matrix.</p>
  *
  * <p>Because a bare {@code T[][]} loses this information, a zero-row array obtained from
  * {@link com.landawn.abacus.matrix.Matrices#newMatrixArray(int, int, Class)} or from
@@ -73,7 +83,15 @@
  * every row of non-empty inputs. {@link com.landawn.abacus.matrix.Matrix#copyOf(Class, Object[][])} always creates an
  * independent outer array and independently copies every row, including a new outer array for a zero-row input.
  * Use {@code copyOf(...)} to copy an input array or {@link com.landawn.abacus.matrix.AbstractMatrix#copy()} to copy a matrix. For reference matrices,
- * these operations copy the array structure but not the referenced element objects.</p>
+ * these operations copy the array structure but share the referenced element objects.</p>
+ *
+ * <p>Equality and hashing compare array-valued cells by content, including nested primitive arrays.
+ * For cyclic arrays, the contents must match and corresponding back references must reach
+ * the same nesting level within each cell.
+ * Equality, hashing and rendering walk nested reference arrays without recursion. Rendering displays
+ * a reference to an enclosing array as {@code [...]}. A shared sibling array appears in full each time.
+ * Modifying a cell or a mutable value it references can change the hash code, so avoid such changes
+ * while a matrix is a key in a hash table.</p>
  *
  * <p>Rows must be rectangular <i>and</i> identity-distinct: no two logical rows may be the same array
  * object, because one physical row cannot represent two independently addressable logical rows. Construction
@@ -82,8 +100,12 @@
  * exactly one storage cell, and a value transformation visits each cell exactly once on successful completion,
  * whether it runs sequentially or in parallel.</p>
  *
- * <p>A caller-supplied array may still contain one of a matrix's live rows -- {@code m.setColumn(0, m.rowView(1))}
- * is legal for a square matrix -- so the writers that need it snapshot such a source before writing.</p>
+ * <p>Bulk writes accept live rows as inputs. For example, {@code m.setColumn(0, m.rowView(1))} on a
+ * square matrix with at least two rows uses the original row values. {@code copyFrom} also handles
+ * overlapping source and destination rows, including repeated references to a source row. A
+ * contiguous move can copy in the safe direction. For a more complex overlap, the operation
+ * saves the source values that later writes could overwrite. These guarantees assume that the
+ * caller leaves both the matrix and source arrays unchanged during the copy.</p>
  *
  * <p>Methods whose names end in {@code View}, such as {@link com.landawn.abacus.matrix.AbstractMatrix#rowView(int)},
  * expose live element storage, as do the rows of the new outer array returned by
@@ -107,14 +129,14 @@
  * {@code IllegalArgumentException}. A row index, column index, or index range outside the matrix is rejected with
  * {@code IndexOutOfBoundsException}; the element accessors {@code get} and {@code set}, by index or by
  * {@code Point}, leave bounds checking to the array access and throw its subclass
- * {@code ArrayIndexOutOfBoundsException}. An operation that gathers every element into one Java array or list,
+ * {@code ArrayIndexOutOfBoundsException}. A matrix method that gathers every element into one Java array or list,
  * such as {@code flatten()} or {@code mutateViaFlatArray(...)}, throws {@code IllegalStateException} when there are
  * more than {@code Integer.MAX_VALUE} elements. The {@code *Exact} arithmetic methods throw {@code ArithmeticException}
  * on overflow, a {@link com.landawn.abacus.matrix.Matrix} write throws {@code ArrayStoreException} for a value its
  * row storage cannot hold, and an exhausted iterator throws {@code NoSuchElementException}.</p>
  *
- * <p>The public matrix operations reject a {@code null} argument they do not accept with {@code IllegalArgumentException}
- * rather than {@code NullPointerException}. The same applies to a {@code null} element of an array or collection
+ * <p>The public matrix operations report a missing required argument with {@code IllegalArgumentException}.
+ * The same applies to a {@code null} element of an array or collection
  * argument that must be null-free, such as a {@code null} row passed to a constructor or factory, or a
  * {@code null} matrix in a collection passed to the {@link com.landawn.abacus.matrix.Matrices} stacking and
  * zipping helpers.</p>
@@ -143,15 +165,38 @@
  * <h2>Traversal and parallel execution</h2>
  *
  * <p>Element streams are available in row-major and column-major order. Streams of individual rows or
- * columns and streams of coordinate points are also available. Sequential callback-based operations
- * visit elements in the order documented by the method. An operation may instead execute in parallel
+ * columns and streams of coordinate points are also available. A nonempty inner row stream selects its
+ * backing row when the outer stream produces it. It stays attached to that array across a vertical
+ * flip. A column stream reads from the current row order. Coordinate streams depend only on the
+ * dimensions and do not retain the matrix.</p>
+ *
+ * <p>Holding onto a stream or iterator after a short-circuiting operation can keep the
+ * matrix's rows or a mapper reachable. For large inputs, retain the result of the terminal
+ * operation and let the stream and iterator go out of scope.</p>
+ *
+ * <p>Array-backed primitive row streams can retain their arrays even after consumption. For
+ * example, use {@code ints.rowStreams().mapToInt(row -> row.sum()).toArray()} to store one
+ * sum per row without keeping the intermediate streams. For an integer element stream,
+ * {@code toIntList()} stores primitive values and {@code toList()} builds a boxed list.
+ * The primitive list and array terminal operations on an unmodified matrix element stream
+ * check the remaining size before requesting a single Java array.</p>
+ *
+ * <p>Sequential callback-based operations visit elements in the order documented by the method.
+ * An operation may execute in parallel
  * according to the current thread's {@link com.landawn.abacus.matrix.ParallelMode}, runtime support,
  * and the amount of work involved. In that case, callback invocation order is unspecified and the
  * callback must be thread-safe. Every thread starts in {@link com.landawn.abacus.matrix.ParallelMode#FORCE_OFF},
  * so these operations run sequentially until the caller opts in to
  * {@link com.landawn.abacus.matrix.ParallelMode#AUTO} or {@link com.landawn.abacus.matrix.ParallelMode#FORCE_ON}.
  * The {@link com.landawn.abacus.matrix.Matrices} index helpers that take an explicit {@code inParallel} argument
- * follow that argument instead of the thread's mode.</p>
+ * follow that argument independently of the thread's mode.</p>
+ *
+ * <p>Parallel index traversal checks for failure between batches. Large parallel maps, zips,
+ * updates and element traversals do so too. When a callback throws, other batches may still
+ * finish. Earlier writes and other side effects are not rolled back. A failed map or zip
+ * discards its result. Result rows are allocated as work reaches them, so an early failure
+ * can avoid allocating the remaining rows. In a matrix product traversal each output cell
+ * has one owner, so its common-dimension indices still arrive in ascending order.</p>
  *
  * <p>Use {@link com.landawn.abacus.matrix.Matrices#setParallelMode(ParallelMode)} to configure the
  * current thread, or

@@ -30,18 +30,24 @@ package com.landawn.abacus.matrix;
  *   <li>{@link #AUTO} combines runtime support with the operation's work-count threshold.</li>
  * </ul>
  *
- * <p>Explicit overloads with an {@code inParallel} argument are controlled by that argument and do not
- * consult this policy.</p>
+ * <p>Explicit overloads with an {@code inParallel} argument are controlled by that argument.
+ * For {@link Matrices#mapIndices(int, int, com.landawn.abacus.util.Throwables.IntBiFunction, boolean) mapIndices}
+ * and {@link Matrices#mapIndicesToInt(int, int, com.landawn.abacus.util.Throwables.IntBinaryOperator, boolean) mapIndicesToInt},
+ * it requests a parallel stream for downstream operations. Calls to the source mapper remain serialized.</p>
  *
- * <p>Because the setting is stored in a {@link ThreadLocal}, changing it on one thread does not affect
- * other threads. {@link #FORCE_OFF} is the default value for every thread, so automatic operations are
- * sequential and run their callbacks on the calling thread in their documented order unless a caller opts in
- * to {@link #AUTO} or {@link #FORCE_ON}. An operation that does run in parallel may invoke its callbacks on
- * worker threads, which consult their own setting rather than the caller's, so a matrix operation started from
- * such a callback is sequential unless that worker thread opted in. On pooled or otherwise reused threads, prefer
+ * <p>The mode is local to the current thread. A callback running on a worker thread uses that
+ * worker's own setting for nested matrix operations. With the default {@link #FORCE_OFF}, those
+ * nested operations execute sequentially even if the outer operation runs in parallel.</p>
+ *
+ * <p>On pooled or otherwise reused threads, prefer
  * {@link Matrices#runWithParallelMode(ParallelMode, com.landawn.abacus.util.Throwables.Runnable)} or
  * {@link Matrices#callWithParallelMode(ParallelMode, com.landawn.abacus.util.Throwables.Supplier)}
- * so a modified parallel mode does not leak to subsequent tasks executed on the same thread.</p>
+ * to restore the previous setting when the action completes, including when it throws.</p>
+ *
+ * <pre>{@code
+ * IntMatrix data = IntMatrix.wrap(new int[] { 2, 4, 6 });
+ * IntMatrix doubled = Matrices.callWithParallelMode(ParallelMode.AUTO, () -> data.add(data));
+ * }</pre>
  *
  * @see Matrices#setParallelMode(ParallelMode)
  * @see Matrices#getParallelMode()
@@ -56,7 +62,9 @@ public enum ParallelMode {
      *
      * <p>This mode bypasses only the work-count threshold used by {@link #AUTO}, so even small matrices may
      * be processed in parallel when otherwise eligible. It is most useful when the per-element work is
-     * expensive enough that the fixed overhead of parallel dispatch is worthwhile at small element counts.</p>
+     * expensive enough that the fixed overhead of parallel dispatch is worthwhile at small element counts.
+     * Work can still run entirely on the calling thread, for example when there is only one block
+     * or the JVM has only one available processor. Callers should never rely on a thread switch.</p>
      */
     FORCE_ON,
 
@@ -75,9 +83,10 @@ public enum ParallelMode {
      * it and the operation-specific work count meets the threshold checked by
      * {@link Matrices#shouldRunInParallel(AbstractMatrix, long)}.
      *
-     * <p>This is the recommended mode for most workloads once a caller has opted in to parallelism: small
-     * operations stay sequential to avoid parallel-dispatch overhead, while larger eligible operations can
-     * run in parallel. It is <i>not</i> the default; every thread starts at {@link #FORCE_OFF}.</p>
+     * <p>The work count can differ from the number of output cells. A collection fold may count
+     * every input cell. An integral outer product can skip entire rows for zero left factors,
+     * so it may estimate work from a sample of the left column. These estimates affect scheduling
+     * only. Every thread starts at {@link #FORCE_OFF}.</p>
      */
     AUTO
 }

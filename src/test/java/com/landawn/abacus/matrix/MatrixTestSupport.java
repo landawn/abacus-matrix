@@ -4,11 +4,31 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.util.stream.BaseStream;
+import com.landawn.abacus.util.stream.IteratorEx;
+import com.landawn.abacus.util.stream.ObjIteratorEx;
+import com.landawn.abacus.util.stream.Stream;
 
 /** Starts each test with the public default policy and restores the caller's thread-local state. */
 abstract class MatrixTestSupport extends TestBase {
 
     private ParallelMode previousParallelMode;
+
+    /**
+     * Iterator tests must exercise retries, partial reads and exhaustion on the original cursor.
+     * The stream library deprecates iterator() to warn about ownership. Callers use try-with-resources
+     * because pulling from the cursor does not close the stream.
+     */
+    @SuppressWarnings("deprecation")
+    static <T> ObjIteratorEx<T> matrixIterator(final Stream<T> stream) {
+        return (ObjIteratorEx<T>) stream.iterator();
+    }
+
+    /** Same ownership rules for primitive streams and tests over all matrix types. */
+    @SuppressWarnings("deprecation")
+    static IteratorEx<?> matrixIterator(final BaseStream<?, ?, ?, ?, ?, ?, ?, ?> stream) {
+        return (IteratorEx<?>) stream.iterator();
+    }
 
     @BeforeEach
     final void preserveParallelMode() {

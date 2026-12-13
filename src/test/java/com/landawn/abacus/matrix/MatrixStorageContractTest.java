@@ -476,15 +476,22 @@ class MatrixStorageContractTest extends MatrixTestSupport {
             final IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2, 3, 4 }, { 5, 6, 7, 8 }, { 9, 10, 11, 12 }, { 13, 14, 15, 16 } });
             final int[] shared = matrix.rowView(2);
             final int[][] source = { shared, shared, matrix.rowView(0), matrix.rowView(3) };
-            final int[][] snapshot = matrix.snapshotRowsIfBackingRows(source, 2, 3);
-            assertEquals(2, snapshot.length);
-            assertSame(snapshot[0], snapshot[1]);
-            assertNotSame(shared, snapshot[0]);
-            assertArrayEquals(new int[] { 9 }, snapshot[0]);
+            // Neither write can touch the first column, the only column being read.
+            assertSame(source, matrix.snapshotRowsIfBackingRows(source, 2, 3));
             matrix.copyFrom(2, 3, source);
             assertEquals(9, matrix.get(2, 3));
             assertEquals(9, matrix.get(3, 3));
             assertEquals(1, matrix.get(0, 0));
+
+            final int[][] repeated = { shared, shared, shared, matrix.rowView(0) };
+            final int[][] snapshot = matrix.snapshotRowsIfBackingRows(repeated, 1, 1);
+            assertEquals(3, snapshot.length);
+            assertSame(shared, snapshot[0]);
+            assertSame(shared, snapshot[1]);
+            assertNotSame(shared, snapshot[2]);
+            assertArrayEquals(new int[] { 9, 10, 11 }, snapshot[2]);
+            matrix.copyFrom(1, 1, repeated);
+            assertArrayEquals(new int[] { 13, 9, 10, 11 }, matrix.rowCopy(3));
 
             assertSame(source, matrix.snapshotRowsIfBackingRows(source, matrix.rowCount(), 0));
             assertSame(source, matrix.snapshotRowsIfBackingRows(source, 0, matrix.columnCount()));
@@ -523,12 +530,13 @@ class MatrixStorageContractTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testBoundedRowSnapshotProtectsOnlyAffectedRows() {
+        public void testAntiDiagonalAcceptsRowsInsideAndOutsideTheAffectedRange() {
             final IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 }, { 5, 6 }, { 7, 8 } });
-            assertSame(matrix.rowView(3), matrix.snapshotIfBackingRow(matrix.rowView(3), 2));
-            assertNotSame(matrix.rowView(0), matrix.snapshotIfBackingRow(matrix.rowView(0), 2));
-            final int[] column = { 9, 10, 11, 12 };
-            assertSame(column, matrix.snapshotIfBackingRow(column, matrix.rowCount()));
+            matrix.setAntiDiagonal(matrix.rowView(3));
+            assertArrayEquals(new int[] { 7, 8 }, matrix.antiDiagonalCopy());
+            assertArrayEquals(new int[] { 7, 8 }, matrix.rowView(3));
+
+            matrix.setColumn(1, new int[] { 2, 4, 6, 8 });
             matrix.setAntiDiagonal(matrix.rowView(0));
             assertArrayEquals(new int[] { 1, 1 }, matrix.rowCopy(0));
             assertArrayEquals(new int[] { 2, 4 }, matrix.rowCopy(1));

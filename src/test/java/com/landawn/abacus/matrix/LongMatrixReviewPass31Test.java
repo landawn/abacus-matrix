@@ -8,7 +8,6 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import java.lang.reflect.Method;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -163,13 +162,15 @@ class LongMatrixReviewPass31Test extends MatrixTestSupport {
     @Test
     void rowStreamsIteratorWalksRowsAndThenReportsExhaustion() {
         final LongMatrix m = LongMatrix.wrap(DATA);
-        final Iterator<LongStream> it = m.rowStreams(1, 3).iterator();
+        try (var stream = m.rowStreams(1, 3)) {
+            final Iterator<LongStream> it = matrixIterator(stream);
 
-        assertTrue(it.hasNext());
-        assertArrayEquals(new long[] { 4L, 5L, 6L }, it.next().toArray());
-        assertArrayEquals(new long[] { 7L, 8L, 9L }, it.next().toArray());
-        assertFalse(it.hasNext());
-        assertThrows(NoSuchElementException.class, it::next);
+            assertTrue(it.hasNext());
+            assertArrayEquals(new long[] { 4L, 5L, 6L }, it.next().toArray());
+            assertArrayEquals(new long[] { 7L, 8L, 9L }, it.next().toArray());
+            assertFalse(it.hasNext());
+            assertThrows(NoSuchElementException.class, it::next);
+        }
     }
 
     @Test
@@ -190,44 +191,54 @@ class LongMatrixReviewPass31Test extends MatrixTestSupport {
     }
 
     @Test
-    void rowStreamsIteratorToArrayFillsSuppliedArrays() throws Exception {
+    void rowStreamsIteratorToArrayFillsSuppliedArrays() {
         final LongMatrix m = LongMatrix.wrap(DATA);
 
         // Larger than needed: the slot after the last stream is set to null.
         final Object[] larger = { "a", "b", "c", "d" };
-        final Object[] filled = rowIterator(m, 2, 4).toArray(larger);
-        assertSame(larger, filled);
-        assertArrayEquals(new long[] { 7L, 8L, 9L }, ((LongStream) filled[0]).toArray());
-        assertArrayEquals(new long[] { 10L, 11L, 12L }, ((LongStream) filled[1]).toArray());
-        assertNull(filled[2]);
-        assertEquals("d", filled[3]);
+        try (var stream = m.rowStreams(2, 4)) {
+            final Object[] filled = matrixIterator(stream).toArray(larger);
+            assertSame(larger, filled);
+            assertArrayEquals(new long[] { 7L, 8L, 9L }, ((LongStream) filled[0]).toArray());
+            assertArrayEquals(new long[] { 10L, 11L, 12L }, ((LongStream) filled[1]).toArray());
+            assertNull(filled[2]);
+            assertEquals("d", filled[3]);
+        }
 
         // Too small: a new array of the same component type.
-        final LongStream[] grown = rowIterator(m, 0, 4).toArray(new LongStream[1]);
-        assertEquals(4, grown.length);
-        assertArrayEquals(new long[] { 1L, 2L, 3L }, grown[0].toArray());
+        try (var stream = m.rowStreams(0, 4)) {
+            final LongStream[] grown = matrixIterator(stream).toArray(new LongStream[1]);
+            assertEquals(4, grown.length);
+            assertRows(DATA, arrays(List.of(grown)));
+        }
 
         // Exhausted: nothing to copy; a non-empty target gets a null terminator at index 0.
-        final ObjIteratorEx<LongStream> exhausted = rowIterator(m, 3, 4);
-        exhausted.next();
-        final Object[] target = { "x" };
-        assertSame(target, exhausted.toArray(target));
-        assertNull(target[0]);
+        try (var stream = m.rowStreams(3, 4)) {
+            final ObjIteratorEx<LongStream> exhausted = matrixIterator(stream);
+            exhausted.next().close();
+            final Object[] target = { "x" };
+            assertSame(target, exhausted.toArray(target));
+            assertNull(target[0]);
+        }
 
         // An incompatible component type is still rejected.
-        assertThrows(ArrayStoreException.class, () -> rowIterator(m, 0, 4).toArray(new String[4]));
+        try (var stream = m.rowStreams(0, 4)) {
+            assertThrows(ArrayStoreException.class, () -> matrixIterator(stream).toArray(new String[4]));
+        }
     }
 
     @Test
     void columnStreamsIteratorWalksColumnsAndThenReportsExhaustion() {
         final LongMatrix m = LongMatrix.wrap(DATA);
-        final Iterator<LongStream> it = m.columnStreams(1, 3).iterator();
+        try (var stream = m.columnStreams(1, 3)) {
+            final Iterator<LongStream> it = matrixIterator(stream);
 
-        assertTrue(it.hasNext());
-        assertArrayEquals(new long[] { 2L, 5L, 8L, 11L }, it.next().toArray());
-        assertArrayEquals(new long[] { 3L, 6L, 9L, 12L }, it.next().toArray());
-        assertFalse(it.hasNext());
-        assertThrows(NoSuchElementException.class, it::next);
+            assertTrue(it.hasNext());
+            assertArrayEquals(new long[] { 2L, 5L, 8L, 11L }, it.next().toArray());
+            assertArrayEquals(new long[] { 3L, 6L, 9L, 12L }, it.next().toArray());
+            assertFalse(it.hasNext());
+            assertThrows(NoSuchElementException.class, it::next);
+        }
     }
 
     @Test
@@ -247,58 +258,74 @@ class LongMatrixReviewPass31Test extends MatrixTestSupport {
     }
 
     @Test
-    void columnStreamsIteratorToArrayFillsSuppliedArrays() throws Exception {
+    void columnStreamsIteratorToArrayFillsSuppliedArrays() {
         final LongMatrix m = LongMatrix.wrap(DATA);
 
         final Object[] larger = { "a", "b", "c" };
-        final Object[] filled = columnIterator(m, 1, 3).toArray(larger);
-        assertSame(larger, filled);
-        assertArrayEquals(new long[] { 2L, 5L, 8L, 11L }, ((LongStream) filled[0]).toArray());
-        assertArrayEquals(new long[] { 3L, 6L, 9L, 12L }, ((LongStream) filled[1]).toArray());
-        assertNull(filled[2]);
+        try (var stream = m.columnStreams(1, 3)) {
+            final Object[] filled = matrixIterator(stream).toArray(larger);
+            assertSame(larger, filled);
+            assertArrayEquals(new long[] { 2L, 5L, 8L, 11L }, ((LongStream) filled[0]).toArray());
+            assertArrayEquals(new long[] { 3L, 6L, 9L, 12L }, ((LongStream) filled[1]).toArray());
+            assertNull(filled[2]);
+        }
 
-        final LongStream[] grown = columnIterator(m, 0, 3).toArray(new LongStream[0]);
-        assertEquals(3, grown.length);
-        assertArrayEquals(new long[] { 1L, 4L, 7L, 10L }, grown[0].toArray());
+        try (var stream = m.columnStreams(0, 3)) {
+            final LongStream[] grown = matrixIterator(stream).toArray(new LongStream[0]);
+            assertEquals(3, grown.length);
+            assertRows(new long[][] { { 1L, 4L, 7L, 10L }, { 2L, 5L, 8L, 11L }, { 3L, 6L, 9L, 12L } }, arrays(List.of(grown)));
+        }
 
-        final ObjIteratorEx<LongStream> exhausted = columnIterator(m, 2, 3);
-        exhausted.next();
-        final Object[] target = { "x", "y" };
-        assertSame(target, exhausted.toArray(target));
-        assertNull(target[0]);
-        assertEquals("y", target[1]);
+        try (var stream = m.columnStreams(2, 3)) {
+            final ObjIteratorEx<LongStream> exhausted = matrixIterator(stream);
+            exhausted.next().close();
+            final Object[] target = { "x", "y" };
+            assertSame(target, exhausted.toArray(target));
+            assertNull(target[0]);
+            assertEquals("y", target[1]);
+        }
 
-        assertThrows(ArrayStoreException.class, () -> columnIterator(m, 0, 3).toArray(new String[3]));
+        try (var stream = m.columnStreams(0, 3)) {
+            assertThrows(ArrayStoreException.class, () -> matrixIterator(stream).toArray(new String[3]));
+        }
     }
 
     @Test
-    void streamIteratorsToListAdvanceAndCountAfterPartialConsumption() throws Exception {
+    void streamIteratorsToListAdvanceAndCountAfterPartialConsumption() {
         final LongMatrix m = LongMatrix.wrap(DATA);
 
-        final ObjIteratorEx<LongStream> rows = rowIterator(m, 0, 4);
-        rows.next();
-        assertRows(new long[][] { { 4L, 5L, 6L }, { 7L, 8L, 9L }, { 10L, 11L, 12L } }, arrays(rows.toList()));
-        assertFalse(rows.hasNext());
-        assertEquals(0, rows.toList().size());
-        assertEquals(0, rows.count());
+        try (var stream = m.rowStreams(0, 4)) {
+            final ObjIteratorEx<LongStream> rows = matrixIterator(stream);
+            rows.next().close();
+            assertRows(new long[][] { { 4L, 5L, 6L }, { 7L, 8L, 9L }, { 10L, 11L, 12L } }, arrays(rows.toList()));
+            assertFalse(rows.hasNext());
+            assertEquals(0, rows.toList().size());
+            assertEquals(0, rows.count());
+        }
 
-        final ObjIteratorEx<LongStream> advancedRows = rowIterator(m, 0, 4);
-        advancedRows.advance(2);
-        assertArrayEquals(new long[] { 7L, 8L, 9L }, advancedRows.next().toArray());
-        assertEquals(1, advancedRows.count());
-        assertThrows(NoSuchElementException.class, advancedRows::next);
+        try (var stream = m.rowStreams(0, 4)) {
+            final ObjIteratorEx<LongStream> advancedRows = matrixIterator(stream);
+            advancedRows.advance(2);
+            assertArrayEquals(new long[] { 7L, 8L, 9L }, advancedRows.next().toArray());
+            assertEquals(1, advancedRows.count());
+            assertThrows(NoSuchElementException.class, advancedRows::next);
+        }
 
-        final ObjIteratorEx<LongStream> columns = columnIterator(m, 0, 3);
-        columns.next();
-        assertRows(new long[][] { { 2L, 5L, 8L, 11L }, { 3L, 6L, 9L, 12L } }, arrays(columns.toList()));
-        assertFalse(columns.hasNext());
-        assertEquals(0, columns.toList().size());
+        try (var stream = m.columnStreams(0, 3)) {
+            final ObjIteratorEx<LongStream> columns = matrixIterator(stream);
+            columns.next().close();
+            assertRows(new long[][] { { 2L, 5L, 8L, 11L }, { 3L, 6L, 9L, 12L } }, arrays(columns.toList()));
+            assertFalse(columns.hasNext());
+            assertEquals(0, columns.toList().size());
+        }
 
-        final ObjIteratorEx<LongStream> advancedColumns = columnIterator(m, 0, 3);
-        advancedColumns.advance(5);
-        assertFalse(advancedColumns.hasNext());
-        assertEquals(0, advancedColumns.count());
-        assertThrows(NoSuchElementException.class, advancedColumns::next);
+        try (var stream = m.columnStreams(0, 3)) {
+            final ObjIteratorEx<LongStream> advancedColumns = matrixIterator(stream);
+            advancedColumns.advance(5);
+            assertFalse(advancedColumns.hasNext());
+            assertEquals(0, advancedColumns.count());
+            assertThrows(NoSuchElementException.class, advancedColumns::next);
+        }
     }
 
     @Test
@@ -312,19 +339,5 @@ class LongMatrixReviewPass31Test extends MatrixTestSupport {
         final List<LongStream> columns = noRows.columnStreams().toList();
         assertEquals(2, columns.size());
         columns.forEach(s -> assertEquals(0, s.count()));
-    }
-
-    @SuppressWarnings("unchecked")
-    private static ObjIteratorEx<LongStream> rowIterator(final LongMatrix m, final int fromRowIndex, final int toRowIndex) throws Exception {
-        final Method method = LongMatrix.class.getDeclaredMethod("rowStreamIterator", long[][].class, int.class, int.class);
-        method.setAccessible(true);
-        return (ObjIteratorEx<LongStream>) method.invoke(null, m.a, fromRowIndex, toRowIndex);
-    }
-
-    @SuppressWarnings("unchecked")
-    private static ObjIteratorEx<LongStream> columnIterator(final LongMatrix m, final int fromColumnIndex, final int toColumnIndex) throws Exception {
-        final Method method = LongMatrix.class.getDeclaredMethod("columnStreamIterator", long[][].class, int.class, int.class, int.class);
-        method.setAccessible(true);
-        return (ObjIteratorEx<LongStream>) method.invoke(null, m.a, m.rowCount, fromColumnIndex, toColumnIndex);
     }
 }

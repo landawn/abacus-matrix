@@ -3154,7 +3154,8 @@ class MatrixTest extends MatrixTestSupport {
 
         @Test
         public void testMap_SingleArg_AcceptsAnyDeclaredTypeWithCanonicalStorage() {
-            Matrix<Object> m = Matrix.copyOf(Object.class, new String[][] { { "x" } });
+            Matrix<Object> m = Matrix.copyOf(Object.class, (Object[][]) new String[][] { { "x" } });
+            assertSame(Object[].class, m.rowView(0).getClass());
             Matrix<Object> widened = m.map(o -> Integer.valueOf(5));
             assertEquals(Integer.valueOf(5), widened.get(0, 0));
 
@@ -6382,8 +6383,8 @@ class MatrixTest extends MatrixTestSupport {
 
         @Test
         public void testZipWith_TwoArg_AcceptsDeclaredTypeWithCanonicalStorage() {
-            Matrix<Object> a = Matrix.copyOf(Object.class, new String[][] { { "x" } });
-            Matrix<Object> b = Matrix.copyOf(Object.class, new String[][] { { "y" } });
+            Matrix<Object> a = Matrix.copyOf(Object.class, (Object[][]) new String[][] { { "x" } });
+            Matrix<Object> b = Matrix.copyOf(Object.class, (Object[][]) new String[][] { { "y" } });
             Matrix<Object> widened = a.zipWith(b, (x, y) -> Integer.valueOf(1));
             assertEquals(Integer.valueOf(1), widened.get(0, 0));
 
@@ -6393,9 +6394,9 @@ class MatrixTest extends MatrixTestSupport {
 
         @Test
         public void testZipWith_ThreeMatrix_AcceptsDeclaredTypeWithCanonicalStorage() {
-            Matrix<Object> a = Matrix.copyOf(Object.class, new String[][] { { "x" } });
-            Matrix<Object> b = Matrix.copyOf(Object.class, new String[][] { { "y" } });
-            Matrix<Object> c = Matrix.copyOf(Object.class, new String[][] { { "z" } });
+            Matrix<Object> a = Matrix.copyOf(Object.class, (Object[][]) new String[][] { { "x" } });
+            Matrix<Object> b = Matrix.copyOf(Object.class, (Object[][]) new String[][] { { "y" } });
+            Matrix<Object> c = Matrix.copyOf(Object.class, (Object[][]) new String[][] { { "z" } });
             Matrix<Object> widened = a.zipWith(b, c, (x, y, z) -> Integer.valueOf(0));
             assertEquals(Integer.valueOf(0), widened.get(0, 0));
         }
