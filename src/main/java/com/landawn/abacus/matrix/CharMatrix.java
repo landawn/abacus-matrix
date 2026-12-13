@@ -32,46 +32,72 @@ import com.landawn.abacus.util.stream.CharStream;
 import com.landawn.abacus.util.stream.Stream;
 
 /**
- * Matrix implementation backed by a rectangular {@code char[][]}.
+ * A mutable, rectangular matrix of UTF-16 code units with {@code char[][]} storage.
  *
- * <p>This type specializes {@link AbstractMatrix} for {@code char} values while keeping the data in a
- * validated backing array. The constructor and {@link #wrap(char[]...)} copy the outer array but
- * share its row arrays. {@link #copyOf(char[]...)}, conversions, and mapping operations do not share mutable cell
- * storage with a non-empty source; operations producing a {@code 0 x 0} primitive matrix return that type's
- * shared empty singleton (whereas {@link #boxed()} and {@link #mapToObj(Throwables.CharFunction, Class)}
- * return a typed {@link Matrix} preserving its element type), while {@code 0 x N} and {@code N x 0} results
- * keep their shape.</p>
+ * <h2>Storage and shape</h2>
  *
- * <p>Cells introduced by growth or reshaping default to {@code (char) 0} (the NUL character) unless an overload accepts an
- * explicit fill value. Wrapping arithmetic operations ({@link #add(CharMatrix)}, {@link #subtract(CharMatrix)},
- * {@link #matrixMultiply(CharMatrix)}) compute results on the unsigned 16-bit code unit as {@code int} and cast
- * back to {@code char}, wrapping modulo {@code 65536} (the range {@code [0, 65535]}); for example
- * {@code 'a' + 1 == 'b'} and adding {@code 1} to a cell holding {@code (char) 65535} wraps the cell to {@code 0}.
- * Widening counterparts ({@link #addWidened(CharMatrix)}, {@link #subtractWidened(CharMatrix)},
- * {@link #matrixMultiplyWidened(CharMatrix)}) preserve exact numeric results in {@link IntMatrix} or {@link LongMatrix},
- * and exact counterparts ({@link #addExact(CharMatrix)}, {@link #subtractExact(CharMatrix)},
- * {@link #matrixMultiplyExact(CharMatrix)}) throw {@link ArithmeticException} on overflow or underflow outside
- * {@code [0, 65535]}.</p>
+ * <p>The constructor and {@link #wrap(char[]...)} require distinct, non-null rows of equal
+ * length. They copy the outer array and share the rows. Cell changes are visible in both
+ * directions. Replacing a row in the caller's outer array leaves the matrix unchanged.
+ * {@link #copyOf(char[]...)} copies each row separately, even when a row appears more than once.</p>
  *
- * <p><b>Aggregations:</b> this class does not provide dedicated reduction methods such as
- * {@code sum()}, {@code min()}, {@code max()} or {@code average()}. Compute such aggregations
- * through the streaming API instead &mdash; for example {@code rowMajorStream().sum()} over all
- * elements, or {@code rowStreams()} / {@code columnStreams()} for per-row or per-column reductions.
- * {@code CharStream.sum()} returns an {@code int} and throws {@link ArithmeticException} when the
- * total does not fit, which can happen once more than 32,768 elements are summed; use
- * {@code rowMajorStream().summaryStatistics().getSum()} for an exact {@code long} total.
- * Computing those statistics throws {@link ArithmeticException} if the total exceeds {@link Long#MAX_VALUE}.</p>
+ * <p>Row and column indexes start at zero. {@link #resize(int, int)} and
+ * {@link #reshapeAndPad(int, int)} fill new cells with {@code '\0'} (NUL). {@link #reshape(int, int)}
+ * preserves the cell count.</p>
+ *
+ * <p>Maps and conversions allocate independent rows and preserve both dimensions, including
+ * {@code 0 x N} and {@code N x 0}. A {@code 0 x 0} primitive result uses the result type's
+ * shared {@link #empty()} instance.</p>
+ *
+ * <h2>Arithmetic and reductions</h2>
+ *
+ * <p>{@link #add(CharMatrix)} and {@link #subtract(CharMatrix)} operate cell by cell.
+ * {@link #matrixMultiply(CharMatrix)} computes row-by-column dot products. Results wrap
+ * modulo 2<sup>16</sup> in the unsigned range {@code [0, 65535]}. The corresponding
+ * {@link #addExact(CharMatrix)}, {@link #subtractExact(CharMatrix)} and
+ * {@link #matrixMultiplyExact(CharMatrix)} methods throw {@link ArithmeticException}
+ * if a finished result cell is outside that range.</p>
+ *
+ * <p>{@link #addWidened(CharMatrix)} and {@link #subtractWidened(CharMatrix)} return an
+ * {@link IntMatrix}. {@link #matrixMultiplyWidened(CharMatrix)} returns exact dot products in
+ * a {@link LongMatrix}. The {@code map} and {@code zipWith} operators return {@code char}
+ * values, so the operator must narrow any {@code int} calculation itself.</p>
+ *
+ * <p>{@code rowMajorStream().sum()} returns an {@code int} and throws {@link ArithmeticException}
+ * on overflow. This can occur with more than 32,768 cells. Use
+ * {@code rowMajorStream().summaryStatistics().getSum()} for a {@code long} total with
+ * overflow checking. Use
+ * {@link #rowStreams()} and {@link #columnStreams()} for per-row and per-column reductions.</p>
+ *
+ * <h2>Conversions</h2>
+ *
+ * <p>{@link #boxed()} returns a {@code Matrix<Character>}. {@link #unbox(Matrix)} converts
+ * {@code null} cells to {@code '\0'} (NUL). {@link #mapToObj(Throwables.CharFunction, Class)}
+ * maps cells to a reference type. Both {@code boxed()} and {@code mapToObj} retain the
+ * result element type even for an empty matrix.</p>
+ *
+ * <p>{@link #toIntMatrix()}, {@link #toLongMatrix()}, {@link #toFloatMatrix()} and
+ * {@link #toDoubleMatrix()} preserve every unsigned UTF-16 code unit as a numeric value.</p>
+ *
+ * <h2>Example</h2>
+ *
+ * <pre>{@code
+ * CharMatrix letters = CharMatrix.wrap(new char[] { 'A', 'B' });
+ * IntMatrix codes = letters.toIntMatrix();
+ * assert codes.get(0, 0) == 65;
+ * assert codes.get(0, 1) == 66;
+ * }</pre>
  *
  * @see AbstractMatrix
  * @see Matrices
+ * @see Matrix
+ * @see BooleanMatrix
+ * @see ByteMatrix
+ * @see ShortMatrix
  * @see IntMatrix
  * @see LongMatrix
- * @see DoubleMatrix
  * @see FloatMatrix
- * @see ShortMatrix
- * @see ByteMatrix
- * @see BooleanMatrix
- * @see Matrix
+ * @see DoubleMatrix
  */
 public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStream, Stream<CharStream>, CharMatrix> {
 
@@ -747,32 +773,37 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             return newBlankResult(x.rowCount, x.columnCount);
         }
 
+        // An unchecked cast can hide incompatible cells. Mapping checks each value as it
+        // goes, allocates rows on demand and stops large parallel batches on failure.
+        if (x.elementType != Character.class) {
+            return x.mapToChar(value -> value == null ? CHAR_0 : value);
+        }
+
         final int rows = x.rowCount;
         final int cols = x.columnCount;
         final char[][] result = newRows(rows, cols);
 
-        // Erased matrices can have Object[][] storage. Check the individual cells when unboxing.
-        final Object[][] src = x.a;
+        final Character[][] src = x.a;
 
         if (Matrices.shouldRunInParallel(x, x.elementCount / BOXED_CELLS_PER_WORK_UNIT)) {
             Matrices.forEachBlockInParallel(rows, cols, Character.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
-                    final Object[] srcRow = src[i];
+                    final Character[] srcRow = src[i];
                     final char[] dstRow = result[i];
 
                     for (int j = fromCol; j < toCol; j++) {
-                        final Character value = (Character) srcRow[j];
+                        final Character value = srcRow[j];
                         dstRow[j] = value == null ? CHAR_0 : value;
                     }
                 }
             });
         } else {
             for (int i = 0; i < rows; i++) {
-                final Object[] srcRow = src[i];
+                final Character[] srcRow = src[i];
                 final char[] dstRow = result[i];
 
                 for (int j = 0; j < cols; j++) {
-                    final Character value = (Character) srcRow[j];
+                    final Character value = srcRow[j];
                     dstRow[j] = value == null ? CHAR_0 : value;
                 }
             }
@@ -2690,9 +2721,28 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         final boolean reverseRows = order == TransposeOrder.CLOCKWISE;
         final boolean reverseColumns = order == TransposeOrder.COUNTERCLOCKWISE;
         final boolean tiled = shouldTileTranspose(rowCount, columnCount);
+        if (!tiled && rowCount <= columnCount) {
+            // Read each source row once and keep the long axis inside the loop for wide vectors.
+            for (int j = 0; j < rowCount; j++) {
+                final char[] srcRow = a[reverseRows ? rowCount - 1 - j : j];
+
+                if (reverseColumns) {
+                    for (int i = 0; i < columnCount; i++) {
+                        result[i][j] = srcRow[columnCount - 1 - i];
+                    }
+                } else {
+                    for (int i = 0; i < columnCount; i++) {
+                        result[i][j] = srcRow[i];
+                    }
+                }
+            }
+
+            return wrapResult(result, rowCount);
+        }
+
         // A tall matrix needs only a strip of source rows. A wide matrix also needs
         // a column bound to keep the set of destination rows in each tile small.
-        final int columnStep = tiled && columnCount >= rowCount ? TRANSPOSE_TILE_SIZE : columnCount;
+        final int columnStep = columnCount >= rowCount ? TRANSPOSE_TILE_SIZE : columnCount;
         final int rowStep = tiled ? TRANSPOSE_TILE_SIZE : rowCount;
 
         for (int col = 0; col < columnCount;) {

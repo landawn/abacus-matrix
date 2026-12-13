@@ -18,6 +18,7 @@ import java.io.IOException;
 import java.io.PrintStream;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
+import java.util.Formattable;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.concurrent.ThreadLocalRandom;
@@ -37,64 +38,81 @@ import com.landawn.abacus.util.stream.ObjIteratorEx;
 import com.landawn.abacus.util.stream.Stream;
 
 /**
- * Shared implementation base for the matrix types in this package.
+ * Common base for mutable, rectangular matrices of primitive and reference values.
  *
- * <p>An {@code AbstractMatrix} wraps a validated rectangular row-array backing structure and
- * centralizes behavior common to both primitive and object matrices, including shape validation,
- * coordinate navigation, row and column access, reshaping, and stream-oriented traversal.</p>
+ * <h2>Storage and shape</h2>
  *
- * <p>Several APIs intentionally cross the usual defensive-copy boundary for performance-sensitive code:
- * {@link #rowView(int)} and the rows returned by {@link #unsafeBackingArray()} expose live element storage, while
- * {@link #mutateViaFlatArray(Throwables.Consumer)} lets callers mutate the matrix through a temporary
- * flattened array that is copied back only when the action returns normally.
- * Callers that need isolation should prefer
- * copy-producing operations such as {@link #copy()}, {@link #flatten()}, and {@link #rowCopy(int)}.</p>
+ * <p>Row and column indexes start at zero. Each row is a distinct, non-null array of the
+ * same length. The {@code View} suffix signals live storage, as in {@link #rowView(int)}.
+ * {@link #unsafeBackingArray()} copies the outer array and shares the rows. Methods with
+ * the {@code Copy} suffix, such as {@link #rowCopy(int)}, {@link #columnCopy(int)} and
+ * {@link #mainDiagonalCopy()}, return independent arrays. {@link #flatten()} and {@link #copy()}
+ * also allocate independent storage.
+ * For a {@link Matrix} these copies still share the referenced objects.</p>
  *
- * <p>Per-element iteration uses two complementary entry points. The index-only
- * {@link #forEachIndices(Throwables.IntBiConsumer)} is declared here because its action signature
- * is the same for every matrix type. The value-receiving {@code forEach(Consumer)} variant is
- * declared on each concrete subclass instead, because the consumer type is primitive-specialized
- * (for example {@link IntMatrix#forEach(Throwables.IntConsumer)},
- * {@link Matrix#forEach(Throwables.Consumer)}). When iterating by element use the subclass
- * {@code forEach}; when iterating by position use {@code forEachIndices}.</p>
+ * <p>{@link #reshape(int, int)} preserves the cell count and row-major order.
+ * {@link #reshapeAndPad(int, int)} can add cells. {@link #resize(int, int)} preserves
+ * the overlapping rows and columns at their original coordinates. A matrix with zero
+ * rows or columns is empty, and its other dimension still matters. For example,
+ * transposing a {@code 0 x N} matrix produces an {@code N x 0} matrix.</p>
  *
- * <p><b>Reader/writer naming:</b> methods that read a row, column, or diagonal are named
- * {@code <artifact>View} when they expose live backing storage (for example {@link #rowView(int)}) and
- * {@code <artifact>Copy} when they return an independent copy (for example {@link #rowCopy(int)},
- * {@link #columnCopy(int)}, {@link #mainDiagonalCopy()}); there is deliberately no {@code get*} form, so
- * that the copy-versus-view distinction is always explicit at the call site. The corresponding writers
- * are named {@code set<Artifact>} for wholesale replacement (for example {@code setRow}, {@code setColumn},
- * {@code setMainDiagonal}) and {@code update<Artifact>} for operator-based, in-place transformation
- * (for example {@code updateRow}, {@code updateColumn}, {@code updateAll}).</p>
+ * <h2>Mutation and traversal</h2>
  *
- * <p><b>Element-wise zipping:</b> the instance {@code zipWith} methods combine this matrix with one or two
- * others of compatible shape and, for {@link Matrix}, an optional target element type. Their static
- * counterparts live in {@link Matrices} and exist only for {@link ByteMatrix}, {@link IntMatrix},
- * {@link LongMatrix}, {@link DoubleMatrix}, and {@link Matrix} ({@link BooleanMatrix}, {@link CharMatrix},
- * {@link ShortMatrix}, and {@link FloatMatrix} offer {@code zipWith} only): {@code Matrices.zip} combines
- * two, three, or a collection of such matrices, while {@code Matrices.zipToInt}, {@code zipToLong},
- * {@code zipToDouble}, and {@code zipToObj} produce a differently typed result. Use the instance
- * {@code zipWith} for fluent two- or three-matrix combinations (including {@link Matrix}'s target-type
- * overloads), and the {@link Matrices} helpers when combining a collection or using a primitive
- * cross-type specialization.</p>
+ * <p>Methods such as {@code setRow} replace values, and methods such as {@code updateRow}
+ * and {@code updateAll} transform them in place. {@link #mutateViaFlatArray(Throwables.Consumer)}
+ * passes a temporary, flattened array to the action and copies the values back only if
+ * the action returns normally.</p>
  *
- * <p><b>Primitive conversions:</b> each non-boolean primitive matrix (including {@link CharMatrix})
- * converts to the {@code int}, {@code long}, {@code float}, and {@code double} matrix types (every such
- * type except its own) through {@code toIntMatrix}, {@code toLongMatrix}, {@code toFloatMatrix}, and
- * {@code toDoubleMatrix}. These use Java primitive conversion casts, so a narrowing one (for example
- * {@code LongMatrix.toIntMatrix()} or {@code DoubleMatrix.toLongMatrix()}) may lose information.
- * {@link BooleanMatrix} converts only through {@code toIntMatrix} ({@code false} to {@code 0}, {@code true}
- * to {@code 1}); chain a conversion on that result for a wider type.
- * Conversions targeting {@code byte}, {@code char}, {@code short}, or {@code boolean} are intentionally
- * omitted; obtain those through {@link Matrix}'s {@code mapToByte}, {@code mapToChar}, {@code mapToShort},
- * or {@code mapToBoolean} (for example {@code m.boxed().mapToByte(...)}), or by constructing the target
- * matrix directly.</p>
+ * <p>Use {@link #forEachIndices(Throwables.IntBiConsumer)} for coordinates and the concrete
+ * type's {@code forEach} for values, such as {@link IntMatrix#forEach(Throwables.IntConsumer)}
+ * or {@link Matrix#forEach(Throwables.Consumer)}. {@link #rowMajorStream()} and
+ * {@link #columnMajorStream()} traverse cells. {@link #rowStreams()} and {@link #columnStreams()}
+ * provide one stream per row or column. Operations that consult {@link ParallelMode} run
+ * sequentially by default. Callbacks used in parallel must be thread-safe.</p>
  *
- * @param <A> the array type used for internal row storage (for example {@code int[]}, {@code double[]}, or {@code Object[]})
- * @param <PL> the flattened list type returned by {@link #flatten()} (for example {@code IntList} or {@code List<T>})
- * @param <ES> the element stream type returned by element-streaming methods such as {@link #rowMajorStream()}
- * @param <RS> the stream-of-streams type returned by {@link #rowStreams()} and {@link #columnStreams()}
- * @param <M> the concrete matrix type used for fluent return values
+ * <h2>Combining and converting matrices</h2>
+ *
+ * <p>Each concrete type provides {@code zipWith} for combining corresponding cells of two
+ * or three matrices of the same shape. {@link Matrix} also accepts a target element type.
+ * {@link Matrices} provides static {@code zip} overloads for {@link ByteMatrix}, {@link IntMatrix},
+ * {@link LongMatrix}, {@link DoubleMatrix} and {@link Matrix}, including collection overloads.
+ * Its {@code zipToInt}, {@code zipToLong}, {@code zipToDouble} and {@code zipToObj} methods
+ * support selected conversions during a zip.</p>
+ *
+ * <p>Each primitive matrix provides {@code boxed()} and {@code unbox(Matrix)}. Every non-boolean
+ * primitive matrix, including {@link CharMatrix}, converts directly to each of {@link IntMatrix},
+ * {@link LongMatrix}, {@link FloatMatrix} and {@link DoubleMatrix} except its own type.
+ * Java's primitive conversions can lose precision or range.
+ * {@link BooleanMatrix#toIntMatrix()} maps {@code false} to {@code 0} and {@code true}
+ * to {@code 1}. For other target types, use a reference matrix's {@code mapToByte},
+ * {@code mapToChar}, {@code mapToShort} or {@code mapToBoolean}.</p>
+ *
+ * <h2>Example</h2>
+ *
+ * <pre>{@code
+ * int[][] rows = { { 1, 2 }, { 3, 4 } };
+ * IntMatrix matrix = IntMatrix.wrap(rows);
+ * int[] snapshot = matrix.rowCopy(0);
+ * matrix.rowView(0)[1] = 9;
+ * assert rows[0][1] == 9;
+ * assert snapshot[1] == 2;
+ * }</pre>
+ *
+ * @param <A> the row array type, such as {@code int[]} or {@code Object[]}
+ * @param <PL> the list type returned by {@link #flatten()}
+ * @param <ES> the element stream type returned by {@link #rowMajorStream()}
+ * @param <RS> the stream of element streams returned by {@link #rowStreams()} and {@link #columnStreams()}
+ * @param <M> the concrete matrix type returned by operations that preserve the matrix type
+ * @see Matrices
+ * @see Matrix
+ * @see BooleanMatrix
+ * @see ByteMatrix
+ * @see CharMatrix
+ * @see ShortMatrix
+ * @see IntMatrix
+ * @see LongMatrix
+ * @see FloatMatrix
+ * @see DoubleMatrix
  */
 public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMatrix<A, PL, ES, RS, M>>
         permits BooleanMatrix, CharMatrix, ByteMatrix, ShortMatrix, DoubleMatrix, FloatMatrix, IntMatrix, LongMatrix, Matrix {
@@ -265,8 +283,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
 
     /**
      * Cells per unit of work estimate passed to {@link Matrices#shouldRunInParallel(AbstractMatrix, long)} for
-     * {@code boxed()} and {@code unbox(Matrix)}, keeping small inputs sequential under {@link ParallelMode#AUTO}
-     * while parallelizing from {@code 8 * 8192 = 65,536} cells.
+     * {@code boxed()} and {@code unbox(Matrix)} on exact boxed storage, keeping small inputs sequential
+     * under {@link ParallelMode#AUTO} while parallelizing from {@code 8 * 8192 = 65,536} cells.
+     * Unboxing erased storage uses the corresponding map operation's scheduling and cancellation policy.
      */
     static final int BOXED_CELLS_PER_WORK_UNIT = 8;
 
@@ -3864,7 +3883,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * </ul>
      *
      * <p>Output is written to {@code System.out} followed by the platform line separator.
-     * Large primitive matrices are written in bounded chunks to a standard {@link PrintStream}.
+     * Large primitive matrices are written in bounded chunks within a single
+     * {@link PrintStream#format(String, Object...) format} call on a standard {@link PrintStream}.
      * Object matrices finish rendering before printing, so a failing element leaves no partial
      * output. Use {@link #appendTo(Appendable)} to omit the trailing separator.</p>
      *
@@ -3889,12 +3909,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     public void println() throws RuntimeException {
         final PrintStream out = System.out;
         if (elementType.isPrimitive() && minimumRenderingLength(true) >= APPEND_CHUNK_CHARS && out.getClass() == PrintStream.class) {
-            // Keep the chunks and final newline together. Only primitive formatting runs under
-            // this lock, and PrintStream subclasses still receive one println(String) call.
-            synchronized (out) {
-                appendTo(out);
-                out.println();
-            }
+            // A plain PrintStream can use a private lock (e.g. JDK 21). Let the stream hold its
+            // own lock across every chunk and the newline. Keep user-defined rendering outside it.
+            out.format("%s%n", (Formattable) (formatter, flags, width, precision) -> appendTo(formatter.out()));
         } else {
             N.println(toMultilineString());
         }

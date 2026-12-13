@@ -29,46 +29,69 @@ import com.landawn.abacus.util.stream.DoubleStream;
 import com.landawn.abacus.util.stream.Stream;
 
 /**
- * Matrix implementation backed by a rectangular {@code double[][]}.
+ * A mutable, rectangular matrix of double-precision values with {@code double[][]} storage.
  *
- * <p>This type specializes {@link AbstractMatrix} for {@code double} values while keeping the data in
- * a validated backing array. The constructor and {@link #wrap(double[]...)} copy the outer array but
- * share its row arrays. {@link #copyOf(double[]...)}, conversions, and mapping operations do not share mutable
- * cell storage with a non-empty source; operations producing a {@code 0 x 0} primitive matrix return that
- * type's shared empty singleton (while {@link #boxed()} and {@link #mapToObj(Throwables.DoubleFunction, Class)}
- * return a typed {@link Matrix}), and {@code 0 x N} and {@code N x 0} results keep their shape.</p>
+ * <h2>Storage and shape</h2>
  *
- * <p>Cells introduced by growth or reshaping default to {@code 0.0d} unless an overload accepts an
- * explicit fill value.</p>
+ * <p>The constructor and {@link #wrap(double[]...)} require distinct, non-null rows of equal
+ * length. They copy the outer array and share the rows. Cell changes are visible in both
+ * directions. Replacing a row in the caller's outer array leaves the matrix unchanged.
+ * {@link #copyOf(double[]...)} copies each row separately, even when a row appears more than once.</p>
  *
- * <p><b>IEEE 754 semantics:</b> elements are IEEE 754 double-precision values. Be aware that
- * {@code NaN != NaN} under {@code ==}, that {@code +0.0} and {@code -0.0} compare equal under
- * {@code ==} but have different bit patterns, and that {@code +Infinity}/{@code -Infinity}
- * propagate through arithmetic. Equality on this matrix uses
- * {@link Double#doubleToLongBits(double)} semantics (so {@code NaN} equals {@code NaN} and
- * {@code +0.0} does <em>not</em> equal {@code -0.0}); see {@link #equals(Object)}.</p>
+ * <p>Row and column indexes start at zero. {@link #resize(int, int)} and
+ * {@link #reshapeAndPad(int, int)} fill new cells with {@code 0.0d}. {@link #reshape(int, int)}
+ * preserves the cell count.</p>
  *
- * <p><b>Aggregations:</b> this class does not provide dedicated reduction methods such as
- * {@code sum()}, {@code min()}, {@code max()} or {@code average()}. Compute such aggregations
- * through the streaming API instead &mdash; for example {@code rowMajorStream().sum()} over all
- * elements, or {@code rowStreams()} / {@code columnStreams()} for per-row or per-column reductions.</p>
+ * <p>Maps and conversions allocate independent rows and preserve both dimensions, including
+ * {@code 0 x N} and {@code N x 0}. A {@code 0 x 0} primitive result uses the result type's
+ * shared {@link #empty()} instance.</p>
  *
- * <p>For evenly spaced integer values, {@code IntMatrix.range(...).toDoubleMatrix()} converts every
- * value exactly. {@code LongMatrix.range(...).toDoubleMatrix()} is exact for all integers between
- * &minus;2<sup>53</sup> and 2<sup>53</sup> inclusive. Outside that interval, adjacent values can
- * round to the same double. For a fractional step, mapping each index to its value avoids accumulating
- * the rounding error of repeated addition.</p>
+ * <h2>Arithmetic and reductions</h2>
+ *
+ * <p>{@link #add(DoubleMatrix)} and {@link #subtract(DoubleMatrix)} operate cell by cell.
+ * {@link #matrixMultiply(DoubleMatrix)} accumulates each dot product in {@code double} precision
+ * in increasing inner-index order. Under IEEE 754, multiplying zero by infinity produces NaN.
+ * {@link #equals(Object)} uses {@link Double#doubleToLongBits(double)} semantics. All NaN values
+ * compare equal. The two signed zeros compare unequal.</p>
+ *
+ * <p>{@code rowMajorStream().sum()} returns a {@code double} total. Use
+ * {@link #rowStreams()} and {@link #columnStreams()} for per-row and per-column reductions.</p>
+ *
+ * <h2>Conversions</h2>
+ *
+ * <p>{@link #boxed()} returns a {@code Matrix<Double>}. {@link #unbox(Matrix)} converts
+ * {@code null} cells to {@code 0.0d}. {@link #mapToObj(Throwables.DoubleFunction, Class)}
+ * maps cells to a reference type. Both {@code boxed()} and {@code mapToObj} retain the
+ * result element type even for an empty matrix.</p>
+ *
+ * <p>{@link #toFloatMatrix()} can round values or overflow to infinity.
+ * {@link #toIntMatrix()} and {@link #toLongMatrix()} use Java's narrowing conversions.</p>
+ *
+ * <p>{@code IntMatrix.range(...).toDoubleMatrix()} preserves every {@code int} value.
+ * {@code LongMatrix.range(...).toDoubleMatrix()} represents every integer from
+ * &minus;2<sup>53</sup> to 2<sup>53</sup> inclusive. Beyond that range, adjacent integers
+ * can round to the same {@code double}.
+ * For fractional steps, compute each value from its index to avoid cumulative rounding error.</p>
+ *
+ * <h2>Example</h2>
+ *
+ * <pre>{@code
+ * DoubleMatrix samples = DoubleMatrix.wrap(new double[] { 2.0, 6.0 });
+ * DoubleMatrix weights = DoubleMatrix.wrap(new double[] { 0.25 }, new double[] { 0.75 });
+ * DoubleMatrix average = samples.matrixMultiply(weights);
+ * assert average.get(0, 0) == 5.0;
+ * }</pre>
  *
  * @see AbstractMatrix
  * @see Matrices
+ * @see Matrix
+ * @see BooleanMatrix
+ * @see ByteMatrix
+ * @see CharMatrix
+ * @see ShortMatrix
  * @see IntMatrix
  * @see LongMatrix
  * @see FloatMatrix
- * @see ShortMatrix
- * @see ByteMatrix
- * @see CharMatrix
- * @see BooleanMatrix
- * @see Matrix
  */
 public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, DoubleStream, Stream<DoubleStream>, DoubleMatrix> {
 
@@ -878,33 +901,38 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
             return newBlankResult(x.rowCount, x.columnCount);
         }
 
+        // An unchecked cast can hide incompatible cells. Mapping checks each value as it
+        // goes, allocates rows on demand and stops large parallel batches on failure.
+        if (x.elementType != Double.class) {
+            return x.mapToDouble(value -> value == null ? 0d : value);
+        }
+
         final int rowCount = x.rowCount;
         final int columnCount = x.columnCount;
         final double[][] c = newRows(rowCount, columnCount);
 
-        // Erased matrices can have Object[][] storage. Check the individual cells when unboxing.
-        final Object[][] src = x.a;
+        final Double[][] src = x.a;
 
         if (Matrices.shouldRunInParallel(x, x.elementCount / BOXED_CELLS_PER_WORK_UNIT)) {
             Matrices.forEachBlockInParallel(rowCount, columnCount, Double.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
-                    final Object[] srcRow = src[i];
+                    final Double[] srcRow = src[i];
                     final double[] dstRow = c[i];
 
                     for (int j = fromCol; j < toCol; j++) {
-                        final Object value = srcRow[j];
-                        dstRow[j] = value == null ? 0d : (Double) value;
+                        final Double value = srcRow[j];
+                        dstRow[j] = value == null ? 0d : value;
                     }
                 }
             });
         } else {
             for (int i = 0; i < rowCount; i++) {
-                final Object[] srcRow = src[i];
+                final Double[] srcRow = src[i];
                 final double[] dstRow = c[i];
 
                 for (int j = 0; j < columnCount; j++) {
-                    final Object value = srcRow[j];
-                    dstRow[j] = value == null ? 0d : (Double) value;
+                    final Double value = srcRow[j];
+                    dstRow[j] = value == null ? 0d : value;
                 }
             }
         }
@@ -2929,9 +2957,28 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
         final boolean reverseRows = order == TransposeOrder.CLOCKWISE;
         final boolean reverseColumns = order == TransposeOrder.COUNTERCLOCKWISE;
         final boolean tiled = shouldTileTranspose(rowCount, columnCount);
+        if (!tiled && rowCount <= columnCount) {
+            // Read each source row once and keep the long axis inside the loop for wide vectors.
+            for (int j = 0; j < rowCount; j++) {
+                final double[] srcRow = a[reverseRows ? rowCount - 1 - j : j];
+
+                if (reverseColumns) {
+                    for (int i = 0; i < columnCount; i++) {
+                        result[i][j] = srcRow[columnCount - 1 - i];
+                    }
+                } else {
+                    for (int i = 0; i < columnCount; i++) {
+                        result[i][j] = srcRow[i];
+                    }
+                }
+            }
+
+            return wrapResult(result, rowCount);
+        }
+
         // A tall matrix needs only a strip of source rows. A wide matrix also needs
         // a column bound to keep the set of destination rows in each tile small.
-        final int columnStep = tiled && columnCount >= rowCount ? TRANSPOSE_TILE_SIZE : columnCount;
+        final int columnStep = columnCount >= rowCount ? TRANSPOSE_TILE_SIZE : columnCount;
         final int rowStep = tiled ? TRANSPOSE_TILE_SIZE : rowCount;
 
         for (int col = 0; col < columnCount;) {

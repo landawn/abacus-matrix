@@ -17,7 +17,7 @@ class PrimitiveTransposeTest extends MatrixTestSupport {
     @Test
     void everyPrimitiveCopiesTheCorrectCoordinatesAcrossTileBoundaries() {
         // Include a final partial tile in both directions and narrow inputs that skip tiling.
-        for (final int[] shape : new int[][] { { 1, 65 }, { 65, 1 }, { 3, 67 }, { 67, 3 }, { 63, 63 }, { 64, 64 }, { 35, 69 }, { 69, 35 } }) {
+        for (final int[] shape : new int[][] { { 1, 65 }, { 65, 1 }, { 2, 4097 }, { 3, 67 }, { 67, 3 }, { 63, 63 }, { 64, 64 }, { 35, 69 }, { 69, 35 } }) {
             for (final AbstractMatrix<?, ?, ?, ?, ?> source : matrices(shape[0], shape[1])) {
                 checkCopies(source);
             }

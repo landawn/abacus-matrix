@@ -13,6 +13,8 @@ import java.lang.management.ManagementFactory;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
@@ -135,6 +137,49 @@ class MatrixSnapshotAndOutputTest extends MatrixTestSupport {
             };
             final Matrix<Object> objects = Matrix.wrap(Object.class, new Object[][] { { "before", bad } });
             assertThrows(IllegalStateException.class, objects::println);
+        } finally {
+            System.setOut(original);
+        }
+        assertEquals(expected, bytes.toString(StandardCharsets.UTF_8));
+    }
+
+    @Test
+    @ResourceLock(Resources.SYSTEM_OUT)
+    void anotherPrintlnCannotSplitAChunkedMatrixOrItsFinalNewline() throws InterruptedException {
+        final IntMatrix matrix = IntMatrix.wrap(new int[1][100_000]);
+        final String expected = matrix.toMultilineString() + System.lineSeparator() + "marker" + System.lineSeparator();
+        final CountDownLatch firstWrite = new CountDownLatch(1);
+        final CountDownLatch printing = new CountDownLatch(1);
+        final ByteArrayOutputStream bytes = new ByteArrayOutputStream() {
+            @Override
+            public void write(final byte[] b, final int off, final int len) {
+                super.write(b, off, len);
+                if (firstWrite.getCount() != 0) {
+                    // Start the competing println while the first chunk still owns the stream lock.
+                    firstWrite.countDown();
+                    try {
+                        assertTrue(printing.await(10, TimeUnit.SECONDS));
+                    } catch (final InterruptedException e) {
+                        throw new AssertionError(e);
+                    }
+                }
+            }
+        };
+        final PrintStream original = System.out;
+        try (PrintStream output = new PrintStream(bytes, false, StandardCharsets.UTF_8)) {
+            System.setOut(output);
+            final Thread other = Thread.ofPlatform().daemon().start(() -> {
+                try {
+                    if (firstWrite.await(10, TimeUnit.SECONDS)) {
+                        printing.countDown();
+                        output.println("marker");
+                    }
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            matrix.println();
+            other.join();
         } finally {
             System.setOut(original);
         }

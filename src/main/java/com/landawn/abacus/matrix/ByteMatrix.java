@@ -31,48 +31,72 @@ import com.landawn.abacus.util.stream.ByteStream;
 import com.landawn.abacus.util.stream.Stream;
 
 /**
- * Matrix implementation backed by a rectangular {@code byte[][]}.
+ * A mutable, rectangular matrix of {@code byte} values with {@code byte[][]} storage.
  *
- * <p>This type specializes {@link AbstractMatrix} for {@code byte} values while keeping the data in a
- * validated backing array. The constructor and {@link #wrap(byte[]...)} copy the outer array but
- * share its row arrays. They reject duplicate row references. {@link #copyOf(byte[]...)},
- * conversions and mapping operations create independent storage. Primitive results of shape
- * {@code 0 x 0} reuse the target type's empty singleton. {@link #boxed()} and
- * {@link #mapToObj(Throwables.ByteFunction, Class)} create a typed {@link Matrix} even for
- * {@code 0 x 0}. Results of shape {@code 0 x N} or {@code N x 0} retain both dimensions.</p>
+ * <h2>Storage and shape</h2>
  *
- * <p>Cells introduced by growth or reshaping default to {@code 0} unless an overload accepts an
- * explicit fill value.</p>
+ * <p>The constructor and {@link #wrap(byte[]...)} require distinct, non-null rows of equal
+ * length. They copy the outer array and share the rows. Cell changes are visible in both
+ * directions. Replacing a row in the caller's outer array leaves the matrix unchanged.
+ * {@link #copyOf(byte[]...)} copies each row separately, even when a row appears more than once.</p>
  *
- * <p><b>Byte arithmetic:</b> the built-in byte arithmetic operations ({@link #add(ByteMatrix)},
- * {@link #subtract(ByteMatrix)}, and {@link #matrixMultiply(ByteMatrix)}) use Java's standard
- * numeric promotion to {@code int}. Each sum, difference or multiply-add is cast back to
- * {@code byte}, retaining the low eight bits. Values outside {@code [Byte.MIN_VALUE, Byte.MAX_VALUE]}
- * therefore wrap modulo 256.
- * The {@code zipWith}/{@code map} variants instead store whatever {@code byte} the supplied operator
- * returns, so any narrowing of an {@code int} computation must be performed inside the operator
- * itself. Use {@link #addWidened(ByteMatrix)}, {@link #subtractWidened(ByteMatrix)}, or
- * {@link #matrixMultiplyWidened(ByteMatrix)} for widened results, and the corresponding
- * {@code *Exact} methods when a byte result is required without silent wraparound.</p>
+ * <p>Row and column indexes start at zero. {@link #resize(int, int)} and
+ * {@link #reshapeAndPad(int, int)} fill new cells with {@code 0}. {@link #reshape(int, int)}
+ * preserves the cell count.</p>
  *
- * <p><b>Aggregations:</b> this class does not provide dedicated reduction methods such as
- * {@code sum()}, {@code min()}, {@code max()} or {@code average()}. Compute such aggregations
- * through the streaming API instead &mdash; for example {@code rowMajorStream().sum()} over all
- * elements, or {@code rowStreams()} / {@code columnStreams()} for per-row or per-column reductions.
- * {@code ByteStream.sum()} returns an {@code int} and throws {@link ArithmeticException} when the
- * total does not fit, which can happen once more than 16,777,216 elements are summed; use
- * {@code rowMajorStream().summaryStatistics().getSum()} for an exact {@code long} total.</p>
+ * <p>Maps and conversions allocate independent rows and preserve both dimensions, including
+ * {@code 0 x N} and {@code N x 0}. A {@code 0 x 0} primitive result uses the result type's
+ * shared {@link #empty()} instance.</p>
+ *
+ * <h2>Arithmetic and reductions</h2>
+ *
+ * <p>{@link #add(ByteMatrix)} and {@link #subtract(ByteMatrix)} operate cell by cell.
+ * {@link #matrixMultiply(ByteMatrix)} computes row-by-column dot products. Results wrap
+ * modulo 2<sup>8</sup> in the signed {@code byte} range. The corresponding
+ * {@link #addExact(ByteMatrix)}, {@link #subtractExact(ByteMatrix)} and
+ * {@link #matrixMultiplyExact(ByteMatrix)} methods throw {@link ArithmeticException}
+ * if a finished result cell is outside that range.</p>
+ *
+ * <p>{@link #addWidened(ByteMatrix)} and {@link #subtractWidened(ByteMatrix)} return an
+ * {@link IntMatrix}. {@link #matrixMultiplyWidened(ByteMatrix)} returns exact dot products in
+ * a {@link LongMatrix}. The {@code map} and {@code zipWith} operators return {@code byte}
+ * values, so the operator must narrow any {@code int} calculation itself.</p>
+ *
+ * <p>{@code rowMajorStream().sum()} returns an {@code int} and throws {@link ArithmeticException}
+ * on overflow. This can occur with more than 16,777,216 cells. Use
+ * {@code rowMajorStream().summaryStatistics().getSum()} for a {@code long} total with
+ * overflow checking. Use
+ * {@link #rowStreams()} and {@link #columnStreams()} for per-row and per-column reductions.</p>
+ *
+ * <h2>Conversions</h2>
+ *
+ * <p>{@link #boxed()} returns a {@code Matrix<Byte>}. {@link #unbox(Matrix)} converts
+ * {@code null} cells to {@code 0}. {@link #mapToObj(Throwables.ByteFunction, Class)}
+ * maps cells to a reference type. Both {@code boxed()} and {@code mapToObj} retain the
+ * result element type even for an empty matrix.</p>
+ *
+ * <p>{@link #toIntMatrix()}, {@link #toLongMatrix()}, {@link #toFloatMatrix()} and
+ * {@link #toDoubleMatrix()} preserve every {@code byte} value.</p>
+ *
+ * <h2>Example</h2>
+ *
+ * <pre>{@code
+ * ByteMatrix samples = ByteMatrix.wrap(new byte[] { 100, 110 });
+ * IntMatrix doubled = samples.addWidened(samples);
+ * assert doubled.get(0, 0) == 200;
+ * assert samples.add(samples).get(0, 0) == -56;
+ * }</pre>
  *
  * @see AbstractMatrix
  * @see Matrices
+ * @see Matrix
+ * @see BooleanMatrix
+ * @see CharMatrix
+ * @see ShortMatrix
  * @see IntMatrix
  * @see LongMatrix
- * @see DoubleMatrix
  * @see FloatMatrix
- * @see ShortMatrix
- * @see CharMatrix
- * @see BooleanMatrix
- * @see Matrix
+ * @see DoubleMatrix
  */
 public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStream, Stream<ByteStream>, ByteMatrix> {
 
@@ -778,32 +802,37 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             return newBlankResult(x.rowCount, x.columnCount);
         }
 
+        // An unchecked cast can hide incompatible cells. Mapping checks each value as it
+        // goes, allocates rows on demand and stops large parallel batches on failure.
+        if (x.elementType != Byte.class) {
+            return x.mapToByte(value -> value == null ? BYTE_0 : value);
+        }
+
         final int rowCount = x.rowCount;
         final int columnCount = x.columnCount;
         final byte[][] result = newRows(rowCount, columnCount);
 
-        // Erased matrices can have Object[][] storage. Check the individual cells when unboxing.
-        final Object[][] src = x.a;
+        final Byte[][] src = x.a;
 
         if (Matrices.shouldRunInParallel(x, x.elementCount / BOXED_CELLS_PER_WORK_UNIT)) {
             Matrices.forEachBlockInParallel(rowCount, columnCount, Byte.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
-                    final Object[] srcRow = src[i];
+                    final Byte[] srcRow = src[i];
                     final byte[] resultRow = result[i];
 
                     for (int j = fromCol; j < toCol; j++) {
-                        final Byte value = (Byte) srcRow[j];
+                        final Byte value = srcRow[j];
                         resultRow[j] = value == null ? BYTE_0 : value.byteValue();
                     }
                 }
             });
         } else {
             for (int i = 0; i < rowCount; i++) {
-                final Object[] srcRow = src[i];
+                final Byte[] srcRow = src[i];
                 final byte[] resultRow = result[i];
 
                 for (int j = 0; j < columnCount; j++) {
-                    final Byte value = (Byte) srcRow[j];
+                    final Byte value = srcRow[j];
                     resultRow[j] = value == null ? BYTE_0 : value.byteValue();
                 }
             }
@@ -2688,10 +2717,29 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
         final boolean reverseRows = order == TransposeOrder.CLOCKWISE;
         final boolean reverseColumns = order == TransposeOrder.COUNTERCLOCKWISE;
+        final boolean tiled = shouldTileTranspose(rowCount, columnCount);
+        if (!tiled && rowCount <= columnCount) {
+            // Read each source row once and keep the long axis inside the loop for wide vectors.
+            for (int j = 0; j < rowCount; j++) {
+                final byte[] srcRow = a[reverseRows ? rowCount - 1 - j : j];
+
+                if (reverseColumns) {
+                    for (int i = 0; i < columnCount; i++) {
+                        result[i][j] = srcRow[columnCount - 1 - i];
+                    }
+                } else {
+                    for (int i = 0; i < columnCount; i++) {
+                        result[i][j] = srcRow[i];
+                    }
+                }
+            }
+
+            return wrapResult(result, rowCount);
+        }
+
         // On a wide matrix, finish a group of destination rows together. On a tall
         // matrix, sweep all columns of each source strip before loading the next strip.
-        final boolean tiled = shouldTileTranspose(rowCount, columnCount);
-        final int columnStep = tiled && columnCount >= rowCount ? TRANSPOSE_TILE_SIZE : columnCount;
+        final int columnStep = columnCount >= rowCount ? TRANSPOSE_TILE_SIZE : columnCount;
         final int rowStep = tiled ? TRANSPOSE_TILE_SIZE : rowCount;
 
         for (int col = 0; col < columnCount;) {

@@ -30,38 +30,68 @@ import com.landawn.abacus.util.stream.LongStream;
 import com.landawn.abacus.util.stream.Stream;
 
 /**
- * Matrix implementation backed by a rectangular {@code long[][]}.
+ * A mutable, rectangular matrix of {@code long} values with {@code long[][]} storage.
  *
- * <p>This type specializes {@link AbstractMatrix} for {@code long} values while keeping the data in a
- * validated backing array. The constructor and {@link #wrap(long[]...)} copy the outer array but share
- * its row arrays. {@link #copyOf(long[]...)}, conversions, and mapping operations do not share mutable cell
- * storage with a non-empty source; primitive-matrix operations producing a {@code 0 x 0} matrix return the
- * target type's shared empty singleton (whereas {@link #boxed()} and
- * {@link #mapToObj(Throwables.LongFunction, Class)} allocate a typed {@code 0 x 0} {@link Matrix}), while
- * {@code 0 x N} and {@code N x 0} results keep their shape.</p>
+ * <h2>Storage and shape</h2>
  *
- * <p>Cells introduced by growth or reshaping default to {@code 0L} unless an overload accepts an
- * explicit fill value. Arithmetic operations (e.g. {@link #add(LongMatrix)}, {@link #subtract(LongMatrix)},
- * {@link #matrixMultiply(LongMatrix)}) follow standard Java {@code long} semantics: overflow silently wraps
- * around modulo 2<sup>64</sup>. Use the corresponding {@code *Exact} methods to report overflow.</p>
+ * <p>The constructor and {@link #wrap(long[]...)} require distinct, non-null rows of equal
+ * length. They copy the outer array and share the rows. Cell changes are visible in both
+ * directions. Replacing a row in the caller's outer array leaves the matrix unchanged.
+ * {@link #copyOf(long[]...)} copies each row separately, even when a row appears more than once.</p>
  *
- * <p><b>Aggregations:</b> this class does not provide dedicated reduction methods such as
- * {@code sum()}, {@code min()}, {@code max()} or {@code average()}. Compute such aggregations
- * through the streaming API instead &mdash; for example {@code rowMajorStream().sum()} over all
- * elements, or {@code rowStreams()} / {@code columnStreams()} for per-row or per-column reductions.
- * Like {@link #add(LongMatrix)}, {@code LongStream.sum()} does not detect overflow: a total outside
- * the {@code long} range wraps around silently.</p>
+ * <p>Row and column indexes start at zero. {@link #resize(int, int)} and
+ * {@link #reshapeAndPad(int, int)} fill new cells with {@code 0L}. {@link #reshape(int, int)}
+ * preserves the cell count.</p>
  *
- * @see IntMatrix
- * @see DoubleMatrix
- * @see FloatMatrix
- * @see ShortMatrix
- * @see ByteMatrix
- * @see CharMatrix
- * @see BooleanMatrix
- * @see Matrix
+ * <p>Maps and conversions allocate independent rows and preserve both dimensions, including
+ * {@code 0 x N} and {@code N x 0}. A {@code 0 x 0} primitive result uses the result type's
+ * shared {@link #empty()} instance.</p>
+ *
+ * <h2>Arithmetic and reductions</h2>
+ *
+ * <p>{@link #add(LongMatrix)} and {@link #subtract(LongMatrix)} operate cell by cell.
+ * {@link #matrixMultiply(LongMatrix)} computes row-by-column dot products. Results wrap
+ * modulo 2<sup>64</sup> in the signed {@code long} range. The corresponding
+ * {@link #addExact(LongMatrix)}, {@link #subtractExact(LongMatrix)} and
+ * {@link #matrixMultiplyExact(LongMatrix)} methods throw {@link ArithmeticException}
+ * if a finished result cell is outside that range.</p>
+ *
+ * <p>{@link #matrixMultiplyExact(LongMatrix)} checks the completed dot product. Intermediate
+ * values may exceed the {@code long} range if subsequent terms bring the result back into range.</p>
+ *
+ * <p>{@code rowMajorStream().sum()} returns a {@code long} and wraps on overflow. Use
+ * {@link #rowStreams()} and {@link #columnStreams()} for per-row and per-column reductions.</p>
+ *
+ * <h2>Conversions</h2>
+ *
+ * <p>{@link #boxed()} returns a {@code Matrix<Long>}. {@link #unbox(Matrix)} converts
+ * {@code null} cells to {@code 0L}. {@link #mapToObj(Throwables.LongFunction, Class)}
+ * maps cells to a reference type. Both {@code boxed()} and {@code mapToObj} retain the
+ * result element type even for an empty matrix.</p>
+ *
+ * <p>{@link #toIntMatrix()} retains the low 32 bits. {@link #toFloatMatrix()} and
+ * {@link #toDoubleMatrix()} can round integers with magnitudes greater than 2<sup>24</sup>
+ * and 2<sup>53</sup>, respectively.</p>
+ *
+ * <h2>Example</h2>
+ *
+ * <pre>{@code
+ * LongMatrix values = LongMatrix.wrap(new long[] { Long.MAX_VALUE, 1, -1 });
+ * LongMatrix weights = LongMatrix.wrap(new long[] { 1 }, new long[] { 1 }, new long[] { 1 });
+ * LongMatrix total = values.matrixMultiplyExact(weights);
+ * assert total.get(0, 0) == Long.MAX_VALUE;
+ * }</pre>
+ *
  * @see AbstractMatrix
  * @see Matrices
+ * @see Matrix
+ * @see BooleanMatrix
+ * @see ByteMatrix
+ * @see CharMatrix
+ * @see ShortMatrix
+ * @see IntMatrix
+ * @see FloatMatrix
+ * @see DoubleMatrix
  */
 public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStream, Stream<LongStream>, LongMatrix> {
 
@@ -888,32 +918,37 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
             return newBlankResult(x.rowCount, x.columnCount);
         }
 
+        // An unchecked cast can hide incompatible cells. Mapping checks each value as it
+        // goes, allocates rows on demand and stops large parallel batches on failure.
+        if (x.elementType != Long.class) {
+            return x.mapToLong(value -> value == null ? 0L : value);
+        }
+
         final int rowCount = x.rowCount;
         final int columnCount = x.columnCount;
         final long[][] result = newRows(rowCount, columnCount);
 
-        // Erased matrices can have Object[][] storage. Check the individual cells when unboxing.
-        final Object[][] src = x.a;
+        final Long[][] src = x.a;
 
         if (Matrices.shouldRunInParallel(x, x.elementCount / BOXED_CELLS_PER_WORK_UNIT)) {
             Matrices.forEachBlockInParallel(rowCount, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
-                    final Object[] srcRow = src[i];
+                    final Long[] srcRow = src[i];
                     final long[] dstRow = result[i];
 
                     for (int j = fromCol; j < toCol; j++) {
-                        final Long value = (Long) srcRow[j];
+                        final Long value = srcRow[j];
                         dstRow[j] = value == null ? 0L : value;
                     }
                 }
             });
         } else {
             for (int i = 0; i < rowCount; i++) {
-                final Object[] srcRow = src[i];
+                final Long[] srcRow = src[i];
                 final long[] dstRow = result[i];
 
                 for (int j = 0; j < columnCount; j++) {
-                    final Long value = (Long) srcRow[j];
+                    final Long value = srcRow[j];
                     dstRow[j] = value == null ? 0L : value;
                 }
             }
@@ -2914,10 +2949,29 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
 
         final boolean reverseRows = order == TransposeOrder.CLOCKWISE;
         final boolean reverseColumns = order == TransposeOrder.COUNTERCLOCKWISE;
+        final boolean tiled = shouldTileTranspose(rowCount, columnCount);
+        if (!tiled && rowCount <= columnCount) {
+            // Read each source row once and keep the long axis inside the loop for wide vectors.
+            for (int j = 0; j < rowCount; j++) {
+                final long[] srcRow = a[reverseRows ? rowCount - 1 - j : j];
+
+                if (reverseColumns) {
+                    for (int i = 0; i < columnCount; i++) {
+                        result[i][j] = srcRow[columnCount - 1 - i];
+                    }
+                } else {
+                    for (int i = 0; i < columnCount; i++) {
+                        result[i][j] = srcRow[i];
+                    }
+                }
+            }
+
+            return wrapResult(result, rowCount);
+        }
+
         // On a wide matrix, finish a group of destination rows together. On a tall
         // matrix, sweep all columns of each source strip before loading the next strip.
-        final boolean tiled = shouldTileTranspose(rowCount, columnCount);
-        final int columnStep = tiled && columnCount >= rowCount ? TRANSPOSE_TILE_SIZE : columnCount;
+        final int columnStep = columnCount >= rowCount ? TRANSPOSE_TILE_SIZE : columnCount;
         final int rowStep = tiled ? TRANSPOSE_TILE_SIZE : rowCount;
 
         for (int col = 0; col < columnCount;) {

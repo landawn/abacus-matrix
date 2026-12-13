@@ -33,36 +33,65 @@ import com.landawn.abacus.util.stream.ObjIteratorEx;
 import com.landawn.abacus.util.stream.Stream;
 
 /**
- * Matrix implementation backed by a rectangular {@code boolean[][]}.
+ * A mutable, rectangular matrix of {@code boolean} values with {@code boolean[][]} storage.
  *
- * <p>The constructor and {@link #wrap(boolean[]...)} copy the outer array and share the supplied rows.
- * Use {@link #copyOf(boolean[]...)} for independent storage. Operations producing a {@code 0 x 0}
- * primitive matrix reuse the result type's empty singleton. {@link #boxed()} and
- * {@link #mapToObj(Throwables.BooleanFunction, Class)} produce new typed reference matrices.
- * Conversions preserve the dimensions of {@code 0 x N} and {@code N x 0} matrices.</p>
+ * <h2>Storage and shape</h2>
  *
- * <p>Cells introduced by growth or reshaping default to {@code false} unless an overload accepts an
- * explicit fill value. Optional return values use {@link OptionalBoolean}.</p>
+ * <p>The constructor and {@link #wrap(boolean[]...)} require distinct, non-null rows of equal
+ * length. They copy the outer array and share the rows. Cell changes are visible in both
+ * directions. Replacing a row in the caller's outer array leaves the matrix unchanged.
+ * {@link #copyOf(boolean[]...)} copies each row separately, even when a row appears more than once.</p>
  *
- * <p>For any empty shape, {@link #allTrue()} and {@link #noneTrue()} both return {@code true}.
- * Use {@link #anyTrue()} to test for at least one matching cell, or {@link #countTrue()} to count
- * every match.</p>
+ * <p>Row and column indexes start at zero. {@link #resize(int, int)} and
+ * {@link #reshapeAndPad(int, int)} fill new cells with {@code false}. {@link #reshape(int, int)}
+ * preserves the cell count. Neighbor lookups such as {@link #valueAbove(int, int)} return
+ * {@link OptionalBoolean}.</p>
  *
- * <p><b>Conversions:</b> {@link #toIntMatrix()} converts {@code false} to {@code 0} and {@code true} to {@code 1}
- * directly without boxing, and {@link #boxed()} produces a {@code Matrix<Boolean>}. Wider or floating-point
- * matrix representations can be obtained by chaining conversions on {@link #toIntMatrix()} or mapping explicitly
- * via {@link #mapToObj(Throwables.BooleanFunction, Class)}.</p>
+ * <p>Maps and conversions allocate independent rows and preserve both dimensions, including
+ * {@code 0 x N} and {@code N x 0}. A {@code 0 x 0} primitive result uses the result type's
+ * shared {@link #empty()} instance.</p>
+ *
+ * <h2>Logic and reductions</h2>
+ *
+ * <p>{@link #and(BooleanMatrix)}, {@link #or(BooleanMatrix)} and {@link #xor(BooleanMatrix)}
+ * combine corresponding cells of equally shaped matrices. {@link #not()} inverts each cell.
+ * These operations leave their inputs unchanged.</p>
+ *
+ * <p>{@link #countTrue()} counts the true cells. On any empty shape, {@link #allTrue()} and
+ * {@link #noneTrue()} both return {@code true}, and {@link #anyTrue()} returns {@code false}.
+ * {@link #rowMajorStream()} visits boxed values in row order. Use
+ * {@link #rowStreams()} and {@link #columnStreams()} for per-row and per-column reductions.</p>
+ *
+ * <h2>Conversions</h2>
+ *
+ * <p>{@link #boxed()} returns a {@code Matrix<Boolean>}. {@link #unbox(Matrix)} converts
+ * {@code null} cells to {@code false}. {@link #mapToObj(Throwables.BooleanFunction, Class)}
+ * maps cells to a reference type. Both {@code boxed()} and {@code mapToObj} retain the
+ * result element type even for an empty matrix.</p>
+ *
+ * <p>{@link #toIntMatrix()} converts {@code false} to {@code 0} and {@code true} to {@code 1}
+ * without boxing. Convert the resulting {@link IntMatrix} to obtain a wider numeric type.</p>
+ *
+ * <h2>Example</h2>
+ *
+ * <pre>{@code
+ * BooleanMatrix enabled = BooleanMatrix.wrap(new boolean[] { true, true, false });
+ * BooleanMatrix visible = BooleanMatrix.wrap(new boolean[] { true, false, true });
+ * BooleanMatrix selected = enabled.and(visible);
+ * assert selected.countTrue() == 1;
+ * assert selected.toIntMatrix().get(0, 0) == 1;
+ * }</pre>
  *
  * @see AbstractMatrix
  * @see Matrices
- * @see IntMatrix
- * @see LongMatrix
- * @see DoubleMatrix
- * @see FloatMatrix
- * @see ShortMatrix
+ * @see Matrix
  * @see ByteMatrix
  * @see CharMatrix
- * @see Matrix
+ * @see ShortMatrix
+ * @see IntMatrix
+ * @see LongMatrix
+ * @see FloatMatrix
+ * @see DoubleMatrix
  */
 public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, Stream<Boolean>, Stream<Stream<Boolean>>, BooleanMatrix> {
 
@@ -618,32 +647,37 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             return newBlankResult(x.rowCount, x.columnCount);
         }
 
+        // An unchecked cast can hide incompatible cells. Mapping checks each value as it
+        // goes, allocates rows on demand and stops large parallel batches on failure.
+        if (x.elementType != Boolean.class) {
+            return x.mapToBoolean(value -> value != null && value);
+        }
+
         final int rowCount = x.rowCount;
         final int columnCount = x.columnCount;
         final boolean[][] result = newRows(rowCount, columnCount);
 
-        // Erased matrices can have Object[][] storage. Check the individual cells when unboxing.
-        final Object[][] src = x.a;
+        final Boolean[][] src = x.a;
 
         if (Matrices.shouldRunInParallel(x, x.elementCount / BOXED_CELLS_PER_WORK_UNIT)) {
             Matrices.forEachBlockInParallel(rowCount, columnCount, Byte.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
-                    final Object[] srcRow = src[i];
+                    final Boolean[] srcRow = src[i];
                     final boolean[] resultRow = result[i];
 
                     for (int j = fromCol; j < toCol; j++) {
-                        final Boolean v = (Boolean) srcRow[j];
+                        final Boolean v = srcRow[j];
                         resultRow[j] = v != null && v;
                     }
                 }
             });
         } else {
             for (int i = 0; i < rowCount; i++) {
-                final Object[] srcRow = src[i];
+                final Boolean[] srcRow = src[i];
                 final boolean[] resultRow = result[i];
 
                 for (int j = 0; j < columnCount; j++) {
-                    final Boolean v = (Boolean) srcRow[j];
+                    final Boolean v = srcRow[j];
                     resultRow[j] = v != null && v;
                 }
             }
@@ -2614,9 +2648,28 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
         final boolean reverseRows = order == TransposeOrder.CLOCKWISE;
         final boolean reverseColumns = order == TransposeOrder.COUNTERCLOCKWISE;
         final boolean tiled = shouldTileTranspose(rowCount, columnCount);
+        if (!tiled && rowCount <= columnCount) {
+            // Read each source row once and keep the long axis inside the loop for wide vectors.
+            for (int j = 0; j < rowCount; j++) {
+                final boolean[] srcRow = a[reverseRows ? rowCount - 1 - j : j];
+
+                if (reverseColumns) {
+                    for (int i = 0; i < columnCount; i++) {
+                        result[i][j] = srcRow[columnCount - 1 - i];
+                    }
+                } else {
+                    for (int i = 0; i < columnCount; i++) {
+                        result[i][j] = srcRow[i];
+                    }
+                }
+            }
+
+            return wrapResult(result, rowCount);
+        }
+
         // A tall matrix needs only a strip of source rows. A wide matrix also needs
         // a column bound to keep the set of destination rows in each tile small.
-        final int columnStep = tiled && columnCount >= rowCount ? TRANSPOSE_TILE_SIZE : columnCount;
+        final int columnStep = columnCount >= rowCount ? TRANSPOSE_TILE_SIZE : columnCount;
         final int rowStep = tiled ? TRANSPOSE_TILE_SIZE : rowCount;
 
         for (int col = 0; col < columnCount;) {

@@ -43,7 +43,9 @@ class MatricesTypeAndPolicyTest extends MatrixTestSupport {
         assertThrows(IllegalArgumentException.class, () -> Matrices.zipToObj(withoutSnapshot(LongMatrix.empty()), values -> null, rank254));
         assertThrows(IllegalArgumentException.class, () -> Matrices.zipToObj(withoutSnapshot(DoubleMatrix.empty()), values -> null, rank254));
         final Class<Object> rank255 = (Class<Object>) rank254.arrayType();
-        assertThrows(IllegalArgumentException.class, () -> Matrices.zip(withoutSnapshot(empty.get(0)), values -> null, rank255, String.class));
+        final IllegalArgumentException invalidRank = assertThrows(IllegalArgumentException.class,
+                () -> Matrices.zip(withoutSnapshot(empty.get(0)), values -> null, rank255, String.class));
+        assertTrue(invalidRank.getMessage().contains(rank255.getTypeName()));
         final Class<Object> rank253 = (Class<Object>) rank254.getComponentType();
         for (final int count : new int[] { 1, 9 }) {
             final Matrix<Object> result = Matrices.zipToObj(List.of(IntMatrix.wrap(new int[count][1])), values -> null, rank253);

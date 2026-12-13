@@ -31,48 +31,71 @@ import com.landawn.abacus.util.stream.ShortStream;
 import com.landawn.abacus.util.stream.Stream;
 
 /**
- * Matrix implementation backed by a rectangular {@code short[][]}.
+ * A mutable, rectangular matrix of {@code short} values with {@code short[][]} storage.
  *
- * <p>This type specializes {@link AbstractMatrix} for {@code short} values while keeping the data in
- * a validated backing array. The constructor and {@link #wrap(short[]...)} snapshot the outer array
- * structure but share each row array, so cell changes remain visible through both views while caller
- * row reassignment does not change the matrix. Duplicate row identities are rejected.
- * {@link #copyOf(short[]...)}, conversions, and mapping operations do not share mutable cell storage.
- * Primitive results of shape {@code 0 x 0} reuse the target type's empty singleton.
- * {@link #boxed()} and {@link #mapToObj(Throwables.ShortFunction, Class)} create a typed
- * {@link Matrix} even for {@code 0 x 0}. Results of shape {@code 0 x N} or {@code N x 0}
- * retain both dimensions.</p>
+ * <h2>Storage and shape</h2>
  *
- * <p>Cells introduced by growth or reshaping default to {@code 0} unless an overload accepts an
- * explicit fill value.</p>
+ * <p>The constructor and {@link #wrap(short[]...)} require distinct, non-null rows of equal
+ * length. They copy the outer array and share the rows. Cell changes are visible in both
+ * directions. Replacing a row in the caller's outer array leaves the matrix unchanged.
+ * {@link #copyOf(short[]...)} copies each row separately, even when a row appears more than once.</p>
  *
- * <p><b>Short arithmetic:</b> the built-in short arithmetic operations ({@link #add(ShortMatrix)},
- * {@link #subtract(ShortMatrix)}, and {@link #matrixMultiply(ShortMatrix)}) store results as {@code short}
- * values. Results outside {@code [Short.MIN_VALUE, Short.MAX_VALUE]} wrap modulo 65536 (including
- * intermediate accumulations in {@code matrixMultiply}). Use {@link #addWidened(ShortMatrix)},
- * {@link #subtractWidened(ShortMatrix)}, or {@link #matrixMultiplyWidened(ShortMatrix)} to retain the
- * full magnitude, or the corresponding {@code *Exact} methods to report overflow. The
- * {@code zipWith}/{@code map} variants store whatever {@code short} the supplied operator returns,
- * so any narrowing of an {@code int} computation must be performed inside the operator itself.</p>
+ * <p>Row and column indexes start at zero. {@link #resize(int, int)} and
+ * {@link #reshapeAndPad(int, int)} fill new cells with {@code 0}. {@link #reshape(int, int)}
+ * preserves the cell count.</p>
  *
- * <p><b>Aggregations:</b> this class does not provide dedicated reduction methods such as
- * {@code sum()}, {@code min()}, {@code max()} or {@code average()}. Compute such aggregations
- * through the streaming API instead &mdash; for example {@code rowMajorStream().sum()} over all
- * elements, or {@code rowStreams()} / {@code columnStreams()} for per-row or per-column reductions.
- * {@code ShortStream.sum()} returns an {@code int} and throws {@link ArithmeticException} when the
- * total does not fit, which can happen once more than 65,536 elements are summed; use
- * {@code rowMajorStream().summaryStatistics().getSum()} for an exact {@code long} total.</p>
+ * <p>Maps and conversions allocate independent rows and preserve both dimensions, including
+ * {@code 0 x N} and {@code N x 0}. A {@code 0 x 0} primitive result uses the result type's
+ * shared {@link #empty()} instance.</p>
+ *
+ * <h2>Arithmetic and reductions</h2>
+ *
+ * <p>{@link #add(ShortMatrix)} and {@link #subtract(ShortMatrix)} operate cell by cell.
+ * {@link #matrixMultiply(ShortMatrix)} computes row-by-column dot products. Results wrap
+ * modulo 2<sup>16</sup> in the signed {@code short} range. The corresponding
+ * {@link #addExact(ShortMatrix)}, {@link #subtractExact(ShortMatrix)} and
+ * {@link #matrixMultiplyExact(ShortMatrix)} methods throw {@link ArithmeticException}
+ * if a finished result cell is outside that range.</p>
+ *
+ * <p>{@link #addWidened(ShortMatrix)} and {@link #subtractWidened(ShortMatrix)} return an
+ * {@link IntMatrix}. {@link #matrixMultiplyWidened(ShortMatrix)} returns exact dot products in
+ * a {@link LongMatrix}. The {@code map} and {@code zipWith} operators return {@code short}
+ * values, so the operator must narrow any {@code int} calculation itself.</p>
+ *
+ * <p>{@code rowMajorStream().sum()} returns an {@code int} and throws {@link ArithmeticException}
+ * on overflow. This can occur with more than 65,536 cells. Use
+ * {@code rowMajorStream().summaryStatistics().getSum()} for a {@code long} total with
+ * overflow checking. Use
+ * {@link #rowStreams()} and {@link #columnStreams()} for per-row and per-column reductions.</p>
+ *
+ * <h2>Conversions</h2>
+ *
+ * <p>{@link #boxed()} returns a {@code Matrix<Short>}. {@link #unbox(Matrix)} converts
+ * {@code null} cells to {@code 0}. {@link #mapToObj(Throwables.ShortFunction, Class)}
+ * maps cells to a reference type. Both {@code boxed()} and {@code mapToObj} retain the
+ * result element type even for an empty matrix.</p>
+ *
+ * <p>{@link #toIntMatrix()}, {@link #toLongMatrix()}, {@link #toFloatMatrix()} and
+ * {@link #toDoubleMatrix()} preserve every {@code short} value.</p>
+ *
+ * <h2>Example</h2>
+ *
+ * <pre>{@code
+ * ShortMatrix samples = ShortMatrix.wrap(new short[] { 300, 400 });
+ * LongMatrix squaredLength = samples.matrixMultiplyWidened(samples.transpose());
+ * assert squaredLength.get(0, 0) == 250_000L;
+ * }</pre>
  *
  * @see AbstractMatrix
  * @see Matrices
- * @see IntMatrix
- * @see LongMatrix
- * @see DoubleMatrix
- * @see FloatMatrix
+ * @see Matrix
+ * @see BooleanMatrix
  * @see ByteMatrix
  * @see CharMatrix
- * @see BooleanMatrix
- * @see Matrix
+ * @see IntMatrix
+ * @see LongMatrix
+ * @see FloatMatrix
+ * @see DoubleMatrix
  */
 public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortStream, Stream<ShortStream>, ShortMatrix> {
 
@@ -734,32 +757,37 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
             return newBlankResult(x.rowCount, x.columnCount);
         }
 
+        // An unchecked cast can hide incompatible cells. Mapping checks each value as it
+        // goes, allocates rows on demand and stops large parallel batches on failure.
+        if (x.elementType != Short.class) {
+            return x.mapToShort(value -> value == null ? SHORT_0 : value);
+        }
+
         final int rows = x.rowCount;
         final int cols = x.columnCount;
         final short[][] result = newRows(rows, cols);
 
-        // Erased matrices can have Object[][] storage. Check the individual cells when unboxing.
-        final Object[][] src = x.a;
+        final Short[][] src = x.a;
 
         if (Matrices.shouldRunInParallel(x, x.elementCount / BOXED_CELLS_PER_WORK_UNIT)) {
             Matrices.forEachBlockInParallel(rows, cols, Short.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
-                    final Object[] srcRow = src[i];
+                    final Short[] srcRow = src[i];
                     final short[] dstRow = result[i];
 
                     for (int j = fromCol; j < toCol; j++) {
-                        final Short value = (Short) srcRow[j];
+                        final Short value = srcRow[j];
                         dstRow[j] = value == null ? SHORT_0 : value;
                     }
                 }
             });
         } else {
             for (int i = 0; i < rows; i++) {
-                final Object[] srcRow = src[i];
+                final Short[] srcRow = src[i];
                 final short[] dstRow = result[i];
 
                 for (int j = 0; j < cols; j++) {
-                    final Short value = (Short) srcRow[j];
+                    final Short value = srcRow[j];
                     dstRow[j] = value == null ? SHORT_0 : value;
                 }
             }
@@ -2642,10 +2670,29 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
 
         final boolean reverseRows = order == TransposeOrder.CLOCKWISE;
         final boolean reverseColumns = order == TransposeOrder.COUNTERCLOCKWISE;
+        final boolean tiled = shouldTileTranspose(rowCount, columnCount);
+        if (!tiled && rowCount <= columnCount) {
+            // Read each source row once and keep the long axis inside the loop for wide vectors.
+            for (int j = 0; j < rowCount; j++) {
+                final short[] srcRow = a[reverseRows ? rowCount - 1 - j : j];
+
+                if (reverseColumns) {
+                    for (int i = 0; i < columnCount; i++) {
+                        result[i][j] = srcRow[columnCount - 1 - i];
+                    }
+                } else {
+                    for (int i = 0; i < columnCount; i++) {
+                        result[i][j] = srcRow[i];
+                    }
+                }
+            }
+
+            return wrapResult(result, rowCount);
+        }
+
         // On a wide matrix, finish a group of destination rows together. On a tall
         // matrix, sweep all columns of each source strip before loading the next strip.
-        final boolean tiled = shouldTileTranspose(rowCount, columnCount);
-        final int columnStep = tiled && columnCount >= rowCount ? TRANSPOSE_TILE_SIZE : columnCount;
+        final int columnStep = columnCount >= rowCount ? TRANSPOSE_TILE_SIZE : columnCount;
         final int rowStep = tiled ? TRANSPOSE_TILE_SIZE : rowCount;
 
         for (int col = 0; col < columnCount;) {

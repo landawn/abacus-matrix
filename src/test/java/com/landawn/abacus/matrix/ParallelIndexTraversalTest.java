@@ -37,11 +37,11 @@ class ParallelIndexTraversalTest extends MatrixTestSupport {
             final var traversal = new Matrices.ParallelIndexTraversal();
             final IOException failure = new IOException("callback");
             final AtomicInteger batches = new AtomicInteger();
-            traversal.visitCallbackBlock(end - limit - 1, end, end - width, end, (r0, r1, c0, c1) -> {
+            traversal.visitCallbackBlock(end - limit - 1, end, end - width, end, limit, (r0, r1, c0, c1) -> {
                 assertEquals(1, batches.incrementAndGet());
                 assertTrue((long) (r1 - r0) * (c1 - c0) <= limit);
                 // Simulate another worker failing while this worker is inside the first batch.
-                assertSame(failure, assertThrows(IOException.class, () -> traversal.visitCallbackBlock(0, 1, 0, 1, (a, b, c, d) -> {
+                assertSame(failure, assertThrows(IOException.class, () -> traversal.visitCallbackBlock(0, 1, 0, 1, limit, (a, b, c, d) -> {
                     throw failure;
                 })));
             });
@@ -57,7 +57,7 @@ class ParallelIndexTraversalTest extends MatrixTestSupport {
             final int r = Integer.MAX_VALUE - height;
             final int c = Integer.MAX_VALUE - width;
             final AtomicInteger next = new AtomicInteger();
-            new Matrices.ParallelIndexTraversal().visitCallbackBlock(r, r + height, c, c + width, (r0, r1, c0, c1) -> {
+            new Matrices.ParallelIndexTraversal().visitCallbackBlock(r, r + height, c, c + width, limit, (r0, r1, c0, c1) -> {
                 assertTrue((long) (r1 - r0) * (c1 - c0) <= limit);
                 for (int i = r0; i < r1; i++) {
                     for (int j = c0; j < c1; j++) {
@@ -67,6 +67,50 @@ class ParallelIndexTraversalTest extends MatrixTestSupport {
             });
             assertEquals(height * width, next.get());
         }
+    }
+
+    @Test
+    void expensiveFoldsLimitWorkEvenWhenTheGridAloneWouldSkipBatching() {
+        final int rows = Matrices.MATRIX_MULTIPLY_TARGET_TASK_COUNT + 1;
+        for (final int cost : new int[] { 1000, Integer.MAX_VALUE }) {
+            final int limit = Math.max(1, Matrices.MAX_CALLBACK_BATCH_CELLS / cost);
+            final int columns = 37;
+            final AtomicIntegerArray visits = new AtomicIntegerArray(rows * columns);
+            Matrices.forEachCallbackBlock(0, rows, 0, columns, Integer.BYTES, cost, (r0, r1, c0, c1) -> {
+                assertTrue((r1 - r0) * (c1 - c0) <= limit);
+                for (int i = r0; i < r1; i++) {
+                    for (int j = c0; j < c1; j++) {
+                        visits.incrementAndGet(i * columns + j);
+                    }
+                }
+            });
+            for (int i = 0; i < visits.length(); i++) {
+                assertEquals(1, visits.get(i));
+            }
+        }
+    }
+
+    @Test
+    void overflowingCallbackWorkStillChecksForFailureAfterOneExpensiveCell() {
+        // The virtual shape needs no storage. Plain long multiplication would wrap to
+        // a negative cost, bypass batching, and hand the callback an entire row group.
+        final IllegalStateException failure = new IllegalStateException("stop");
+        assertThrows(IllegalStateException.class,
+                () -> Matrices.forEachCallbackBlock(0, 1 << 30, 0, 1 << 30, Integer.BYTES, Integer.MAX_VALUE, (r0, r1, c0, c1) -> {
+                    assertEquals(r0 + 1, r1);
+                    assertEquals(c0 + 1, c1);
+                    throw failure;
+                }));
+    }
+
+    @Test
+    void expensiveCollectionZipReusesTheSameOutputRowAcrossPartialBatches() {
+        Matrices.setParallelMode(ParallelMode.FORCE_ON);
+        final int rows = Matrices.MATRIX_MULTIPLY_TARGET_TASK_COUNT + 1;
+        final IntMatrix values = IntMatrix.empty().resize(rows, 37, 1);
+        final List<IntMatrix> inputs = java.util.Collections.nCopies(1000, values);
+        final IntMatrix folded = Matrices.zip(inputs, Integer::sum);
+        assertEquals(IntMatrix.empty().resize(rows, 37, 1000), folded);
     }
 
     @Test
@@ -147,13 +191,13 @@ class ParallelIndexTraversalTest extends MatrixTestSupport {
         assertSame(failure, assertThrows(Throwable.class, () -> indices.visitBlock(0, 1, 0, 1, (i, j) -> throwUnchecked(failure))));
         assertSame(failure,
                 assertThrows(Throwable.class, () -> product.visitProduct(0, 1, 1, 1, Matrices.ProductOrder.IJK, (i, j, k) -> throwUnchecked(failure))));
-        assertSame(failure, assertThrows(Throwable.class, () -> blocks.visitCallbackBlock(0, 1, 0, 1, (r0, r1, c0, c1) -> throwUnchecked(failure))));
+        assertSame(failure, assertThrows(Throwable.class, () -> blocks.visitCallbackBlock(0, 1, 0, 1, 1, (r0, r1, c0, c1) -> throwUnchecked(failure))));
 
         // Run the next batch explicitly so the check is independent of thread scheduling.
         final AtomicInteger calls = new AtomicInteger();
         indices.visitBlock(1, 2, 0, 1, (i, j) -> calls.incrementAndGet());
         product.visitProduct(1, 2, 1, 1, Matrices.ProductOrder.IJK, (i, j, k) -> calls.incrementAndGet());
-        blocks.visitCallbackBlock(1, 2, 0, 1, (r0, r1, c0, c1) -> calls.incrementAndGet());
+        blocks.visitCallbackBlock(1, 2, 0, 1, 1, (r0, r1, c0, c1) -> calls.incrementAndGet());
         assertEquals(0, calls.get());
     }
 

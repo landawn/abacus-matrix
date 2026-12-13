@@ -5,8 +5,10 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.util.IdentityHashMap;
+import java.util.List;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -283,6 +285,120 @@ class MatrixNestedArrayTest extends MatrixTestSupport {
             cell[i] = new Object[] { branch };
         }
         return matrix(cell);
+    }
+
+    @Test
+    void shortParentsInheritTheWeightOfAlreadyCachedChildren() {
+        final Leaf leaf = new Leaf();
+        final Matrix<Object> left = cachedChildren(leaf);
+        final Matrix<Object> right = cachedChildren(new Leaf());
+        assertEquals(left, right);
+        assertEquals(left.hashCode(), right.hashCode());
+        assertEquals(1, leaf.comparisons);
+        assertEquals(1, leaf.hashes);
+    }
+
+    private static Matrix<Object> cachedChildren(final Leaf leaf) {
+        final Object[] shared = { new Object[3], new Object[3] };
+        final Object[] parent = { shared, shared, leaf };
+        final Object[] cell = new Object[513];
+        cell[0] = shared; // Both children of parent will be cache hits on its very first visit.
+        for (int i = 1; i < cell.length; i++) {
+            cell[i] = new Object[] { parent };
+        }
+        return matrix(cell);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 1, 80 })
+    void sharedIndirectCyclesReuseCompletedBranchesAtDifferentDepths(final int wrappers) {
+        final int levels = 20;
+        final Leaf leaf = new Leaf();
+        final Object[] graph = indirectCycles(leaf, levels, wrappers);
+        final Matrix<Object> left = matrix(graph);
+        final Matrix<Object> right = matrix(indirectCycles(new Leaf(), levels, wrappers));
+        assertEquals(left, right);
+        assertEquals(matrix(new Object[] { graph }), matrix(new Object[] { graph }));
+
+        // At depth d a wrapped back reference contributes 31 * wrappers + d. Use the
+        // previous level at depths d + 1 and d + 2. Track the constant and the
+        // coefficient of d separately so the oracle doesn't expand 2^20 paths.
+        int hash = 31 + 7;
+        int weight = 0;
+        for (int level = 0; level < levels; level++) {
+            hash = 31 * (31 * 31 * (wrappers + 1) + hash + weight) + 31 + hash + 2 * weight;
+            weight = 31 * (31 + weight) + weight;
+        }
+        assertEquals(62 + hash, left.hashCode());
+        assertEquals(62 + hash, right.hashCode());
+        assertTrue(leaf.comparisons <= 4, "Leaf comparisons: " + leaf.comparisons);
+        assertTrue(leaf.hashes <= 4, "Leaf hashes: " + leaf.hashes);
+    }
+
+    private static Object[] indirectCycles(final Leaf leaf, final int levels, final int wrappers) {
+        Object[] branch = { leaf };
+        for (int level = 0; level < levels; level++) {
+            final Object[] node = { null, branch, new Object[] { branch } };
+            node[0] = node;
+            for (int i = 0; i < wrappers; i++) {
+                node[0] = new Object[] { node[0] };
+            }
+            branch = node;
+        }
+        return branch;
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 1, 3, 80 })
+    void enteringAnIndirectCycleThroughAnIntermediateMemberRechecksBothPaths(final int length) {
+        final Object[] a = { null, new Object[6] };
+        final Object[] b = { a };
+        final Object[] x = { null, new Object[6] };
+        final Object[] y = { x };
+        a[0] = b;
+        x[0] = y;
+        for (int i = 1; i < length; i++) {
+            a[0] = new Object[] { a[0] };
+            x[0] = new Object[] { x[0] };
+        }
+        final Object[] left = { a, b };
+        final Object[] right = { x, new Object[] { x } };
+        assertEquals(62 + uncachedHash(left, new IdentityHashMap<>()), matrix(left).hashCode());
+        assertEquals(62 + uncachedHash(right, new IdentityHashMap<>()), matrix(right).hashCode());
+        assertFalse(matrix(left).equals(matrix(right)));
+        assertFalse(matrix(right).equals(matrix(left)));
+    }
+
+    @Test
+    void aCycleWithManyReturnPathsStillChecksTheLastBackReference() {
+        final Object[] hub = new Object[80];
+        for (int i = 0; i < hub.length; i++) {
+            hub[i] = new Object[] { hub };
+        }
+        // On the second visit only the left path contains the last source of a
+        // back reference. Reusing a partially guarded result would hide the difference.
+        final Object[] left = { hub, hub[hub.length - 1] };
+        final Object[] right = { hub, new Object[] { hub } };
+        assertEquals(62 + uncachedHash(left, new IdentityHashMap<>()), matrix(left).hashCode());
+        assertEquals(62 + uncachedHash(right, new IdentityHashMap<>()), matrix(right).hashCode());
+        assertFalse(matrix(left).equals(matrix(right)));
+        assertFalse(matrix(right).equals(matrix(left)));
+    }
+
+    @Test
+    void wideUnsharedTreesFitInABoundedHeap() throws IOException, InterruptedException {
+        // Measuring total allocations cannot distinguish short-lived entries from retained ones.
+        ExactProductAndRenderingFixesTest.runInChildJvm(WideTree.class, List.of("-Xmx72m"));
+    }
+
+    static final class WideTree {
+        public static void main(final String[] args) {
+            final Object[][][] tree = new Object[500_000][2][3];
+            final Matrix<Object> values = matrix(tree);
+            assertEquals(62 + java.util.Arrays.deepHashCode(tree), values.hashCode());
+            // Distinct roots force deep equality without doubling the heap needed for the input.
+            assertEquals(values, matrix(tree.clone()));
+        }
     }
 
     @Test

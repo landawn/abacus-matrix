@@ -317,7 +317,7 @@ class ExactProductAndRenderingFixesTest extends MatrixTestSupport {
      * Runs {@code mainClass} in a child JVM on the class path it was loaded from, and returns its standard output lines
      * once it has exited normally. Its standard error (logging, for one) goes to a file, quoted only on failure.
      */
-    private static List<String> runInChildJvm(final Class<?> mainClass, final List<String> jvmOptions, final String... arguments)
+    static List<String> runInChildJvm(final Class<?> mainClass, final List<String> jvmOptions, final String... arguments)
             throws IOException, InterruptedException {
         // The class path goes in an argument file, which a long one does not overflow as a Windows command line can.
         // Inside its quotes a backslash escapes the next character, so a Windows path's backslashes are doubled.

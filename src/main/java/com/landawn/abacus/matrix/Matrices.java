@@ -1593,8 +1593,8 @@ public final class Matrices {
         }
     }
 
-    // Keep whole rows together on ordinary grids. Smaller batches would turn many full
-    // rows into synchronized column bands without saving significant work on failure.
+    // One unit per ordinary cell, or one per input for a collection zip. Keep whole
+    // rows together when they fit to avoid synchronizing on split result rows.
     static final int MAX_CALLBACK_BATCH_CELLS = 1 << 14;
 
     /** Dispatches a parallel callback operation over an already validated shape. */
@@ -1609,15 +1609,17 @@ public final class Matrices {
     static <E extends Exception> void forEachCallbackBlock(final int fromRow, final int toRow, final int fromColumn, final int toColumn, final int elementBytes,
             final int cellCost, final BlockAction<E> action) throws E {
         final long cells = (long) (toRow - fromRow) * (toColumn - fromColumn);
-        if (cells <= (long) MAX_CALLBACK_BATCH_CELLS * MATRIX_MULTIPLY_TARGET_TASK_COUNT) {
+        if (saturatedMultiply(cells, cellCost) <= (long) MAX_CALLBACK_BATCH_CELLS * MATRIX_MULTIPLY_TARGET_TASK_COUNT) {
             forEachBlockInParallel(fromRow, toRow, fromColumn, toColumn, elementBytes, cellCost, action);
             return;
         }
 
         N.checkArgNotNull(action, cs.action);
+        // A single cell is indivisible even if its fold exceeds the entire batch budget.
+        final int batchCells = Math.max(1, MAX_CALLBACK_BATCH_CELLS / cellCost);
         final ParallelIndexTraversal traversal = new ParallelIndexTraversal();
         forEachBlockInParallel(fromRow, toRow, fromColumn, toColumn, elementBytes, cellCost,
-                (r0, r1, c0, c1) -> traversal.visitCallbackBlock(r0, r1, c0, c1, action));
+                (r0, r1, c0, c1) -> traversal.visitCallbackBlock(r0, r1, c0, c1, batchCells, action));
     }
 
     /** Uses the same block layout and cancellation policy for static and instance index operations. */
@@ -1661,12 +1663,12 @@ public final class Matrices {
         }
 
         /** Visits a nonempty block from the scheduler, preserving row-major order within the block. */
-        <E extends Exception> void visitCallbackBlock(final int fromRow, final int toRow, final int fromColumn, final int toColumn, final BlockAction<E> action)
-                throws E {
+        <E extends Exception> void visitCallbackBlock(final int fromRow, final int toRow, final int fromColumn, final int toColumn, final int batchCells,
+                final BlockAction<E> action) throws E {
             try {
                 final int width = toColumn - fromColumn;
-                if (width <= MAX_CALLBACK_BATCH_CELLS) {
-                    final int rows = MAX_CALLBACK_BATCH_CELLS / width;
+                if (width <= batchCells) {
+                    final int rows = batchCells / width;
                     for (int i = fromRow; i < toRow && !stopped;) {
                         final int end = i + Math.min(toRow - i, rows);
                         action.accept(i, end, fromColumn, toColumn);
@@ -1676,7 +1678,7 @@ public final class Matrices {
                     // A split result row is shared by all its bands through ResultRows.acquire.
                     for (int i = fromRow; i < toRow && !stopped; i++) {
                         for (int j = fromColumn; j < toColumn && !stopped;) {
-                            final int end = j + Math.min(toColumn - j, MAX_CALLBACK_BATCH_CELLS);
+                            final int end = j + Math.min(toColumn - j, batchCells);
                             action.accept(i, i + 1, j, end);
                             j = end;
                         }
@@ -6184,8 +6186,8 @@ public final class Matrices {
      * @param normalizedElementType the non-{@code null}, normalized result and input supertype
      * @param checkElementTypes whether to re-verify element-type assignability on {@code matrices}
      * @return a newly allocated {@link Matrix} containing the combined results
-     * @throws IllegalArgumentException if a non-empty matrix's element type is incompatible with {@code normalizedElementType}, or if array
-     *         allocation exceeds 255 dimensions
+     * @throws IllegalArgumentException if {@code checkElementTypes} is true and a non-empty matrix's element type is incompatible with
+     *         {@code normalizedElementType}
      * @throws E if {@code zipFunction} throws while combining values from two or more matrices
      * @throws ArrayStoreException if a combined value cannot be stored in the result rows
      */
@@ -6530,7 +6532,7 @@ public final class Matrices {
         // The callback receives T[], so it allows one more dimension than matrix storage.
         if (arrayDimensions(normalizedInputType) > 254) {
             throw new IllegalArgumentException(AbstractMatrix.formatMsg(
-                    "Input element type {} has too many array dimensions for a callback array (the JVM limit is 255)", normalizedInputType.getName()));
+                    "Input element type {} has too many array dimensions for a callback array (the JVM limit is 255)", normalizedInputType.getTypeName()));
         }
         N.checkArgNotNull(targetElementType, cs.targetElementType);
         final Class<R> normalizedTargetType = normalizeElementType(targetElementType);
@@ -6552,14 +6554,12 @@ public final class Matrices {
      * @param normalizedInputType the non-{@code null}, normalized callback-array component type
      * @param normalizedTargetType the non-{@code null}, normalized result component type
      * @return a newly allocated {@link Matrix} containing the combined values
-     * @throws IllegalArgumentException if allocating the callback array or result rows exceeds 255 dimensions
      * @throws E if {@code zipFunction} throws while processing a visited cell
      * @throws ArrayStoreException if {@code zipFunction} writes an incompatible value into the callback array or returns an incompatible result
      */
     @SuppressWarnings("unchecked")
     private static <T, R, E extends Exception> Matrix<R> zip(final Matrix<T>[] matrices, final Throwables.Function<? super T[], ? extends R, E> zipFunction,
-            final boolean shareIntermediateArray, final Class<T> normalizedInputType, final Class<R> normalizedTargetType)
-            throws IllegalArgumentException, E, ArrayStoreException {
+            final boolean shareIntermediateArray, final Class<T> normalizedInputType, final Class<R> normalizedTargetType) throws E, ArrayStoreException {
         final int size = matrices.length;
         final int rowCount = matrices[0].rowCount;
         final int columnCount = matrices[0].columnCount;
