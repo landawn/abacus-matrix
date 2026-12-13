@@ -14,11 +14,17 @@
 
 package com.landawn.abacus.matrix;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.IntFunction;
 
 /** Allocates result rows on demand for matrix maps, zips and arithmetic. */
 final class ResultRows {
+    // Acquire/release element access lets split-row column bands reuse an already-published row
+    // without acquiring the shared result monitor or allocating a capturing row factory.
+    private static final VarHandle ROWS = MethodHandles.arrayElementVarHandle(Object[].class);
+
     private ResultRows() {
     }
 
@@ -28,18 +34,52 @@ final class ResultRows {
         return type == Object.class ? (T[][]) new Object[rowCount][] : (T[][]) java.lang.reflect.Array.newInstance(type.arrayType(), rowCount);
     }
 
-    /** Avoid creating a capturing row factory for each full-width result row. */
-    static <T> T[] acquire(final T[][] result, final int rowIndex, final int columnCount, final int fromColumn, final int toColumn, final Class<T> type) {
-        if (fromColumn == 0 && toColumn == columnCount) {
+    /** Avoid creating a capturing row factory for reference rows on both full-width and split-row paths. */
+    static <T> T[] acquire(final T[][] result, final int rowIndex, final int columnCount, final int fromColumnIndex, final int toColumnIndex,
+            final Class<T> type) {
+        return acquire(result, rowIndex, columnCount, fromColumnIndex, toColumnIndex, null, type);
+    }
+
+    /**
+     * Returns the destination reference row for one column band, or {@code null} if another worker
+     * has already failed, without allocating a capturing {@link IntFunction} lambda.
+     */
+    @SuppressWarnings("unchecked")
+    static <T> T[] acquire(final T[][] result, final int rowIndex, final int columnCount, final int fromColumnIndex, final int toColumnIndex,
+            final AtomicBoolean failed, final Class<T> type) {
+        if (failed != null && failed.get()) {
+            return null;
+        }
+
+        if (fromColumnIndex == 0 && toColumnIndex == columnCount) {
             final T[] row = Matrix.newIndependentRow(type, columnCount);
             result[rowIndex] = row;
             return row;
         }
-        return acquire(result, rowIndex, columnCount, fromColumn, toColumn, null, n -> Matrix.newIndependentRow(type, n));
+
+        final Object existing = ROWS.getAcquire((Object[]) result, rowIndex);
+        if (existing != null) {
+            return (T[]) existing;
+        }
+
+        synchronized (result) {
+            if (failed != null && failed.get()) {
+                return null;
+            }
+
+            T[] row = result[rowIndex];
+            if (row == null) {
+                row = Matrix.newIndependentRow(type, columnCount);
+                ROWS.setRelease((Object[]) result, rowIndex, (Object) row);
+            }
+
+            return row;
+        }
     }
 
-    static <R> R acquire(final R[] result, final int rowIndex, final int columnCount, final int fromColumn, final int toColumn, final IntFunction<R> newRow) {
-        return acquire(result, rowIndex, columnCount, fromColumn, toColumn, null, newRow);
+    static <R> R acquire(final R[] result, final int rowIndex, final int columnCount, final int fromColumnIndex, final int toColumnIndex,
+            final IntFunction<R> newRow) {
+        return acquire(result, rowIndex, columnCount, fromColumnIndex, toColumnIndex, null, newRow);
     }
 
     /**
@@ -56,6 +96,7 @@ final class ResultRows {
      * @param newRow constructor for a zero-filled row
      * @return the row shared by all bands at this index, or {@code null} on cancellation
      */
+    @SuppressWarnings("unchecked")
     static <R> R acquire(final R[] result, final int rowIndex, final int columnCount, final int fromColumnIndex, final int toColumnIndex,
             final AtomicBoolean failed, final IntFunction<R> newRow) {
         if (failed != null && failed.get()) {
@@ -68,6 +109,11 @@ final class ResultRows {
             return row;
         }
 
+        final Object existing = ROWS.getAcquire(result, rowIndex);
+        if (existing != null) {
+            return (R) existing;
+        }
+
         // Publish a shared row under the same lock used to look it up. Other bands may fail
         // while we wait, so check again before allocating a potentially very wide row.
         synchronized (result) {
@@ -78,7 +124,7 @@ final class ResultRows {
             R row = result[rowIndex];
             if (row == null) {
                 row = newRow.apply(columnCount);
-                result[rowIndex] = row;
+                ROWS.setRelease(result, rowIndex, row);
             }
 
             return row;

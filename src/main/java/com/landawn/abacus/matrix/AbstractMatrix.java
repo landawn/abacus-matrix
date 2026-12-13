@@ -123,7 +123,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * Fixed to the Unix line separator ({@code "\n"}) so that printed output is consistent
      * across platforms.
      */
-    protected static final String ARRAY_PRINT_SEPARATOR = IOUtil.LINE_SEPARATOR_UNIX;
+    static final String ARRAY_PRINT_SEPARATOR = IOUtil.LINE_SEPARATOR_UNIX;
 
     /**
      * Returns the current thread's non-cryptographic default generator for convenience random factories.
@@ -132,7 +132,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      *
      * @return {@link ThreadLocalRandom#current()}, the calling thread's generator
      */
-    protected static RandomGenerator defaultRandomGenerator() {
+    static RandomGenerator defaultRandomGenerator() {
         return ThreadLocalRandom.current();
     }
 
@@ -149,37 +149,37 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     // These constants ensure consistent exception messages across all matrix classes.
 
     /** Exception message format for row index out of bounds. Arguments: rowIndex, rowCount */
-    protected static final String MSG_ROW_INDEX_OUT_OF_BOUNDS = "Row index {} is out of bounds. Valid range is [0, {})";
+    static final String MSG_ROW_INDEX_OUT_OF_BOUNDS = "Row index {} is out of bounds. Valid range is [0, {})";
 
     /** Exception message format for column index out of bounds. Arguments: columnIndex, columnCount */
-    protected static final String MSG_COLUMN_INDEX_OUT_OF_BOUNDS = "Column index {} is out of bounds. Valid range is [0, {})";
+    static final String MSG_COLUMN_INDEX_OUT_OF_BOUNDS = "Column index {} is out of bounds. Valid range is [0, {})";
 
     /** Exception message format for row length mismatch. Arguments: expected, actual */
-    protected static final String MSG_ROW_LENGTH_MISMATCH = "Row length mismatch: expected {} columns but got {}";
+    static final String MSG_ROW_LENGTH_MISMATCH = "Row length mismatch: expected {} columns but got {}";
 
     /** Exception message format for column length mismatch. Arguments: expected, actual */
-    protected static final String MSG_COLUMN_LENGTH_MISMATCH = "Column length mismatch: expected {} rows but got {}";
+    static final String MSG_COLUMN_LENGTH_MISMATCH = "Column length mismatch: expected {} rows but got {}";
 
     /** Exception message format for diagonal array length mismatch. Arguments: expected, actual */
-    protected static final String MSG_DIAGONAL_LENGTH_MISMATCH = "Diagonal array length must equal min(rowCount, columnCount): expected {} but got {}";
+    static final String MSG_DIAGONAL_LENGTH_MISMATCH = "Diagonal array length must equal min(rowCount, columnCount): expected {} but got {}";
 
     /** Exception message format for non-rectangular input. Arguments: expectedColumnCount, rowIndex, actualColumnCount */
-    protected static final String MSG_NOT_RECTANGULAR = "Matrix must be rectangular: expected {} columns per row, but row {} has {} columns";
+    static final String MSG_NOT_RECTANGULAR = "Matrix must be rectangular: expected {} columns per row, but row {} has {} columns";
 
     /** Exception message format for stackVertically column count mismatch. Arguments: thisColumnCount, otherColumnCount */
-    protected static final String MSG_VSTACK_COLUMN_MISMATCH = "Column count mismatch for stackVertically: this matrix has {} columns but other has {}";
+    static final String MSG_VSTACK_COLUMN_MISMATCH = "Column count mismatch for stackVertically: this matrix has {} columns but other has {}";
 
     /** Exception message format for stackHorizontally row count mismatch. Arguments: thisRowCount, otherRowCount */
-    protected static final String MSG_HSTACK_ROW_MISMATCH = "Row count mismatch for stackHorizontally: this matrix has {} rows but other has {}";
+    static final String MSG_HSTACK_ROW_MISMATCH = "Row count mismatch for stackHorizontally: this matrix has {} rows but other has {}";
 
     /** Exception message format for negative dimension. Arguments: paramName, value */
-    protected static final String MSG_NEGATIVE_DIMENSION = "{} cannot be negative: {}";
+    static final String MSG_NEGATIVE_DIMENSION = "{} cannot be negative: {}";
 
     /** Exception message format for non-positive repeats. Arguments: rowRepeats, columnRepeats */
-    protected static final String MSG_REPEATS_NOT_POSITIVE = "rowRepeats and columnRepeats must be positive: rowRepeats={}, columnRepeats={}";
+    static final String MSG_REPEATS_NOT_POSITIVE = "rowRepeats and columnRepeats must be positive: rowRepeats={}, columnRepeats={}";
 
     /** Exception message format for duplicate row storage. Arguments: currentRowIndex, firstRowIndex */
-    protected static final String MSG_DUPLICATE_ROW = "Rows must have independent storage: row {} is the same array as row {}";
+    static final String MSG_DUPLICATE_ROW = "Rows must have independent storage: row {} is the same array as row {}";
 
     // ==================== End Exception Message Constants ====================
 
@@ -209,8 +209,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
 
     /**
      * The element type tracked for this matrix. For primitive matrices this is the matching
-     * primitive class (e.g. {@code int.class}); for {@link Matrix} it is the backing array
-     * component type, or an explicit element type selected by the factory.
+     * primitive class (e.g. {@code int.class}); for {@link Matrix} it is the normalized backing row
+     * component type (primitive scalar tokens are normalized to their wrapper classes).
      * Read via {@link #elementType()}.
      */
     final Class<?> elementType;
@@ -229,7 +229,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      *         logical rows are the same array object
      */
     @SuppressFBWarnings("CT_CONSTRUCTOR_THROW")
-    protected AbstractMatrix(final A[] a, final Class<?> elementType) throws IllegalArgumentException {
+    AbstractMatrix(final A[] a, final Class<?> elementType) throws IllegalArgumentException {
         this(a, elementType, 0, true, false);
     }
 
@@ -246,7 +246,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      *         differs from {@code explicitColumnCount}, or if two logical rows are the same array object
      */
     @SuppressFBWarnings("CT_CONSTRUCTOR_THROW")
-    protected AbstractMatrix(final A[] a, final Class<?> elementType, final int explicitColumnCount) throws IllegalArgumentException {
+    AbstractMatrix(final A[] a, final Class<?> elementType, final int explicitColumnCount) throws IllegalArgumentException {
         this(a, elementType, explicitColumnCount, false);
     }
 
@@ -265,8 +265,13 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      */
     static final int TRANSPOSE_TILE_THRESHOLD = 64;
 
-    /** Thin matrices fit in a single tile along one axis and benefit from a direct copy loop. */
-    static final int TRANSPOSE_TILE_MIN_SIDE = 4;
+    /**
+     * Minimum length along both axes for cache-blocked transposes. Keeping this at {@code 2} ensures
+     * {@code 2 x N}, {@code 3 x N}, {@code N x 2}, and {@code N x 3} matrices read each row once in
+     * cache-sized strips instead of re-streaming DRAM multiple times, while {@code 1 x N} and {@code N x 1}
+     * vectors stay on their single-pass fast paths.
+     */
+    static final int TRANSPOSE_TILE_MIN_SIDE = 2;
 
     /** A quarter turn transposes the axes and reverses one of them. */
     enum TransposeOrder {
@@ -341,6 +346,10 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      */
     final void checkOuterProduct(final IntUnaryOperator left, final IntUnaryOperator right, final int resultColumnCount, final int minValue, final int maxValue)
             throws ArithmeticException {
+        if (rowCount == 0 || resultColumnCount == 0) {
+            return;
+        }
+
         int minRight = 0;
         int maxRight = 0;
 
@@ -348,6 +357,10 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             final int value = right.applyAsInt(j);
             minRight = Math.min(minRight, value);
             maxRight = Math.max(maxRight, value);
+        }
+
+        if (minRight == 0 && maxRight == 0 && minValue <= 0 && maxValue >= 0) {
+            return;
         }
 
         for (int i = 0; i < rowCount; i++) {
@@ -403,8 +416,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
         N.checkArgNotNull(a, cs.a);
         N.checkArgNotNull(elementType, cs.elementType);
 
-        if (!inferColumns) {
-            N.checkArgument(explicitColumnCount >= 0, MSG_NEGATIVE_DIMENSION, cs.columnCount, explicitColumnCount);
+        if (!inferColumns && explicitColumnCount < 0) {
+            throw new IllegalArgumentException(formatMsg(MSG_NEGATIVE_DIMENSION, cs.columnCount, explicitColumnCount));
         }
 
         final A[] validatedRows;
@@ -420,46 +433,62 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
 
             final int len = validatedRows.length;
 
-            if (inferColumns) {
-                if (len == 0) {
-                    resolvedColumnCount = 0;
-                } else {
-                    final A firstRow = validatedRows[0];
-                    N.checkArgument(firstRow != null, "Row 0 cannot be null");
-                    resolvedColumnCount = length(firstRow);
-                }
+            if (len == 0) {
+                resolvedColumnCount = inferColumns ? 0 : explicitColumnCount;
             } else {
-                resolvedColumnCount = explicitColumnCount;
-            }
-
-            final RowIdentityIndex seenRows = len > SMALL_ROW_IDENTITY_SCAN_LIMIT ? new RowIdentityIndex(validatedRows, len) : null;
-
-            // Validate the snapshot, not the caller's array: a concurrent write to `a` between the
-            // clone above and this loop would otherwise let an invalid row reach `this.a` unchecked.
-            for (int i = 0; i < len; i++) {
-                final A row = validatedRows[i];
-                N.checkArgument(row != null, "Row {} cannot be null", i);
-
-                final int rowLength = length(row);
-
-                if (rowLength != resolvedColumnCount) {
-                    throw new IllegalArgumentException(formatMsg(MSG_NOT_RECTANGULAR, resolvedColumnCount, i, rowLength));
+                // Validate row 0 before allocating RowIdentityIndex so a null or mismatched first
+                // row fails fast without allocating a potentially multi-megabyte hash table.
+                final A firstRow = validatedRows[0];
+                if (firstRow == null) {
+                    throw new IllegalArgumentException("Row 0 cannot be null");
                 }
 
-                if (seenRows != null) {
-                    final int firstIndex = seenRows.add(i);
-
-                    if (firstIndex >= 0) {
-                        // One physical row cannot represent two independently addressable logical rows:
-                        // updating either position would necessarily and invisibly update the other.
-                        throw new IllegalArgumentException(formatMsg(MSG_DUPLICATE_ROW, i, firstIndex));
-                    }
+                final int firstRowLength = length(firstRow);
+                if (inferColumns) {
+                    resolvedColumnCount = firstRowLength;
                 } else {
-                    // For small matrices, pairwise identity checks avoid allocating RowIdentityIndex and
-                    // computing System.identityHashCode for every row array.
-                    for (int j = 0; j < i; j++) {
-                        if (validatedRows[j] == row) {
-                            throw new IllegalArgumentException(formatMsg(MSG_DUPLICATE_ROW, i, j));
+                    resolvedColumnCount = explicitColumnCount;
+                    if (firstRowLength != resolvedColumnCount) {
+                        throw new IllegalArgumentException(formatMsg(MSG_NOT_RECTANGULAR, resolvedColumnCount, 0, firstRowLength));
+                    }
+                }
+
+                if (len > 1) {
+                    final RowIdentityIndex seenRows = len > SMALL_ROW_IDENTITY_SCAN_LIMIT ? new RowIdentityIndex(validatedRows, len) : null;
+                    if (seenRows != null) {
+                        seenRows.add(0);
+                    }
+
+                    // Validate the snapshot, not the caller's array: a concurrent write to `a` between the
+                    // clone above and this loop would otherwise let an invalid row reach `this.a` unchecked.
+                    for (int i = 1; i < len; i++) {
+                        final A row = validatedRows[i];
+                        if (row == null) {
+                            throw new IllegalArgumentException("Row " + i + " cannot be null");
+                        }
+
+                        final int rowLength = length(row);
+
+                        if (rowLength != resolvedColumnCount) {
+                            throw new IllegalArgumentException(formatMsg(MSG_NOT_RECTANGULAR, resolvedColumnCount, i, rowLength));
+                        }
+
+                        if (seenRows != null) {
+                            final int firstIndex = seenRows.add(i);
+
+                            if (firstIndex >= 0) {
+                                // One physical row cannot represent two independently addressable logical rows:
+                                // updating either position would necessarily and invisibly update the other.
+                                throw new IllegalArgumentException(formatMsg(MSG_DUPLICATE_ROW, i, firstIndex));
+                            }
+                        } else {
+                            // For small matrices, pairwise identity checks avoid allocating RowIdentityIndex and
+                            // computing System.identityHashCode for every row array.
+                            for (int j = 0; j < i; j++) {
+                                if (validatedRows[j] == row) {
+                                    throw new IllegalArgumentException(formatMsg(MSG_DUPLICATE_ROW, i, j));
+                                }
+                            }
                         }
                     }
                 }
@@ -778,7 +807,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @return the count cast to an {@code int} array length
      * @throws IllegalStateException if {@code count} is negative or exceeds {@code Integer.MAX_VALUE}
      */
-    protected static int toArrayLength(final long count) throws IllegalStateException {
+    static int toArrayLength(final long count) throws IllegalStateException {
         if (count < 0) {
             throw new IllegalStateException("Matrix stream element count cannot be negative: " + count);
         }
@@ -875,14 +904,21 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @param columnCount the column count; must be non-negative
      * @throws IllegalArgumentException if {@code rowCount} or {@code columnCount} is negative
      */
-    protected static void checkNonNegativeShape(final int rowCount, final int columnCount) throws IllegalArgumentException {
-        N.checkArgument(rowCount >= 0, MSG_NEGATIVE_DIMENSION, cs.rowCount, rowCount);
-        N.checkArgument(columnCount >= 0, MSG_NEGATIVE_DIMENSION, cs.columnCount, columnCount);
+    static void checkNonNegativeShape(final int rowCount, final int columnCount) throws IllegalArgumentException {
+        if (rowCount < 0) {
+            throw new IllegalArgumentException(formatMsg(MSG_NEGATIVE_DIMENSION, cs.rowCount, rowCount));
+        }
+
+        if (columnCount < 0) {
+            throw new IllegalArgumentException(formatMsg(MSG_NEGATIVE_DIMENSION, cs.columnCount, columnCount));
+        }
     }
 
     /** Validates both dimensions before allocating any part of a repeated matrix. */
     final void checkRepeatShape(final int rowRepeats, final int columnRepeats) {
-        N.checkArgument(rowRepeats > 0 && columnRepeats > 0, MSG_REPEATS_NOT_POSITIVE, rowRepeats, columnRepeats);
+        if (rowRepeats <= 0 || columnRepeats <= 0) {
+            throw new IllegalArgumentException(formatMsg(MSG_REPEATS_NOT_POSITIVE, rowRepeats, columnRepeats));
+        }
 
         if ((long) rowCount * rowRepeats > Integer.MAX_VALUE) {
             throw new IllegalArgumentException("Result row count overflow: " + rowCount + " * " + rowRepeats + " exceeds Integer.MAX_VALUE");
@@ -895,10 +931,21 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
 
     /** Checks all four arguments before adding them to the dimensions in long arithmetic. */
     final void checkPadding(final int padTop, final int padBottom, final int padLeft, final int padRight) {
-        N.checkArgument(padTop >= 0, MSG_NEGATIVE_DIMENSION, cs.padTop, padTop);
-        N.checkArgument(padBottom >= 0, MSG_NEGATIVE_DIMENSION, cs.padBottom, padBottom);
-        N.checkArgument(padLeft >= 0, MSG_NEGATIVE_DIMENSION, cs.padLeft, padLeft);
-        N.checkArgument(padRight >= 0, MSG_NEGATIVE_DIMENSION, cs.padRight, padRight);
+        if (padTop < 0) {
+            throw new IllegalArgumentException(formatMsg(MSG_NEGATIVE_DIMENSION, cs.padTop, padTop));
+        }
+
+        if (padBottom < 0) {
+            throw new IllegalArgumentException(formatMsg(MSG_NEGATIVE_DIMENSION, cs.padBottom, padBottom));
+        }
+
+        if (padLeft < 0) {
+            throw new IllegalArgumentException(formatMsg(MSG_NEGATIVE_DIMENSION, cs.padLeft, padLeft));
+        }
+
+        if (padRight < 0) {
+            throw new IllegalArgumentException(formatMsg(MSG_NEGATIVE_DIMENSION, cs.padRight, padRight));
+        }
 
         if ((long) padTop + rowCount + padBottom > Integer.MAX_VALUE) {
             throw new IllegalArgumentException("Result row count overflow: " + padTop + " + " + rowCount + " + " + padBottom + " exceeds Integer.MAX_VALUE");
@@ -912,8 +959,13 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
 
     /** Rejects invalid resize or reshape dimensions before any allocation. */
     static void checkNewShape(final int newRowCount, final int newColumnCount) {
-        N.checkArgument(newRowCount >= 0, MSG_NEGATIVE_DIMENSION, cs.newRowCount, newRowCount);
-        N.checkArgument(newColumnCount >= 0, MSG_NEGATIVE_DIMENSION, cs.newColumnCount, newColumnCount);
+        if (newRowCount < 0) {
+            throw new IllegalArgumentException(formatMsg(MSG_NEGATIVE_DIMENSION, cs.newRowCount, newRowCount));
+        }
+
+        if (newColumnCount < 0) {
+            throw new IllegalArgumentException(formatMsg(MSG_NEGATIVE_DIMENSION, cs.newColumnCount, newColumnCount));
+        }
     }
 
     /**
@@ -979,9 +1031,16 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      */
     final int checkVerticalStackShape(final AbstractMatrix<?, ?, ?, ?, ?> other) throws IllegalArgumentException {
         N.checkArgNotNull(other, cs.other);
-        N.checkArgument(columnCount == other.columnCount, MSG_VSTACK_COLUMN_MISMATCH, columnCount, other.columnCount);
+        if (columnCount != other.columnCount) {
+            throw new IllegalArgumentException(formatMsg(MSG_VSTACK_COLUMN_MISMATCH, columnCount, other.columnCount));
+        }
+
         final long mergedRowCount = (long) rowCount + other.rowCount;
-        N.checkArgument(mergedRowCount <= Integer.MAX_VALUE, "Merged row count overflow: {} + {} = {}", rowCount, other.rowCount, mergedRowCount);
+        if (mergedRowCount > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException(
+                    formatMsg("Merged row count overflow: {} + {} = {} exceeds Integer.MAX_VALUE", rowCount, other.rowCount, mergedRowCount));
+        }
+
         return (int) mergedRowCount;
     }
 
@@ -994,27 +1053,17 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      */
     final int checkHorizontalStackShape(final AbstractMatrix<?, ?, ?, ?, ?> other) throws IllegalArgumentException {
         N.checkArgNotNull(other, cs.other);
-        N.checkArgument(rowCount == other.rowCount, MSG_HSTACK_ROW_MISMATCH, rowCount, other.rowCount);
-        final long mergedColumnCount = (long) columnCount + other.columnCount;
-        N.checkArgument(mergedColumnCount <= Integer.MAX_VALUE, "Merged column count overflow: {} + {} = {}", columnCount, other.columnCount,
-                mergedColumnCount);
-        return (int) mergedColumnCount;
-    }
+        if (rowCount != other.rowCount) {
+            throw new IllegalArgumentException(formatMsg(MSG_HSTACK_ROW_MISMATCH, rowCount, other.rowCount));
+        }
 
-    /**
-     * Returns {@code ceil(dividend / divisor)} for a non-negative {@code dividend} and a positive {@code divisor};
-     * that is, the smallest non-negative integer {@code n} such that {@code n * divisor >= dividend}.
-     *
-     * <p>Used by reshape operations to compute the number of rows required to hold every element for a fixed
-     * column count.</p>
-     *
-     * @param dividend the non-negative dividend (for example the matrix element count)
-     * @param divisor the positive divisor (for example the target column count)
-     * @return {@code ceil(dividend / divisor)}
-     * @throws ArithmeticException if {@code divisor} is zero
-     */
-    protected static long ceilDiv(final long dividend, final long divisor) throws ArithmeticException {
-        return Math.ceilDiv(dividend, divisor);
+        final long mergedColumnCount = (long) columnCount + other.columnCount;
+        if (mergedColumnCount > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException(
+                    formatMsg("Merged column count overflow: {} + {} = {} exceeds Integer.MAX_VALUE", columnCount, other.columnCount, mergedColumnCount));
+        }
+
+        return (int) mergedColumnCount;
     }
 
     /**
@@ -1030,7 +1079,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      *         beyond the placeholder count are ignored.
      * @throws RuntimeException if an argument's {@code toString()} method throws while replacing a placeholder
      */
-    protected static String formatMsg(final String template, final Object... args) throws RuntimeException {
+    static String formatMsg(final String template, final Object... args) throws RuntimeException {
         if (template == null || args == null || args.length == 0) {
             return template;
         }
@@ -1061,8 +1110,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     /**
      * Returns the element type of this matrix.
      * For primitive matrices, this returns the corresponding primitive class (e.g., {@code int.class} for {@link IntMatrix}).
-     * For object matrices, this returns the backing array component type, or an explicit element type selected by the factory;
-     * it may be a supertype of individual stored values.
+     * For object matrices, this returns the normalized backing row component type (primitive scalar tokens
+     * passed to typed factories are normalized to their wrapper classes); it may be a supertype of individual stored values.
      *
      * <p>This method is useful for reflection-based operations and type checking at runtime.</p>
      *
@@ -1697,12 +1746,16 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      *         {@code ceil(elementCount / newColumnCount)} exceeds {@code Integer.MAX_VALUE}
      */
     public M reshapeAndPadToColumnCount(final int newColumnCount) throws IllegalArgumentException {
-        N.checkArgument(newColumnCount > 0, "{} must be positive: {}", cs.newColumnCount, newColumnCount);
+        if (newColumnCount <= 0) {
+            throw new IllegalArgumentException(formatMsg("{} must be positive: {}", cs.newColumnCount, newColumnCount));
+        }
 
-        final long newRowCount = ceilDiv(elementCount, newColumnCount);
+        final long newRowCount = Math.ceilDiv(elementCount, newColumnCount);
 
-        N.checkArgument(newRowCount <= Integer.MAX_VALUE, "Reshaped row count overflow: ceil({} / {}) = {} exceeds Integer.MAX_VALUE", elementCount,
-                newColumnCount, newRowCount);
+        if (newRowCount > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException(
+                    formatMsg("Reshaped row count overflow: ceil({} / {}) = {} exceeds Integer.MAX_VALUE", elementCount, newColumnCount, newRowCount));
+        }
 
         return reshapeAndPad((int) newRowCount, newColumnCount);
     }
@@ -2093,8 +2146,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @throws IllegalStateException if {@code elementCount()} exceeds {@code Integer.MAX_VALUE} and therefore
      *         cannot be represented by one Java array
      * @throws E if {@code action.accept} throws while operating on the flattened array
-     * @throws ArrayStoreException for an object matrix if a modified value cannot be copied back
-     *         into its backing row's runtime component type
+     * @throws ArrayStoreException for an object matrix if {@code action} stores an incompatible value into the
+     *         flattened array or if a modified value cannot be copied back into its backing row's runtime
+     *         component type (in which case rows and cells earlier in row-major order remain updated)
      */
     public abstract <E extends Exception> void mutateViaFlatArray(Throwables.Consumer<? super A, E> action)
             throws IllegalArgumentException, IllegalStateException, E, ArrayStoreException;
@@ -2516,7 +2570,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      */
     @SuppressWarnings("resource")
     public Stream<Point> antiDiagonalPoints() {
-        return IndexedStreamIterator.stream(columnCount, 0, diagonalLength(), (columns, i) -> Point.of(i, columns - 1 - i));
+        final int len = diagonalLength();
+        return len == 0 ? Stream.empty() : IndexedStreamIterator.stream(columnCount, 0, len, (columns, i) -> Point.of(i, columns - 1 - i));
     }
 
     /**
@@ -2524,7 +2579,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      *
      * @return {@code min(rowCount, columnCount)}
      */
-    protected final int diagonalLength() {
+    final int diagonalLength() {
         return N.min(rowCount, columnCount);
     }
 
@@ -3157,7 +3212,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @return a stream of elements in the specified row range
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount}, or {@code fromRowIndex > toRowIndex}
      */
-    public abstract ES rowMajorStream(final int fromRowIndex, final int toRowIndex) throws IndexOutOfBoundsException;
+    public abstract ES rowMajorStream(int fromRowIndex, int toRowIndex) throws IndexOutOfBoundsException;
 
     /**
      * Returns a stream of all elements in column-major order.
@@ -3208,7 +3263,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @return a stream of elements in the specified column range
      * @throws IndexOutOfBoundsException if {@code fromColumnIndex < 0}, {@code toColumnIndex > columnCount}, or {@code fromColumnIndex > toColumnIndex}
      */
-    public abstract ES columnMajorStream(final int fromColumnIndex, final int toColumnIndex) throws IndexOutOfBoundsException;
+    public abstract ES columnMajorStream(int fromColumnIndex, int toColumnIndex) throws IndexOutOfBoundsException;
 
     /**
      * Returns a stream of row streams.
@@ -3273,7 +3328,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @return a stream of row streams for the specified range
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount}, or {@code fromRowIndex > toRowIndex}
      */
-    public abstract RS rowStreams(final int fromRowIndex, final int toRowIndex) throws IndexOutOfBoundsException;
+    public abstract RS rowStreams(int fromRowIndex, int toRowIndex) throws IndexOutOfBoundsException;
 
     /**
      * Returns a stream of column streams.
@@ -3338,7 +3393,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @return a stream of column streams for the specified range
      * @throws IndexOutOfBoundsException if {@code fromColumnIndex < 0}, {@code toColumnIndex > columnCount}, or {@code fromColumnIndex > toColumnIndex}
      */
-    public abstract RS columnStreams(final int fromColumnIndex, final int toColumnIndex) throws IndexOutOfBoundsException;
+    public abstract RS columnStreams(int fromColumnIndex, int toColumnIndex) throws IndexOutOfBoundsException;
 
     /**
      * Executes the specified action with this matrix as the parameter.
@@ -3470,36 +3525,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                 return;
             }
 
-            if (a instanceof Object[][] rows) {
-                // Append cell by cell so earlier output survives a later element's toString() failure.
-                Matrix.ArrayCellRenderer renderer = null;
-                for (int i = 0; i < rowCount; i++) {
-                    if (i > 0) {
-                        output.append(ARRAY_PRINT_SEPARATOR);
-                    }
-
-                    output.append('[');
-                    final Object[] values = rows[i];
-
-                    for (int j = 0; j < values.length; j++) {
-                        if (j > 0) {
-                            output.append(", ");
-                        }
-
-                        final Object value = values[j];
-                        if (value instanceof Object[] array) {
-                            if (renderer == null) {
-                                renderer = new Matrix.ArrayCellRenderer(null);
-                            }
-                            // An Appendable can retain the sequence, so expose only an immutable copy.
-                            output.append(renderer.render(array).toString());
-                        } else {
-                            output.append(N.toString(value));
-                        }
-                    }
-
-                    output.append(']');
-                }
+            if (this instanceof Matrix<?> matrix) {
+                matrix.appendRowsTo(output);
             } else {
                 // Primitive cells cannot fail to render, so they are staged in bounded chunks: one Appendable call per
                 // cell and separator (each synchronized on a StringWriter or PrintStream) made a 1000 x 1000 matrix
@@ -3546,7 +3573,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
 
     /** Grow only for characters we know will be written. Even a valid matrix may be too large for one string. */
     static void reserveAdditional(final StringBuilder sb, final long chars) {
-        if (chars <= Integer.MAX_VALUE - sb.length()) {
+        if (chars > 0 && chars <= Integer.MAX_VALUE - sb.length()) {
             sb.ensureCapacity(sb.length() + (int) chars);
         }
     }
@@ -3626,62 +3653,75 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                 sb.append("[]");
                 flushIfFull(sb, sink);
             }
-        } else if (a instanceof int[][] rows) {
-            for (int i = 0; i < rowCount; i++) {
-                if (i > 0) {
-                    sb.append(rowSeparator);
+            return;
+        }
+
+        switch (a) {
+            case int[][] rows -> {
+                for (int i = 0; i < rowCount; i++) {
+                    if (i > 0) {
+                        sb.append(rowSeparator);
+                    }
+                    appendRow(sb, rows[i], sink);
                 }
-                appendRow(sb, rows[i], sink);
             }
-        } else if (a instanceof long[][] rows) {
-            for (int i = 0; i < rowCount; i++) {
-                if (i > 0) {
-                    sb.append(rowSeparator);
+            case long[][] rows -> {
+                for (int i = 0; i < rowCount; i++) {
+                    if (i > 0) {
+                        sb.append(rowSeparator);
+                    }
+                    appendRow(sb, rows[i], sink);
                 }
-                appendRow(sb, rows[i], sink);
             }
-        } else if (a instanceof double[][] rows) {
-            for (int i = 0; i < rowCount; i++) {
-                if (i > 0) {
-                    sb.append(rowSeparator);
+            case double[][] rows -> {
+                for (int i = 0; i < rowCount; i++) {
+                    if (i > 0) {
+                        sb.append(rowSeparator);
+                    }
+                    appendRow(sb, rows[i], sink);
                 }
-                appendRow(sb, rows[i], sink);
             }
-        } else if (a instanceof float[][] rows) {
-            for (int i = 0; i < rowCount; i++) {
-                if (i > 0) {
-                    sb.append(rowSeparator);
+            case float[][] rows -> {
+                for (int i = 0; i < rowCount; i++) {
+                    if (i > 0) {
+                        sb.append(rowSeparator);
+                    }
+                    appendRow(sb, rows[i], sink);
                 }
-                appendRow(sb, rows[i], sink);
             }
-        } else if (a instanceof boolean[][] rows) {
-            for (int i = 0; i < rowCount; i++) {
-                if (i > 0) {
-                    sb.append(rowSeparator);
+            case boolean[][] rows -> {
+                for (int i = 0; i < rowCount; i++) {
+                    if (i > 0) {
+                        sb.append(rowSeparator);
+                    }
+                    appendRow(sb, rows[i], sink);
                 }
-                appendRow(sb, rows[i], sink);
             }
-        } else if (a instanceof byte[][] rows) {
-            for (int i = 0; i < rowCount; i++) {
-                if (i > 0) {
-                    sb.append(rowSeparator);
+            case byte[][] rows -> {
+                for (int i = 0; i < rowCount; i++) {
+                    if (i > 0) {
+                        sb.append(rowSeparator);
+                    }
+                    appendRow(sb, rows[i], sink);
                 }
-                appendRow(sb, rows[i], sink);
             }
-        } else if (a instanceof short[][] rows) {
-            for (int i = 0; i < rowCount; i++) {
-                if (i > 0) {
-                    sb.append(rowSeparator);
+            case short[][] rows -> {
+                for (int i = 0; i < rowCount; i++) {
+                    if (i > 0) {
+                        sb.append(rowSeparator);
+                    }
+                    appendRow(sb, rows[i], sink);
                 }
-                appendRow(sb, rows[i], sink);
             }
-        } else if (a instanceof char[][] rows) {
-            for (int i = 0; i < rowCount; i++) {
-                if (i > 0) {
-                    sb.append(rowSeparator);
+            case char[][] rows -> {
+                for (int i = 0; i < rowCount; i++) {
+                    if (i > 0) {
+                        sb.append(rowSeparator);
+                    }
+                    appendRow(sb, rows[i], sink, true);
                 }
-                appendRow(sb, rows[i], sink, true);
             }
+            default -> throw new AssertionError("Expected a primitive matrix");
         }
     }
 
@@ -3833,37 +3873,6 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
-     * Formats a single cell, tracking cycles relative to the cell's own array.
-     *
-     * @param value the cell value to render, possibly {@code null}
-     * @return the rendered string form
-     */
-    static String formatCellValue(final Object value) {
-        return value instanceof Object[] arr ? Matrix.renderArray(arr) : N.toString(value);
-    }
-
-    /**
-     * Appends one rendered element using this matrix's textual element contract. Subclasses may override
-     * when their textual contract is not the element's ordinary string form (for example escaped chars
-     * in {@link CharMatrix}).
-     *
-     * <p>Because {@code AbstractMatrix} is sealed, {@link #appendTo(Appendable)} bypasses per-cell calls
-     * to this hook and runs specialized type-dispatched loops for {@link Matrix} and the primitive
-     * matrix implementations that mirror the same textual contract (including {@link CharMatrix}
-     * escaping).</p>
-     *
-     * @param output the non-{@code null} destination
-     * @param value the boxed element value, possibly {@code null}
-     * @throws IllegalArgumentException if {@code output} is {@code null}
-     * @throws RuntimeException if rendering {@code value} or calling {@code output.append} throws an unchecked exception
-     * @throws IOException if {@code output.append} throws an I/O exception
-     */
-    protected void appendElementForOutput(final Appendable output, final Object value) throws IllegalArgumentException, RuntimeException, IOException {
-        N.checkArgNotNull(output, cs.output);
-        output.append(formatCellValue(value));
-    }
-
-    /**
      * Prints this matrix to standard output in a formatted, human-readable manner.
      * Each concrete implementation renders the values of its own element type.
      * This method is primarily intended for debugging and logging purposes.
@@ -3913,7 +3922,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             // own lock across every chunk and the newline. Keep user-defined rendering outside it.
             out.format("%s%n", (Formattable) (formatter, flags, width, precision) -> appendTo(formatter.out()));
         } else {
-            N.println(toMultilineString());
+            out.println(toMultilineString());
         }
     }
 
@@ -3943,7 +3952,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @param row the row array whose length is to be determined; may be {@code null}
      * @return the length of the array, or {@code 0} if {@code row} is {@code null}
      */
-    protected abstract int length(A row);
+    abstract int length(A row);
 
     /**
      * Validates that the specified row index is within the bounds of this matrix (range {@code [0, rowCount)}).
@@ -3952,7 +3961,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @param rowIndex the row index to validate (must be in range [0, rowCount))
      * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount}
      */
-    protected void checkRowIndex(final int rowIndex) throws IndexOutOfBoundsException {
+    void checkRowIndex(final int rowIndex) throws IndexOutOfBoundsException {
         if (rowIndex < 0 || rowIndex >= rowCount) {
             throw new IndexOutOfBoundsException(formatMsg(MSG_ROW_INDEX_OUT_OF_BOUNDS, rowIndex, rowCount));
         }
@@ -3965,7 +3974,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @param columnIndex the column index to validate (must be in range [0, columnCount))
      * @throws IndexOutOfBoundsException if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
      */
-    protected void checkColumnIndex(final int columnIndex) throws IndexOutOfBoundsException {
+    void checkColumnIndex(final int columnIndex) throws IndexOutOfBoundsException {
         if (columnIndex < 0 || columnIndex >= columnCount) {
             throw new IndexOutOfBoundsException(formatMsg(MSG_COLUMN_INDEX_OUT_OF_BOUNDS, columnIndex, columnCount));
         }
@@ -3981,7 +3990,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @throws IndexOutOfBoundsException if {@code rowIndex < 0 || rowIndex >= rowCount()}, or
      *         {@code columnIndex < 0 || columnIndex >= columnCount()}
      */
-    protected void checkRowColumnIndex(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
+    void checkRowColumnIndex(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowIndex(rowIndex);
         checkColumnIndex(columnIndex);
     }

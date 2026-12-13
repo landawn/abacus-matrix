@@ -50,7 +50,11 @@ import com.landawn.abacus.util.stream.Stream;
  *
  * <p>{@link #add(FloatMatrix)} and {@link #subtract(FloatMatrix)} operate cell by cell.
  * {@link #matrixMultiply(FloatMatrix)} accumulates each dot product in {@code float} precision
- * in increasing inner-index order. Under IEEE 754, multiplying zero by infinity produces NaN.
+ * in increasing inner-index order. {@link #addWidened(FloatMatrix)},
+ * {@link #subtractWidened(FloatMatrix)}, and {@link #matrixMultiplyWidened(FloatMatrix)} perform
+ * the corresponding operations in {@code double} precision and return a {@link DoubleMatrix}
+ * directly without allocating temporary widened operands. Under IEEE 754, multiplying zero by
+ * infinity produces NaN.
  * {@link #equals(Object)} uses {@link Float#floatToIntBits(float)} semantics. All NaN values
  * compare equal. The two signed zeros compare unequal.</p>
  *
@@ -98,6 +102,12 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
     private static final FloatMatrix EMPTY_FLOAT_MATRIX = new FloatMatrix(new float[0][0]);
 
     /**
+     * Bounded chunk length for packing a single right-hand column during floating-point matrix-vector
+     * products (16 KB of {@code float}s, fitting in L1 cache while preserving strictly ascending {@code k} order).
+     */
+    private static final int MATRIX_VECTOR_PACK_CHUNK = 4096;
+
+    /**
      * Constructs a {@code FloatMatrix} backed by the supplied two-dimensional array.
      *
      * <p><b>&#9888;&#65039; Shared rows:</b> The outer array is copied, but its row arrays are shared.
@@ -122,7 +132,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      *         different lengths (i.e. the array is not rectangular), or if two positions reference the same row array
      */
     public FloatMatrix(final float[][] a) throws IllegalArgumentException {
-        super(N.checkArgNotNull(a, cs.a), float.class);
+        super(a, float.class);
     }
 
     /**
@@ -134,7 +144,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      *         is negative, a row's length differs from {@code columnCount}, or two positions share a row array
      */
     FloatMatrix(final float[][] a, final int columnCount) throws IllegalArgumentException {
-        super(N.checkArgNotNull(a, cs.a), float.class, columnCount);
+        super(a, float.class, columnCount);
     }
 
     /**
@@ -152,7 +162,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      *         its length differs from {@code columnCount}, or two logical rows share the same array object
      */
     private FloatMatrix(final float[][] a, final int columnCount, final boolean rowsAreKnownDistinct) throws IllegalArgumentException {
-        super(N.checkArgNotNull(a, cs.a), float.class, columnCount, rowsAreKnownDistinct);
+        super(a, float.class, columnCount, rowsAreKnownDistinct);
     }
 
     /**
@@ -177,7 +187,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
     }
 
     /** Returns a zero-filled result for a validated shape, sharing only the 0 x 0 singleton. */
-    private static FloatMatrix newBlankResult(final int rowCount, final int columnCount) {
+    static FloatMatrix newBlankResult(final int rowCount, final int columnCount) {
         return rowCount == 0 && columnCount == 0 ? EMPTY_FLOAT_MATRIX : wrapResult(newRows(rowCount, columnCount), columnCount);
     }
 
@@ -341,7 +351,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
 
             final float[] row = new float[columnCount];
 
-            if (Matrices.shouldRunInParallel(EMPTY_FLOAT_MATRIX, columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+            if (Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
                 Matrices.forEachBlockInParallel(1, columnCount, Float.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                     for (int j = fromCol; j < toCol; j++) {
                         row[j] = firstRow[j]; // NOSONAR
@@ -353,7 +363,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
                 }
             }
 
-            return new FloatMatrix(new float[][] { row }, columnCount, true);
+            return wrapResult(new float[][] { row }, columnCount);
         }
 
         final int[][] rows = snapshotRectangularRows(a);
@@ -366,7 +376,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
 
         final float[][] result = newRows(rowCount, columnCount);
 
-        if (Matrices.shouldRunInParallel(EMPTY_FLOAT_MATRIX, (long) rowCount * columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+        if (Matrices.shouldRunInParallelUnchecked((long) rowCount * columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
             Matrices.forEachBlockInParallel(rowCount, columnCount, Float.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final int[] sourceRow = rows[i];
@@ -450,7 +460,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
 
             final float[] row = new float[columnCount];
 
-            if (Matrices.shouldRunInParallel(EMPTY_FLOAT_MATRIX, columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+            if (Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
                 Matrices.forEachBlockInParallel(1, columnCount, Float.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                     for (int j = fromCol; j < toCol; j++) {
                         row[j] = firstRow[j]; // NOSONAR
@@ -462,7 +472,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
                 }
             }
 
-            return new FloatMatrix(new float[][] { row }, columnCount, true);
+            return wrapResult(new float[][] { row }, columnCount);
         }
 
         final long[][] rows = snapshotRectangularRows(a);
@@ -475,7 +485,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
 
         final float[][] result = newRows(rowCount, columnCount);
 
-        if (Matrices.shouldRunInParallel(EMPTY_FLOAT_MATRIX, (long) rowCount * columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+        if (Matrices.shouldRunInParallelUnchecked((long) rowCount * columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
             Matrices.forEachBlockInParallel(rowCount, columnCount, Float.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final long[] sourceRow = rows[i];
@@ -551,7 +561,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
 
             final float[] row = new float[columnCount];
 
-            if (Matrices.shouldRunInParallel(EMPTY_FLOAT_MATRIX, columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+            if (Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
                 Matrices.forEachBlockInParallel(1, columnCount, Float.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                     for (int j = fromCol; j < toCol; j++) {
                         row[j] = firstRow[j]; // NOSONAR
@@ -563,7 +573,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
                 }
             }
 
-            return new FloatMatrix(new float[][] { row }, columnCount, true);
+            return wrapResult(new float[][] { row }, columnCount);
         }
 
         final byte[][] rows = snapshotRectangularRows(a);
@@ -576,7 +586,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
 
         final float[][] result = newRows(rowCount, columnCount);
 
-        if (Matrices.shouldRunInParallel(EMPTY_FLOAT_MATRIX, (long) rowCount * columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+        if (Matrices.shouldRunInParallelUnchecked((long) rowCount * columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
             Matrices.forEachBlockInParallel(rowCount, columnCount, Float.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final byte[] sourceRow = rows[i];
@@ -652,7 +662,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
 
             final float[] row = new float[columnCount];
 
-            if (Matrices.shouldRunInParallel(EMPTY_FLOAT_MATRIX, columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+            if (Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
                 Matrices.forEachBlockInParallel(1, columnCount, Float.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                     for (int j = fromCol; j < toCol; j++) {
                         row[j] = firstRow[j]; // NOSONAR
@@ -664,7 +674,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
                 }
             }
 
-            return new FloatMatrix(new float[][] { row }, columnCount, true);
+            return wrapResult(new float[][] { row }, columnCount);
         }
 
         final short[][] rows = snapshotRectangularRows(a);
@@ -677,7 +687,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
 
         final float[][] result = newRows(rowCount, columnCount);
 
-        if (Matrices.shouldRunInParallel(EMPTY_FLOAT_MATRIX, (long) rowCount * columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+        if (Matrices.shouldRunInParallelUnchecked((long) rowCount * columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
             Matrices.forEachBlockInParallel(rowCount, columnCount, Float.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final short[] sourceRow = rows[i];
@@ -754,7 +764,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
 
             final float[] row = new float[columnCount];
 
-            if (Matrices.shouldRunInParallel(EMPTY_FLOAT_MATRIX, columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+            if (Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
                 Matrices.forEachBlockInParallel(1, columnCount, Float.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                     for (int j = fromCol; j < toCol; j++) {
                         row[j] = firstRow[j]; // NOSONAR
@@ -766,7 +776,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
                 }
             }
 
-            return new FloatMatrix(new float[][] { row }, columnCount, true);
+            return wrapResult(new float[][] { row }, columnCount);
         }
 
         final char[][] rows = snapshotRectangularRows(a);
@@ -779,7 +789,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
 
         final float[][] result = newRows(rowCount, columnCount);
 
-        if (Matrices.shouldRunInParallel(EMPTY_FLOAT_MATRIX, (long) rowCount * columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+        if (Matrices.shouldRunInParallelUnchecked((long) rowCount * columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
             Matrices.forEachBlockInParallel(rowCount, columnCount, Float.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final char[] sourceRow = rows[i];
@@ -921,20 +931,25 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
         checkNonNegativeShape(rowCount, columnCount);
         N.checkArgNotNull(randomGenerator, cs.randomGenerator);
 
-        if (rowCount == 0 && columnCount == 0) {
-            return EMPTY_FLOAT_MATRIX;
+        if (rowCount == 0 || columnCount == 0) {
+            return newBlankResult(rowCount, columnCount);
         }
 
-        // Allocate each row as needed so a failing generator does not require the full result.
+        // Draw cell (0, 0) before allocating the outer table and each row's first cell before
+        // allocating that row, so a failing generator avoids wasting heap while preserving row-major order.
+        final float firstValue = randomGenerator.nextFloat();
         final float[][] a = new float[rowCount][];
 
         for (int i = 0; i < rowCount; i++) {
+            final float firstCell = i == 0 ? firstValue : randomGenerator.nextFloat();
             final float[] row = new float[columnCount];
-            a[i] = row;
+            row[0] = firstCell;
 
-            for (int j = 0; j < columnCount; j++) {
+            for (int j = 1; j < columnCount; j++) {
                 row[j] = randomGenerator.nextFloat();
             }
+
+            a[i] = row;
         }
 
         return wrapResult(a, columnCount);
@@ -1103,7 +1118,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * @throws ClassCastException if an unchecked conversion left a non-null cell of a type other than {@code Float}
      * @see #boxed()
      */
-    public static FloatMatrix unbox(final Matrix<Float> x) throws IllegalArgumentException {
+    public static FloatMatrix unbox(final Matrix<Float> x) throws IllegalArgumentException, ClassCastException {
         N.checkArgNotNull(x, cs.x);
 
         if (x.isEmpty()) {
@@ -1130,7 +1145,9 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
 
                     for (int j = fromCol; j < toCol; j++) {
                         final Float value = srcRow[j];
-                        dstRow[j] = value == null ? 0f : value;
+                        if (value != null) {
+                            dstRow[j] = value;
+                        }
                     }
                 }
             });
@@ -1141,7 +1158,9 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
 
                 for (int j = 0; j < columnCount; j++) {
                     final Float value = srcRow[j];
-                    dstRow[j] = value == null ? 0f : value;
+                    if (value != null) {
+                        dstRow[j] = value;
+                    }
                 }
             }
         }
@@ -1576,8 +1595,8 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      *
      * matrix.updateRow(0, x -> x / 0.0f);                                               // row 0 becomes Infinity values
      * boolean rowValueIsPositiveInfinity = matrix.get(0, 0) == Float.POSITIVE_INFINITY; // true
-     * matrix.updateRow(5, x -> x);                                                      // throws IndexOutOfBoundsException (row out of range)
-     * matrix.updateRow(0, null);                                                        // throws IllegalArgumentException (operator is null)
+     * matrix.updateRow(5, x -> x);                                                          // throws IndexOutOfBoundsException (row out of range)
+     * matrix.updateRow(0, (Throwables.FloatUnaryOperator<RuntimeException>) null);          // throws IllegalArgumentException (operator is null)
      * }</pre>
      *
      * @param <E> the type of exception that the operator may throw
@@ -1618,8 +1637,8 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * matrix.get(2, 0);                         // returns 15.0f
      * matrix.get(0, 1);                         // returns 2.0f (column 1 unchanged)
      *
-     * matrix.updateColumn(5, x -> x);           // throws IndexOutOfBoundsException (column out of range)
-     * matrix.updateColumn(0, null);             // throws IllegalArgumentException (operator is null)
+     * matrix.updateColumn(5, x -> x);                                                  // throws IndexOutOfBoundsException (column out of range)
+     * matrix.updateColumn(0, (Throwables.FloatUnaryOperator<RuntimeException>) null);  // throws IllegalArgumentException (operator is null)
      * }</pre>
      *
      * @param <E> the type of exception that the operator may throw
@@ -1725,7 +1744,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      *
      * matrix.updateMainDiagonal(x -> x / 0.0f);                                              // 1.0f/0.0f -> Infinity at (0,0)
      * boolean diagonalValueIsPositiveInfinity = matrix.get(0, 0) == Float.POSITIVE_INFINITY; // true
-     * matrix.updateMainDiagonal(null);                                                       // throws IllegalArgumentException (operator is null)
+     * matrix.updateMainDiagonal((Throwables.FloatUnaryOperator<RuntimeException>) null);     // throws IllegalArgumentException (operator is null)
      * FloatMatrix.wrap(new float[][] {{1.0f, 2.0f, 3.0f}}).updateMainDiagonal(x -> x);         // supported
      * }</pre>
      *
@@ -1849,7 +1868,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      *
      * matrix.updateAntiDiagonal(x -> x / 0.0f);                                                  // -2.0f/0.0f -> -Infinity at (0,1)
      * boolean antiDiagonalValueIsNegativeInfinity = matrix.get(0, 1) == Float.NEGATIVE_INFINITY; // true
-     * matrix.updateAntiDiagonal(null);                                                           // throws IllegalArgumentException (operator is null)
+     * matrix.updateAntiDiagonal((Throwables.FloatUnaryOperator<RuntimeException>) null);         // throws IllegalArgumentException (operator is null)
      * FloatMatrix.wrap(new float[][] {{1.0f, 2.0f, 3.0f}}).updateAntiDiagonal(x -> x);             // supported
      * }</pre>
      *
@@ -2165,37 +2184,56 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
     public <E extends Exception> FloatMatrix map(final Throwables.FloatUnaryOperator<E> mapper) throws IllegalArgumentException, E {
         N.checkArgNotNull(mapper, cs.mapper);
 
-        if (rowCount == 0 && columnCount == 0) {
-            return EMPTY_FLOAT_MATRIX;
+        if (isEmpty()) {
+            return newBlankResult(rowCount, columnCount);
         }
 
-        final float[][] result = new float[rowCount][];
+        final float[][] rows = a;
+        final int cols = columnCount;
 
-        if (!isEmpty() && Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachCallbackBlock(rowCount, columnCount, Float.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+        if (Matrices.shouldRunInParallel(this)) {
+            final float[][] result = new float[rowCount][];
+            Matrices.forEachCallbackBlock(rowCount, cols, Float.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
-                    final float[] row = a[i];
-                    final float[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, float[]::new);
+                    final float[] row = rows[i];
+                    final float first = mapper.applyAsFloat(row[fromCol]);
+                    final float[] resultRow = ResultRows.acquire(result, i, cols, fromCol, toCol, float[]::new);
+                    resultRow[fromCol] = first;
 
-                    for (int j = fromCol; j < toCol; j++) {
+                    for (int j = fromCol + 1; j < toCol; j++) {
                         resultRow[j] = mapper.applyAsFloat(row[j]);
                     }
                 }
             });
-        } else {
-            for (int i = 0; i < rowCount; i++) {
-                final float[] row = a[i];
-                final float[] resultRow = new float[columnCount];
-
-                for (int j = 0; j < columnCount; j++) {
-                    resultRow[j] = mapper.applyAsFloat(row[j]);
-                }
-
-                result[i] = resultRow;
-            }
+            return wrapResult(result, cols);
         }
 
-        return wrapResult(result, columnCount);
+        final float[] firstSrcRow = rows[0];
+        final float firstCell = mapper.applyAsFloat(firstSrcRow[0]);
+        final float[][] result = new float[rowCount][];
+        final float[] firstResultRow = new float[cols];
+        firstResultRow[0] = firstCell;
+
+        for (int j = 1; j < cols; j++) {
+            firstResultRow[j] = mapper.applyAsFloat(firstSrcRow[j]);
+        }
+
+        result[0] = firstResultRow;
+
+        for (int i = 1; i < rowCount; i++) {
+            final float[] row = rows[i];
+            final float first = mapper.applyAsFloat(row[0]);
+            final float[] resultRow = new float[cols];
+            resultRow[0] = first;
+
+            for (int j = 1; j < cols; j++) {
+                resultRow[j] = mapper.applyAsFloat(row[j]);
+            }
+
+            result[i] = resultRow;
+        }
+
+        return wrapResult(result, cols);
     }
 
     /**
@@ -2225,37 +2263,56 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
     public <E extends Exception> IntMatrix mapToInt(final Throwables.FloatToIntFunction<E> mapper) throws IllegalArgumentException, E {
         N.checkArgNotNull(mapper, cs.mapper);
 
-        if (rowCount == 0 && columnCount == 0) {
-            return IntMatrix.empty();
+        if (isEmpty()) {
+            return IntMatrix.newBlankResult(rowCount, columnCount);
         }
 
-        final int[][] result = new int[rowCount][];
+        final float[][] rows = a;
+        final int cols = columnCount;
 
-        if (!isEmpty() && Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachCallbackBlock(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+        if (Matrices.shouldRunInParallel(this)) {
+            final int[][] result = new int[rowCount][];
+            Matrices.forEachCallbackBlock(rowCount, cols, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
-                    final float[] row = a[i];
-                    final int[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, int[]::new);
+                    final float[] row = rows[i];
+                    final int first = mapper.applyAsInt(row[fromCol]);
+                    final int[] resultRow = ResultRows.acquire(result, i, cols, fromCol, toCol, int[]::new);
+                    resultRow[fromCol] = first;
 
-                    for (int j = fromCol; j < toCol; j++) {
+                    for (int j = fromCol + 1; j < toCol; j++) {
                         resultRow[j] = mapper.applyAsInt(row[j]);
                     }
                 }
             });
-        } else {
-            for (int i = 0; i < rowCount; i++) {
-                final float[] row = a[i];
-                final int[] resultRow = new int[columnCount];
-
-                for (int j = 0; j < columnCount; j++) {
-                    resultRow[j] = mapper.applyAsInt(row[j]);
-                }
-
-                result[i] = resultRow;
-            }
+            return IntMatrix.wrapResult(result, cols);
         }
 
-        return IntMatrix.wrapResult(result, columnCount);
+        final float[] firstSrcRow = rows[0];
+        final int firstCell = mapper.applyAsInt(firstSrcRow[0]);
+        final int[][] result = new int[rowCount][];
+        final int[] firstResultRow = new int[cols];
+        firstResultRow[0] = firstCell;
+
+        for (int j = 1; j < cols; j++) {
+            firstResultRow[j] = mapper.applyAsInt(firstSrcRow[j]);
+        }
+
+        result[0] = firstResultRow;
+
+        for (int i = 1; i < rowCount; i++) {
+            final float[] row = rows[i];
+            final int first = mapper.applyAsInt(row[0]);
+            final int[] resultRow = new int[cols];
+            resultRow[0] = first;
+
+            for (int j = 1; j < cols; j++) {
+                resultRow[j] = mapper.applyAsInt(row[j]);
+            }
+
+            result[i] = resultRow;
+        }
+
+        return IntMatrix.wrapResult(result, cols);
     }
 
     /**
@@ -2285,37 +2342,56 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
     public <E extends Exception> LongMatrix mapToLong(final Throwables.FloatToLongFunction<E> mapper) throws IllegalArgumentException, E {
         N.checkArgNotNull(mapper, cs.mapper);
 
-        if (rowCount == 0 && columnCount == 0) {
-            return LongMatrix.empty();
+        if (isEmpty()) {
+            return LongMatrix.newBlankResult(rowCount, columnCount);
         }
 
-        final long[][] result = new long[rowCount][];
+        final float[][] rows = a;
+        final int cols = columnCount;
 
-        if (!isEmpty() && Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachCallbackBlock(rowCount, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+        if (Matrices.shouldRunInParallel(this)) {
+            final long[][] result = new long[rowCount][];
+            Matrices.forEachCallbackBlock(rowCount, cols, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
-                    final float[] row = a[i];
-                    final long[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, long[]::new);
+                    final float[] row = rows[i];
+                    final long first = mapper.applyAsLong(row[fromCol]);
+                    final long[] resultRow = ResultRows.acquire(result, i, cols, fromCol, toCol, long[]::new);
+                    resultRow[fromCol] = first;
 
-                    for (int j = fromCol; j < toCol; j++) {
+                    for (int j = fromCol + 1; j < toCol; j++) {
                         resultRow[j] = mapper.applyAsLong(row[j]);
                     }
                 }
             });
-        } else {
-            for (int i = 0; i < rowCount; i++) {
-                final float[] row = a[i];
-                final long[] resultRow = new long[columnCount];
-
-                for (int j = 0; j < columnCount; j++) {
-                    resultRow[j] = mapper.applyAsLong(row[j]);
-                }
-
-                result[i] = resultRow;
-            }
+            return LongMatrix.wrapResult(result, cols);
         }
 
-        return LongMatrix.wrapResult(result, columnCount);
+        final float[] firstSrcRow = rows[0];
+        final long firstCell = mapper.applyAsLong(firstSrcRow[0]);
+        final long[][] result = new long[rowCount][];
+        final long[] firstResultRow = new long[cols];
+        firstResultRow[0] = firstCell;
+
+        for (int j = 1; j < cols; j++) {
+            firstResultRow[j] = mapper.applyAsLong(firstSrcRow[j]);
+        }
+
+        result[0] = firstResultRow;
+
+        for (int i = 1; i < rowCount; i++) {
+            final float[] row = rows[i];
+            final long first = mapper.applyAsLong(row[0]);
+            final long[] resultRow = new long[cols];
+            resultRow[0] = first;
+
+            for (int j = 1; j < cols; j++) {
+                resultRow[j] = mapper.applyAsLong(row[j]);
+            }
+
+            result[i] = resultRow;
+        }
+
+        return LongMatrix.wrapResult(result, cols);
     }
 
     /**
@@ -2345,37 +2421,56 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
     public <E extends Exception> DoubleMatrix mapToDouble(final Throwables.FloatToDoubleFunction<E> mapper) throws IllegalArgumentException, E {
         N.checkArgNotNull(mapper, cs.mapper);
 
-        if (rowCount == 0 && columnCount == 0) {
-            return DoubleMatrix.empty();
+        if (isEmpty()) {
+            return DoubleMatrix.newBlankResult(rowCount, columnCount);
         }
 
-        final double[][] result = new double[rowCount][];
+        final float[][] rows = a;
+        final int cols = columnCount;
 
-        if (!isEmpty() && Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachCallbackBlock(rowCount, columnCount, Double.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+        if (Matrices.shouldRunInParallel(this)) {
+            final double[][] result = new double[rowCount][];
+            Matrices.forEachCallbackBlock(rowCount, cols, Double.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
-                    final float[] row = a[i];
-                    final double[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, double[]::new);
+                    final float[] row = rows[i];
+                    final double first = mapper.applyAsDouble(row[fromCol]);
+                    final double[] resultRow = ResultRows.acquire(result, i, cols, fromCol, toCol, double[]::new);
+                    resultRow[fromCol] = first;
 
-                    for (int j = fromCol; j < toCol; j++) {
+                    for (int j = fromCol + 1; j < toCol; j++) {
                         resultRow[j] = mapper.applyAsDouble(row[j]);
                     }
                 }
             });
-        } else {
-            for (int i = 0; i < rowCount; i++) {
-                final float[] row = a[i];
-                final double[] resultRow = new double[columnCount];
-
-                for (int j = 0; j < columnCount; j++) {
-                    resultRow[j] = mapper.applyAsDouble(row[j]);
-                }
-
-                result[i] = resultRow;
-            }
+            return DoubleMatrix.wrapResult(result, cols);
         }
 
-        return DoubleMatrix.wrapResult(result, columnCount);
+        final float[] firstSrcRow = rows[0];
+        final double firstCell = mapper.applyAsDouble(firstSrcRow[0]);
+        final double[][] result = new double[rowCount][];
+        final double[] firstResultRow = new double[cols];
+        firstResultRow[0] = firstCell;
+
+        for (int j = 1; j < cols; j++) {
+            firstResultRow[j] = mapper.applyAsDouble(firstSrcRow[j]);
+        }
+
+        result[0] = firstResultRow;
+
+        for (int i = 1; i < rowCount; i++) {
+            final float[] row = rows[i];
+            final double first = mapper.applyAsDouble(row[0]);
+            final double[] resultRow = new double[cols];
+            resultRow[0] = first;
+
+            for (int j = 1; j < cols; j++) {
+                resultRow[j] = mapper.applyAsDouble(row[j]);
+            }
+
+            result[i] = resultRow;
+        }
+
+        return DoubleMatrix.wrapResult(result, cols);
     }
 
     /**
@@ -2416,33 +2511,73 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
         N.checkArgNotNull(targetElementType, cs.targetElementType);
 
         final Class<R> resultElementType = Matrices.normalizeElementType(targetElementType);
-        final R[][] result = ResultRows.newTable(resultElementType, rowCount);
 
-        if (!isEmpty() && Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachCallbackBlock(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+        if (isEmpty()) {
+            final R[][] emptyResult = ResultRows.newTable(resultElementType, rowCount);
+            for (int i = 0; i < rowCount; i++) {
+                emptyResult[i] = Matrix.newIndependentRow(resultElementType, 0);
+            }
+            return Matrix.newResult(emptyResult, null, columnCount);
+        }
+
+        final float[][] rows = a;
+        final int cols = columnCount;
+
+        if (Matrices.shouldRunInParallel(this)) {
+            final R[][] result = ResultRows.newTable(resultElementType, rowCount);
+            Matrices.forEachCallbackBlock(rowCount, cols, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
-                    final float[] row = a[i];
-                    final R[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, resultElementType);
+                    final float[] row = rows[i];
+                    final R first = mapper.apply(row[fromCol]);
+                    if (first != null && !resultElementType.isInstance(first)) {
+                        throw new ArrayStoreException(first.getClass().getName());
+                    }
 
-                    for (int j = fromCol; j < toCol; j++) {
+                    final R[] resultRow = ResultRows.acquire(result, i, cols, fromCol, toCol, resultElementType);
+                    resultRow[fromCol] = first;
+
+                    for (int j = fromCol + 1; j < toCol; j++) {
                         resultRow[j] = mapper.apply(row[j]);
                     }
                 }
             });
-        } else {
-            for (int i = 0; i < rowCount; i++) {
-                final float[] row = a[i];
-                final R[] resultRow = Matrix.newIndependentRow(resultElementType, columnCount);
-
-                for (int j = 0; j < columnCount; j++) {
-                    resultRow[j] = mapper.apply(row[j]);
-                }
-
-                result[i] = resultRow;
-            }
+            return Matrix.newResult(result, null, cols);
         }
 
-        return Matrix.newResult(result, null, columnCount);
+        final float[] firstSrcRow = rows[0];
+        final R firstCell = mapper.apply(firstSrcRow[0]);
+        if (firstCell != null && !resultElementType.isInstance(firstCell)) {
+            throw new ArrayStoreException(firstCell.getClass().getName());
+        }
+
+        final R[][] result = ResultRows.newTable(resultElementType, rowCount);
+        final R[] firstResultRow = Matrix.newIndependentRow(resultElementType, cols);
+        firstResultRow[0] = firstCell;
+
+        for (int j = 1; j < cols; j++) {
+            firstResultRow[j] = mapper.apply(firstSrcRow[j]);
+        }
+
+        result[0] = firstResultRow;
+
+        for (int i = 1; i < rowCount; i++) {
+            final float[] row = rows[i];
+            final R first = mapper.apply(row[0]);
+            if (first != null && !resultElementType.isInstance(first)) {
+                throw new ArrayStoreException(first.getClass().getName());
+            }
+
+            final R[] resultRow = Matrix.newIndependentRow(resultElementType, cols);
+            resultRow[0] = first;
+
+            for (int j = 1; j < cols; j++) {
+                resultRow[j] = mapper.apply(row[j]);
+            }
+
+            result[i] = resultRow;
+        }
+
+        return Matrix.newResult(result, null, cols);
     }
 
     /**
@@ -2612,11 +2747,13 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
     public FloatMatrix copyRows(final int fromRowIndex, final int toRowIndex) throws IndexOutOfBoundsException {
         N.checkFromToIndex(fromRowIndex, toRowIndex, rowCount);
 
-        if (fromRowIndex == toRowIndex && columnCount == 0) {
-            return EMPTY_FLOAT_MATRIX;
+        final int newRowCount = toRowIndex - fromRowIndex;
+
+        if (newRowCount == 0 || columnCount == 0) {
+            return newBlankResult(newRowCount, columnCount);
         }
 
-        final float[][] c = new float[toRowIndex - fromRowIndex][];
+        final float[][] c = new float[newRowCount][];
 
         for (int i = fromRowIndex; i < toRowIndex; i++) {
             c[i - fromRowIndex] = a[i].clone();
@@ -2664,12 +2801,8 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
             return copyRows(fromRowIndex, toRowIndex);
         }
 
-        if (newRowCount == 0) {
-            return newColumnCount == 0 ? EMPTY_FLOAT_MATRIX : wrapResult(new float[0][], newColumnCount);
-        }
-
-        if (newColumnCount == 0) {
-            return newBlankResult(newRowCount, 0);
+        if (newRowCount == 0 || newColumnCount == 0) {
+            return newBlankResult(newRowCount, newColumnCount);
         }
 
         final float[][] c = new float[newRowCount][];
@@ -3043,8 +3176,8 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      */
     @Override
     public FloatMatrix flipVertically() {
-        if (rowCount == 0 && columnCount == 0) {
-            return EMPTY_FLOAT_MATRIX;
+        if (isEmpty()) {
+            return newBlankResult(rowCount, columnCount);
         }
 
         final float[][] c = new float[rowCount][];
@@ -3205,8 +3338,8 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * Each output row has its own storage, including the empty rows of a transposed rowless matrix.
      */
     private FloatMatrix transposeCopy(final TransposeOrder order) {
-        if (rowCount == 0 && columnCount == 0) {
-            return EMPTY_FLOAT_MATRIX;
+        if (isEmpty()) {
+            return newBlankResult(columnCount, rowCount);
         }
 
         final float[][] result = newRows(columnCount, rowCount);
@@ -3233,9 +3366,9 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
             return wrapResult(result, rowCount);
         }
 
-        // A tall matrix needs only a strip of source rows. A wide matrix also needs
-        // a column bound to keep the set of destination rows in each tile small.
-        final int columnStep = columnCount >= rowCount ? TRANSPOSE_TILE_SIZE : columnCount;
+        // Tile both axes whenever shouldTileTranspose holds so tall-wide matrices (e.g. 100 x 65)
+        // keep destination writes cache-resident instead of streaming all columns per row strip.
+        final int columnStep = tiled ? TRANSPOSE_TILE_SIZE : columnCount;
         final int rowStep = tiled ? TRANSPOSE_TILE_SIZE : rowCount;
 
         for (int col = 0; col < columnCount;) {
@@ -3353,7 +3486,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
         }
 
         final float[][] c = newRows(newRowCount, newColumnCount);
-        final int rowLen = (int) ceilDiv(elementCount, newColumnCount);
+        final int rowLen = (int) Math.ceilDiv(elementCount, newColumnCount);
 
         if (columnCount == 1) {
             int src = 0;
@@ -3471,7 +3604,11 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
                     }
                 } else {
                     for (int j = 0, offset = 0; j < columnCount; j++, offset += columnRepeats) {
-                        java.util.Arrays.fill(firstRepeatedRow, offset, offset + columnRepeats, sourceRow[j]);
+                        final float value = sourceRow[j];
+                        // Preserve -0.0f by comparing raw IEEE-754 bits rather than value != 0.0f.
+                        if (Float.floatToRawIntBits(value) != 0) {
+                            java.util.Arrays.fill(firstRepeatedRow, offset, offset + columnRepeats, value);
+                        }
                     }
                 }
             }
@@ -3703,8 +3840,8 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
     public FloatMatrix stackVertically(final FloatMatrix other) throws IllegalArgumentException {
         final int newRowCount = checkVerticalStackShape(other);
 
-        if (newRowCount == 0 && columnCount == 0) {
-            return EMPTY_FLOAT_MATRIX;
+        if (newRowCount == 0 || columnCount == 0) {
+            return newBlankResult(newRowCount, columnCount);
         }
 
         final float[][] c = new float[newRowCount][];
@@ -3801,10 +3938,40 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * @return a new {@code FloatMatrix} containing the element-wise sum (same dimensions as the inputs)
      * @throws IllegalArgumentException if {@code other} is {@code null} or the matrices have different dimensions
      * @see #subtract(FloatMatrix)
+     * @see #addWidened(FloatMatrix)
      * @see #zipWith(FloatMatrix, Throwables.FloatBinaryOperator)
      */
     public FloatMatrix add(final FloatMatrix other) throws IllegalArgumentException {
         return addOrSubtract(other, false);
+    }
+
+    /**
+     * Performs element-wise addition after widening both operands to {@code double}, returning a
+     * {@link DoubleMatrix} directly without allocating temporary widened operand matrices.
+     * The matrices must have the same dimensions; the original matrices are not modified.
+     *
+     * <p>The operation may be performed in parallel for large matrices.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * FloatMatrix a = FloatMatrix.wrap(new float[][] {{16_777_216.0f, 1.5f}});
+     * FloatMatrix b = FloatMatrix.wrap(new float[][] {{1.0f, 2.5f}});
+     * DoubleMatrix sum = a.addWidened(b);
+     * sum.get(0, 0);                     // returns 16777217.0 (no float rounding loss)
+     * sum.get(0, 1);                     // returns 4.0
+     *
+     * a.addWidened((FloatMatrix) null);  // throws IllegalArgumentException
+     * }</pre>
+     *
+     * @param other the matrix to add to this matrix; must not be {@code null} and must have the same shape
+     * @return a new {@link DoubleMatrix} containing the element-wise sums computed in {@code double} precision,
+     *         or {@link DoubleMatrix#empty()} for a {@code 0 x 0} result
+     * @throws IllegalArgumentException if {@code other} is {@code null} or the matrices have different shapes
+     * @see #add(FloatMatrix)
+     * @see #subtractWidened(FloatMatrix)
+     */
+    public DoubleMatrix addWidened(final FloatMatrix other) throws IllegalArgumentException {
+        return addOrSubtractWidened(other, false);
     }
 
     /**
@@ -3834,10 +4001,40 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * @return a new {@code FloatMatrix} containing the element-wise difference (same dimensions as the inputs)
      * @throws IllegalArgumentException if {@code other} is {@code null} or the matrices have different dimensions
      * @see #add(FloatMatrix)
+     * @see #subtractWidened(FloatMatrix)
      * @see #zipWith(FloatMatrix, Throwables.FloatBinaryOperator)
      */
     public FloatMatrix subtract(final FloatMatrix other) throws IllegalArgumentException {
         return addOrSubtract(other, true);
+    }
+
+    /**
+     * Performs element-wise subtraction ({@code this - other}) after widening both operands to {@code double},
+     * returning a {@link DoubleMatrix} directly without allocating temporary widened operand matrices.
+     * The matrices must have the same dimensions; the original matrices are not modified.
+     *
+     * <p>The operation may be performed in parallel for large matrices.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * FloatMatrix a = FloatMatrix.wrap(new float[][] {{16_777_216.0f, 5.0f}});
+     * FloatMatrix b = FloatMatrix.wrap(new float[][] {{1.0f, 2.5f}});
+     * DoubleMatrix diff = a.subtractWidened(b);
+     * diff.get(0, 0);                       // returns 16777215.0 (no float rounding loss)
+     * diff.get(0, 1);                       // returns 2.5
+     *
+     * a.subtractWidened((FloatMatrix) null); // throws IllegalArgumentException
+     * }</pre>
+     *
+     * @param other the matrix to subtract from this matrix; must not be {@code null} and must have the same shape
+     * @return a new {@link DoubleMatrix} containing the element-wise differences computed in {@code double} precision,
+     *         or {@link DoubleMatrix#empty()} for a {@code 0 x 0} result
+     * @throws IllegalArgumentException if {@code other} is {@code null} or the matrices have different shapes
+     * @see #subtract(FloatMatrix)
+     * @see #addWidened(FloatMatrix)
+     */
+    public DoubleMatrix subtractWidened(final FloatMatrix other) throws IllegalArgumentException {
+        return addOrSubtractWidened(other, true);
     }
 
     private FloatMatrix addOrSubtract(final FloatMatrix other, final boolean subtract) {
@@ -3848,31 +4045,85 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
             return newBlankResult(rowCount, columnCount);
         }
 
-        final float[][] result = new float[rowCount][];
+        final float[][] left = a;
+        final float[][] right = other.a;
+        final float[][] result = newRows(rowCount, columnCount);
         if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
             Matrices.forEachBlockInParallel(rowCount, columnCount, Float.BYTES,
-                    (fromRow, toRow, fromCol, toCol) -> addOrSubtractBlock(other.a, subtract, result, fromRow, toRow, fromCol, toCol));
+                    (fromRow, toRow, fromCol, toCol) -> addOrSubtractBlock(left, right, subtract, result, fromRow, toRow, fromCol, toCol));
         } else {
-            addOrSubtractBlock(other.a, subtract, result, 0, rowCount, 0, columnCount);
+            addOrSubtractBlock(left, right, subtract, result, 0, rowCount, 0, columnCount);
         }
 
         return wrapResult(result, columnCount);
     }
 
-    private void addOrSubtractBlock(final float[][] other, final boolean subtract, final float[][] result, final int fromRow, final int toRow,
-            final int fromCol, final int toCol) {
-        for (int i = fromRow; i < toRow; i++) {
-            final float[] row = a[i];
-            final float[] otherRow = other[i];
-            final float[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, float[]::new);
+    private static void addOrSubtractBlock(final float[][] left, final float[][] right, final boolean subtract, final float[][] result, final int fromRow,
+            final int toRow, final int fromCol, final int toCol) {
+        if (subtract) {
+            for (int i = fromRow; i < toRow; i++) {
+                final float[] row = left[i];
+                final float[] otherRow = right[i];
+                final float[] resultRow = result[i];
 
-            if (subtract) {
                 for (int j = fromCol; j < toCol; j++) {
                     resultRow[j] = row[j] - otherRow[j];
                 }
-            } else {
+            }
+        } else {
+            for (int i = fromRow; i < toRow; i++) {
+                final float[] row = left[i];
+                final float[] otherRow = right[i];
+                final float[] resultRow = result[i];
+
                 for (int j = fromCol; j < toCol; j++) {
                     resultRow[j] = row[j] + otherRow[j];
+                }
+            }
+        }
+    }
+
+    private DoubleMatrix addOrSubtractWidened(final FloatMatrix other, final boolean subtract) {
+        checkSameShape(other, subtract ? "subtract" : "add");
+
+        // Self-subtraction must still evaluate infinities and NaNs.
+        if (isEmpty()) {
+            return DoubleMatrix.newBlankResult(rowCount, columnCount);
+        }
+
+        final float[][] left = a;
+        final float[][] right = other.a;
+        final double[][] result = DoubleMatrix.newRows(rowCount, columnCount);
+        if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+            Matrices.forEachBlockInParallel(rowCount, columnCount, Double.BYTES,
+                    (fromRow, toRow, fromCol, toCol) -> addOrSubtractWidenedBlock(left, right, subtract, result, fromRow, toRow, fromCol, toCol));
+        } else {
+            addOrSubtractWidenedBlock(left, right, subtract, result, 0, rowCount, 0, columnCount);
+        }
+
+        return DoubleMatrix.wrapResult(result, columnCount);
+    }
+
+    private static void addOrSubtractWidenedBlock(final float[][] left, final float[][] right, final boolean subtract, final double[][] result,
+            final int fromRow, final int toRow, final int fromCol, final int toCol) {
+        if (subtract) {
+            for (int i = fromRow; i < toRow; i++) {
+                final float[] row = left[i];
+                final float[] otherRow = right[i];
+                final double[] resultRow = result[i];
+
+                for (int j = fromCol; j < toCol; j++) {
+                    resultRow[j] = (double) row[j] - otherRow[j];
+                }
+            }
+        } else {
+            for (int i = fromRow; i < toRow; i++) {
+                final float[] row = left[i];
+                final float[] otherRow = right[i];
+                final double[] resultRow = result[i];
+
+                for (int j = fromCol; j < toCol; j++) {
+                    resultRow[j] = (double) row[j] + otherRow[j];
                 }
             }
         }
@@ -3887,8 +4138,9 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * <p>This operation uses standard matrix multiplication where each element (i,j) in the result
      * is computed as the dot product of row i from this matrix and column j from the other matrix.
      * Products and partial sums are accumulated as {@code float}. Since float has limited precision
-     * (~7 decimal digits), accumulated rounding errors may occur for large matrices. Consider using
-     * {@link #toDoubleMatrix()} for higher precision if needed.</p>
+     * (~7 decimal digits), accumulated rounding errors may occur for large matrices. Use
+     * {@link #matrixMultiplyWidened(FloatMatrix)} to accumulate dot products directly in {@code double}
+     * precision without allocating intermediate {@link DoubleMatrix} operands.</p>
      *
      * <p><b>Note:</b> This is the linear-algebra matrix product, not element-wise multiplication.
      * For element-wise multiplication use {@link #zipWith(FloatMatrix, Throwables.FloatBinaryOperator)}.</p>
@@ -3922,6 +4174,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      *         dimension is zero, all output cells are zero. A {@code 0 x 0} product uses {@link #empty()}.
      * @throws IllegalArgumentException if {@code other} is {@code null} or if the matrix dimensions
      *         are incompatible ({@code this.columnCount != other.rowCount})
+     * @see #matrixMultiplyWidened(FloatMatrix)
      */
     public FloatMatrix matrixMultiply(final FloatMatrix other) throws IllegalArgumentException {
         final int newColumnCount = checkProductShape(other);
@@ -3930,6 +4183,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
             return newBlankResult(rowCount, newColumnCount);
         }
 
+        final float[][] leftMatrix = a;
         final float[][] otherMatrix = other.a;
         final float[][] result = newRows(rowCount, newColumnCount);
 
@@ -3938,13 +4192,66 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
 
             // The sequential kernel below, restricted to one block of result cells.
             Matrices.matrixMultiplyInParallel(rowCount, newColumnCount, Float.BYTES, (fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex) -> {
-                multiplyBlock(a, otherMatrix, result, fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex, commonCount);
+                multiplyBlock(leftMatrix, otherMatrix, result, fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex, commonCount);
             });
         } else {
-            multiplyBlock(a, otherMatrix, result, 0, rowCount, 0, newColumnCount, columnCount);
+            multiplyBlock(leftMatrix, otherMatrix, result, 0, rowCount, 0, newColumnCount, columnCount);
         }
 
         return wrapResult(result, newColumnCount);
+    }
+
+    /**
+     * Multiplies this matrix by {@code other} using {@code double} products and accumulators, returning
+     * a {@link DoubleMatrix} directly without allocating temporary widened operand matrices.
+     *
+     * <p><b>Floating-point notes:</b> Standard IEEE-754 {@code double} arithmetic applies. Each result cell
+     * is initialized to {@code +0.0} and accumulated in strictly ascending inner-index {@code k} order
+     * ({@code sum += (double) this[i][k] * other[k][j]}) without skipping zero terms, matching
+     * {@code this.toDoubleMatrix().matrixMultiply(other.toDoubleMatrix())} under
+     * {@link Double#doubleToLongBits(double)} / {@link DoubleMatrix#equals(Object)} semantics (including
+     * rounding, signed zeros, infinities, and {@code NaN} propagation; raw {@code NaN} payload bits are
+     * unspecified) in both sequential and parallel execution modes.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * FloatMatrix a = FloatMatrix.wrap(new float[][] {{16_777_216.0f, 1.0f}});
+     * FloatMatrix b = FloatMatrix.wrap(new float[][] {{1.0f}, {1.0f}});
+     * DoubleMatrix product = a.matrixMultiplyWidened(b);
+     * product.get(0, 0);                         // returns 16777217.0 (exact in double, rounds in float)
+     *
+     * a.matrixMultiplyWidened((FloatMatrix) null); // throws IllegalArgumentException
+     * }</pre>
+     *
+     * @param other the right-hand matrix; must not be {@code null} and must have {@code other.rowCount() == this.columnCount()}
+     * @return the widened product of shape {@code this.rowCount x other.columnCount} in a {@link DoubleMatrix}.
+     *         If the inner dimension is zero, all output cells are {@code 0.0}. A {@code 0 x 0} product uses {@link DoubleMatrix#empty()}.
+     * @throws IllegalArgumentException if {@code other} is {@code null} or if {@code this.columnCount != other.rowCount}
+     * @see #matrixMultiply(FloatMatrix)
+     * @see #toDoubleMatrix()
+     */
+    public DoubleMatrix matrixMultiplyWidened(final FloatMatrix other) throws IllegalArgumentException {
+        final int newColumnCount = checkProductShape(other);
+
+        if (isEmpty() || newColumnCount == 0) {
+            return DoubleMatrix.newBlankResult(rowCount, newColumnCount);
+        }
+
+        final float[][] leftMatrix = a;
+        final float[][] otherMatrix = other.a;
+        final double[][] result = DoubleMatrix.newRows(rowCount, newColumnCount);
+
+        if (Matrices.shouldRunMatrixMultiplyInParallel(this, newColumnCount)) {
+            final int commonCount = columnCount;
+
+            Matrices.matrixMultiplyInParallel(rowCount, newColumnCount, Double.BYTES, (fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex) -> {
+                multiplyWidenedBlock(leftMatrix, otherMatrix, result, fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex, commonCount);
+            });
+        } else {
+            multiplyWidenedBlock(leftMatrix, otherMatrix, result, 0, rowCount, 0, newColumnCount, columnCount);
+        }
+
+        return DoubleMatrix.wrapResult(result, newColumnCount);
     }
 
     /**
@@ -3965,17 +4272,72 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
         final int colCount = toColumnIndex - fromColumnIndex;
 
         if (colCount == 1) {
-            // Single-column fast path: start at +0.0f and accumulate aik * bkj in ascending k = 0..commonCount - 1
-            // order without skipping aik == 0.0f (0.0f * NaN and 0.0f * +/-Infinity produce NaN in IEEE-754, not 0.0f).
-            for (int i = fromRowIndex; i < toRowIndex; i++) {
-                final float[] row = left[i];
+            final int blockRows = toRowIndex - fromRowIndex;
+
+            if (blockRows == 1) {
+                final float[] row = left[fromRowIndex];
                 float sum = 0.0f;
 
                 for (int k = 0; k < commonCount; k++) {
                     sum += row[k] * right[k][fromColumnIndex];
                 }
 
-                result[i][fromColumnIndex] = sum;
+                result[fromRowIndex][fromColumnIndex] = sum;
+                return;
+            }
+
+            // Pack the single right-hand column in bounded L1-sized chunks and unroll 4 independent rows per
+            // pass. Each row accumulates in strictly ascending k order without reassociation or zero-skipping,
+            // guaranteeing 100% IEEE-754 bit-identical rounding and NaN/Infinity propagation.
+            final float[] rhs = new float[Math.min(commonCount, MATRIX_VECTOR_PACK_CHUNK)];
+            final int unrollLimit = toRowIndex - 3;
+
+            for (int k0 = 0; k0 < commonCount;) {
+                final int chunkLength = Math.min(rhs.length, commonCount - k0);
+
+                for (int t = 0; t < chunkLength; t++) {
+                    rhs[t] = right[k0 + t][fromColumnIndex];
+                }
+
+                int i = fromRowIndex;
+
+                for (; i < unrollLimit; i += 4) {
+                    final float[] row0 = left[i];
+                    final float[] row1 = left[i + 1];
+                    final float[] row2 = left[i + 2];
+                    final float[] row3 = left[i + 3];
+                    float sum0 = result[i][fromColumnIndex];
+                    float sum1 = result[i + 1][fromColumnIndex];
+                    float sum2 = result[i + 2][fromColumnIndex];
+                    float sum3 = result[i + 3][fromColumnIndex];
+
+                    for (int t = 0; t < chunkLength; t++) {
+                        final float b = rhs[t];
+                        final int k = k0 + t;
+                        sum0 += row0[k] * b;
+                        sum1 += row1[k] * b;
+                        sum2 += row2[k] * b;
+                        sum3 += row3[k] * b;
+                    }
+
+                    result[i][fromColumnIndex] = sum0;
+                    result[i + 1][fromColumnIndex] = sum1;
+                    result[i + 2][fromColumnIndex] = sum2;
+                    result[i + 3][fromColumnIndex] = sum3;
+                }
+
+                for (; i < toRowIndex; i++) {
+                    final float[] row = left[i];
+                    float sum = result[i][fromColumnIndex];
+
+                    for (int t = 0; t < chunkLength; t++) {
+                        sum += row[k0 + t] * rhs[t];
+                    }
+
+                    result[i][fromColumnIndex] = sum;
+                }
+
+                k0 += chunkLength;
             }
 
             return;
@@ -3988,9 +4350,9 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
         // right[k] and measured ~2x slower for results wider than the tile (e.g. 8x2048 * 2048x8192).
         int i = fromRowIndex;
 
-        if (colCount <= 4096) {
-            // 4-row unrolling while 4 result rows stay hot in L1/L2 cache: reuses each right[k][j] load across
-            // 4 independent +0.0f-seeded row accumulators in ascending k = 0..commonCount - 1 order.
+        if (colCount <= 8192) {
+            // 4-row unrolling while 4 float result rows (<= 128 KB total) stay hot in L2 cache: reuses each
+            // right[k][j] load across 4 independent +0.0f-seeded row accumulators in ascending k order.
             final int unrollLimit = toRowIndex - 3;
 
             for (; i < unrollLimit; i += 4) {
@@ -4027,6 +4389,134 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
 
             for (int k = 0; k < commonCount; k++) {
                 final float aik = row[k];
+                final float[] otherRow = right[k];
+
+                for (int j = fromColumnIndex; j < toColumnIndex; j++) {
+                    resultRow[j] += aik * otherRow[j];
+                }
+            }
+        }
+    }
+
+    /**
+     * Accumulates the widened {@code double} product {@code (double) left * (double) right} into {@code result}
+     * over {@code [fromRowIndex, toRowIndex) x [fromColumnIndex, toColumnIndex)} in strictly ascending {@code k} order.
+     */
+    private static void multiplyWidenedBlock(final float[][] left, final float[][] right, final double[][] result, final int fromRowIndex, final int toRowIndex,
+            final int fromColumnIndex, final int toColumnIndex, final int commonCount) {
+        final int colCount = toColumnIndex - fromColumnIndex;
+
+        if (colCount == 1) {
+            final int blockRows = toRowIndex - fromRowIndex;
+
+            if (blockRows == 1) {
+                final float[] row = left[fromRowIndex];
+                double sum = 0.0;
+
+                for (int k = 0; k < commonCount; k++) {
+                    sum += (double) row[k] * right[k][fromColumnIndex];
+                }
+
+                result[fromRowIndex][fromColumnIndex] = sum;
+                return;
+            }
+
+            // Pack the single right-hand column in bounded L1-sized chunks and unroll 4 independent rows while
+            // keeping strictly ascending k order per row so rounding, signed zeros, and NaN/Infinity propagation
+            // match DoubleMatrix multiplication identically (raw NaN payload bits remain unspecified per IEEE-754).
+            final double[] rhs = new double[Math.min(commonCount, MATRIX_VECTOR_PACK_CHUNK)];
+            final int unrollLimit = toRowIndex - 3;
+
+            for (int k0 = 0; k0 < commonCount;) {
+                final int chunkLength = Math.min(rhs.length, commonCount - k0);
+
+                for (int t = 0; t < chunkLength; t++) {
+                    rhs[t] = right[k0 + t][fromColumnIndex];
+                }
+
+                int i = fromRowIndex;
+
+                for (; i < unrollLimit; i += 4) {
+                    final float[] row0 = left[i];
+                    final float[] row1 = left[i + 1];
+                    final float[] row2 = left[i + 2];
+                    final float[] row3 = left[i + 3];
+                    double sum0 = result[i][fromColumnIndex];
+                    double sum1 = result[i + 1][fromColumnIndex];
+                    double sum2 = result[i + 2][fromColumnIndex];
+                    double sum3 = result[i + 3][fromColumnIndex];
+
+                    for (int t = 0; t < chunkLength; t++) {
+                        final double b = rhs[t];
+                        final int k = k0 + t;
+                        sum0 += row0[k] * b;
+                        sum1 += row1[k] * b;
+                        sum2 += row2[k] * b;
+                        sum3 += row3[k] * b;
+                    }
+
+                    result[i][fromColumnIndex] = sum0;
+                    result[i + 1][fromColumnIndex] = sum1;
+                    result[i + 2][fromColumnIndex] = sum2;
+                    result[i + 3][fromColumnIndex] = sum3;
+                }
+
+                for (; i < toRowIndex; i++) {
+                    final float[] row = left[i];
+                    double sum = result[i][fromColumnIndex];
+
+                    for (int t = 0; t < chunkLength; t++) {
+                        sum += row[k0 + t] * rhs[t];
+                    }
+
+                    result[i][fromColumnIndex] = sum;
+                }
+
+                k0 += chunkLength;
+            }
+
+            return;
+        }
+
+        int i = fromRowIndex;
+
+        if (colCount <= 4096) {
+            final int unrollLimit = toRowIndex - 3;
+
+            for (; i < unrollLimit; i += 4) {
+                final float[] row0 = left[i];
+                final float[] row1 = left[i + 1];
+                final float[] row2 = left[i + 2];
+                final float[] row3 = left[i + 3];
+                final double[] res0 = result[i];
+                final double[] res1 = result[i + 1];
+                final double[] res2 = result[i + 2];
+                final double[] res3 = result[i + 3];
+
+                for (int k = 0; k < commonCount; k++) {
+                    final double a0 = row0[k];
+                    final double a1 = row1[k];
+                    final double a2 = row2[k];
+                    final double a3 = row3[k];
+                    final float[] otherRow = right[k];
+
+                    for (int j = fromColumnIndex; j < toColumnIndex; j++) {
+                        final double bkj = otherRow[j];
+                        res0[j] += a0 * bkj;
+                        res1[j] += a1 * bkj;
+                        res2[j] += a2 * bkj;
+                        res3[j] += a3 * bkj;
+                    }
+                }
+            }
+        }
+
+        for (; i < toRowIndex; i++) {
+            final float[] row = left[i];
+            final double[] resultRow = result[i];
+
+            for (int k = 0; k < commonCount; k++) {
+                final double aik = row[k];
                 final float[] otherRow = right[k];
 
                 for (int j = fromColumnIndex; j < toColumnIndex; j++) {
@@ -4326,40 +4816,60 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
         checkZipShape(other);
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        if (rowCount == 0 && columnCount == 0) {
-            return EMPTY_FLOAT_MATRIX;
+        if (isEmpty()) {
+            return newBlankResult(rowCount, columnCount);
         }
 
+        final float[][] rows = a;
         final float[][] secondMatrix = other.a;
-        final float[][] result = new float[rowCount][];
+        final int cols = columnCount;
 
-        if (!isEmpty() && Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachCallbackBlock(rowCount, columnCount, Float.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+        if (Matrices.shouldRunInParallel(this)) {
+            final float[][] result = new float[rowCount][];
+            Matrices.forEachCallbackBlock(rowCount, cols, Float.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
-                    final float[] row = a[i];
+                    final float[] row = rows[i];
                     final float[] otherRow = secondMatrix[i];
-                    final float[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, float[]::new);
+                    final float first = zipFunction.applyAsFloat(row[fromCol], otherRow[fromCol]);
+                    final float[] resultRow = ResultRows.acquire(result, i, cols, fromCol, toCol, float[]::new);
+                    resultRow[fromCol] = first;
 
-                    for (int j = fromCol; j < toCol; j++) {
+                    for (int j = fromCol + 1; j < toCol; j++) {
                         resultRow[j] = zipFunction.applyAsFloat(row[j], otherRow[j]);
                     }
                 }
             });
-        } else {
-            for (int i = 0; i < rowCount; i++) {
-                final float[] row = a[i];
-                final float[] otherRow = secondMatrix[i];
-                final float[] resultRow = new float[columnCount];
-
-                for (int j = 0; j < columnCount; j++) {
-                    resultRow[j] = zipFunction.applyAsFloat(row[j], otherRow[j]);
-                }
-
-                result[i] = resultRow;
-            }
+            return wrapResult(result, cols);
         }
 
-        return wrapResult(result, columnCount);
+        final float[] firstSrcRow = rows[0];
+        final float[] firstOtherRow = secondMatrix[0];
+        final float firstCell = zipFunction.applyAsFloat(firstSrcRow[0], firstOtherRow[0]);
+        final float[][] result = new float[rowCount][];
+        final float[] firstResultRow = new float[cols];
+        firstResultRow[0] = firstCell;
+
+        for (int j = 1; j < cols; j++) {
+            firstResultRow[j] = zipFunction.applyAsFloat(firstSrcRow[j], firstOtherRow[j]);
+        }
+
+        result[0] = firstResultRow;
+
+        for (int i = 1; i < rowCount; i++) {
+            final float[] row = rows[i];
+            final float[] otherRow = secondMatrix[i];
+            final float first = zipFunction.applyAsFloat(row[0], otherRow[0]);
+            final float[] resultRow = new float[cols];
+            resultRow[0] = first;
+
+            for (int j = 1; j < cols; j++) {
+                resultRow[j] = zipFunction.applyAsFloat(row[j], otherRow[j]);
+            }
+
+            result[i] = resultRow;
+        }
+
+        return wrapResult(result, cols);
     }
 
     /**
@@ -4407,43 +4917,64 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
         checkZipShape(other, third);
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        if (rowCount == 0 && columnCount == 0) {
-            return EMPTY_FLOAT_MATRIX;
+        if (isEmpty()) {
+            return newBlankResult(rowCount, columnCount);
         }
 
+        final float[][] rows = a;
         final float[][] secondMatrix = other.a;
         final float[][] thirdMatrix = third.a;
-        final float[][] result = new float[rowCount][];
+        final int cols = columnCount;
 
-        if (!isEmpty() && Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachCallbackBlock(rowCount, columnCount, Float.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+        if (Matrices.shouldRunInParallel(this)) {
+            final float[][] result = new float[rowCount][];
+            Matrices.forEachCallbackBlock(rowCount, cols, Float.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
-                    final float[] row = a[i];
+                    final float[] row = rows[i];
                     final float[] otherRow = secondMatrix[i];
                     final float[] thirdRow = thirdMatrix[i];
-                    final float[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, float[]::new);
+                    final float first = zipFunction.applyAsFloat(row[fromCol], otherRow[fromCol], thirdRow[fromCol]);
+                    final float[] resultRow = ResultRows.acquire(result, i, cols, fromCol, toCol, float[]::new);
+                    resultRow[fromCol] = first;
 
-                    for (int j = fromCol; j < toCol; j++) {
+                    for (int j = fromCol + 1; j < toCol; j++) {
                         resultRow[j] = zipFunction.applyAsFloat(row[j], otherRow[j], thirdRow[j]);
                     }
                 }
             });
-        } else {
-            for (int i = 0; i < rowCount; i++) {
-                final float[] row = a[i];
-                final float[] otherRow = secondMatrix[i];
-                final float[] thirdRow = thirdMatrix[i];
-                final float[] resultRow = new float[columnCount];
-
-                for (int j = 0; j < columnCount; j++) {
-                    resultRow[j] = zipFunction.applyAsFloat(row[j], otherRow[j], thirdRow[j]);
-                }
-
-                result[i] = resultRow;
-            }
+            return wrapResult(result, cols);
         }
 
-        return wrapResult(result, columnCount);
+        final float[] firstSrcRow = rows[0];
+        final float[] firstOtherRow = secondMatrix[0];
+        final float[] firstThirdRow = thirdMatrix[0];
+        final float firstCell = zipFunction.applyAsFloat(firstSrcRow[0], firstOtherRow[0], firstThirdRow[0]);
+        final float[][] result = new float[rowCount][];
+        final float[] firstResultRow = new float[cols];
+        firstResultRow[0] = firstCell;
+
+        for (int j = 1; j < cols; j++) {
+            firstResultRow[j] = zipFunction.applyAsFloat(firstSrcRow[j], firstOtherRow[j], firstThirdRow[j]);
+        }
+
+        result[0] = firstResultRow;
+
+        for (int i = 1; i < rowCount; i++) {
+            final float[] row = rows[i];
+            final float[] otherRow = secondMatrix[i];
+            final float[] thirdRow = thirdMatrix[i];
+            final float first = zipFunction.applyAsFloat(row[0], otherRow[0], thirdRow[0]);
+            final float[] resultRow = new float[cols];
+            resultRow[0] = first;
+
+            for (int j = 1; j < cols; j++) {
+                resultRow[j] = zipFunction.applyAsFloat(row[j], otherRow[j], thirdRow[j]);
+            }
+
+            result[i] = resultRow;
+        }
+
+        return wrapResult(result, cols);
     }
 
     /**
@@ -4928,8 +5459,8 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
                 if (rowCount == 1) {
                     System.arraycopy(data[0], col, c, k, fullCols);
                 } else if (shouldTileTranspose(rowCount, fullCols)) {
-                    // Strip-mine columns outer and rows inner in 32x32 tiles so source row slices and the 32
-                    // active write cache lines in c stay L1-resident across wide or tall matrices.
+                    // Strip-mine columns outer and rows inner in 32x32 tiles with col outer and r inner so
+                    // writes into c are contiguous (stride 1), avoiding power-of-2 set-associative cache thrashing.
                     int baseOffset = k;
 
                     for (int col0 = col; col0 < toColumnIndex;) {
@@ -4938,12 +5469,11 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
                         for (int row0 = 0; row0 < rowCount;) {
                             final int rowEnd = rowCount - row0 > TRANSPOSE_TILE_SIZE ? row0 + TRANSPOSE_TILE_SIZE : rowCount;
 
-                            for (int r = row0; r < rowEnd; r++) {
-                                final float[] srcRow = data[r];
-                                int dstIdx = baseOffset + r;
+                            for (int colIdx = col0; colIdx < colEnd; colIdx++) {
+                                int dstIdx = baseOffset + (colIdx - col0) * rowCount + row0;
 
-                                for (int colIdx = col0; colIdx < colEnd; colIdx++, dstIdx += rowCount) {
-                                    c[dstIdx] = srcRow[colIdx];
+                                for (int r = row0; r < rowEnd; r++) {
+                                    c[dstIdx++] = data[r][colIdx];
                                 }
                             }
 
@@ -5141,7 +5671,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * @return the length of {@code row}, or {@code 0} if {@code row} is {@code null}
      */
     @Override
-    protected int length(final float[] row) {
+    int length(final float[] row) {
         return row == null ? 0 : row.length;
     }
 
@@ -5370,8 +5900,9 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
     /**
      * Returns a string representation of this matrix in a compact two-dimensional array format.
      * The output shows all matrix elements with rows enclosed in brackets and
-     * elements separated by commas and spaces. Any zero-row matrix (including {@code 0 x 0} and
-     * {@code 0 x N}) renders as {@code "[]"}.
+     * elements separated by commas and spaces. Any zero-row matrix ({@code 0 x 0} or {@code 0 x N})
+     * renders as {@code "[]"}, while an {@code N x 0} matrix renders {@code N} empty bracket pairs
+     * inside the outer brackets (for example {@code "[[], []]"} for {@code 2 x 0}).
      *
      * <p>The format is suitable for debugging and logging. For pretty-printed output
      * with each row on a separate line, use {@link #println()} instead.</p>

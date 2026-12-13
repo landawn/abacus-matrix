@@ -4374,8 +4374,7 @@ class AbstractMatrixTest extends MatrixTestSupport {
     class AppendElementForOutputTests {
 
         @Test
-        public void testElementOutputValidatesDestinationBeforeRenderingAndPreservesNullableValues() throws Exception {
-            final Matrix<Object> matrix = Matrix.empty();
+        public void testAppendToValidatesDestinationBeforeRenderingAndPreservesNullableValues() {
             final NullPointerException renderingFailure = new NullPointerException("element rendering failed");
             final Object value = new Object() {
                 @Override
@@ -4383,14 +4382,15 @@ class AbstractMatrixTest extends MatrixTestSupport {
                     throw renderingFailure;
                 }
             };
+            final Matrix<Object> failingMatrix = Matrix.wrap(Object.class, new Object[][] { { value } });
 
-            final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> matrix.appendElementForOutput(null, value));
+            final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> failingMatrix.appendTo(null));
             assertTrue(failure.getMessage().contains(cs.output));
-            assertSame(renderingFailure, assertThrows(NullPointerException.class, () -> matrix.appendElementForOutput(new StringBuilder(), value)));
+            assertSame(renderingFailure, assertThrows(NullPointerException.class, () -> failingMatrix.appendTo(new StringBuilder())));
 
             final StringBuilder output = new StringBuilder();
-            matrix.appendElementForOutput(output, null);
-            assertEquals("null", output.toString());
+            Matrix.wrap(Object.class, new Object[][] { { null } }).appendTo(output);
+            assertEquals("[null]", output.toString());
         }
 
         @Test
@@ -4413,7 +4413,7 @@ class AbstractMatrixTest extends MatrixTestSupport {
                 }
             };
 
-            assertSame(failure, assertThrows(NullPointerException.class, () -> Matrix.empty().appendElementForOutput(output, null)));
+            assertSame(failure, assertThrows(NullPointerException.class, () -> Matrix.wrap(Object.class, new Object[][] { { null } }).appendTo(output)));
             assertSame(failure, assertThrows(NullPointerException.class, () -> IntMatrix.empty().appendTo(output)));
         }
     }

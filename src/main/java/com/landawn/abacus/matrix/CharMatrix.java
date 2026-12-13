@@ -14,9 +14,10 @@
 
 package com.landawn.abacus.matrix;
 
-import java.io.IOException;
 import java.util.NoSuchElementException;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import java.util.random.RandomGenerator;
 
 import com.landawn.abacus.util.Array;
@@ -113,8 +114,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     /** Column strip width for {@link #matrixMultiply(CharMatrix)} so active {@code char[]} result slices (~16 KB) stay L1-resident. */
     private static final int MATRIX_MULTIPLY_CHAR_TILE_J = 8192;
 
-    /** Column strip width for {@link #matrixMultiplyWidened(CharMatrix)} so active {@code long[]} result slices (~32 KB) stay L1-resident. */
-    private static final int MATRIX_MULTIPLY_WIDENED_TILE_J = 4096;
+    /** Column strip width for {@link #matrixMultiplyWidened(CharMatrix)} so active {@code long[]} result slices (~16 KB) stay L1-resident. */
+    private static final int MATRIX_MULTIPLY_WIDENED_TILE_J = 2048;
+
+    /** Chunk size for packing the right-hand column during matrix-vector multiplication (4 KB of {@code char}s). */
+    private static final int MATRIX_VECTOR_PACK_CHUNK = 2048;
 
     /** The uppercase hexadecimal digits used to escape a non-printable UTF-16 code unit as four digits. */
     private static final char[] HEX_DIGITS = "0123456789ABCDEF".toCharArray();
@@ -192,7 +196,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /** Returns a zero-filled result for a validated shape, sharing only the 0 x 0 singleton. */
-    private static CharMatrix newBlankResult(final int rowCount, final int columnCount) {
+    static CharMatrix newBlankResult(final int rowCount, final int columnCount) {
         return rowCount == 0 && columnCount == 0 ? EMPTY_CHAR_MATRIX : wrapResult(newRows(rowCount, columnCount), columnCount);
     }
 
@@ -200,7 +204,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * Allocates a validated shape one row at a time. This avoids the cost of a
      * multidimensional allocation on tall matrices and keeps zero-length rows distinct.
      */
-    private static char[][] newRows(final int rowCount, final int columnCount) {
+    static char[][] newRows(final int rowCount, final int columnCount) {
         final char[][] rows = new char[rowCount][];
         for (int i = 0; i < rowCount; i++) {
             rows[i] = new char[columnCount];
@@ -229,9 +233,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     /**
      * Wraps the supplied two-dimensional char array as {@code CharMatrix}.
      *
-     * <p><b>&#9888;&#65039; Shared rows:</b> For a non-empty input, the outer array is copied while its
-     * row arrays remain shared. Cell changes are visible in both directions, but later row replacement
-     * in the caller's outer array is not. A zero-row input is canonicalized to the shared empty matrix.</p>
+     * <p><b>&#9888;&#65039; Shared rows:</b> For an input with at least one row (including {@code N x 0}),
+     * the outer array is copied while its row arrays remain shared. Cell changes are visible in both
+     * directions, but later row replacement in the caller's outer array is not. A zero-row input is
+     * canonicalized to the shared empty matrix.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -256,10 +261,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     /**
      * Creates a {@code CharMatrix} that owns a defensive deep copy of the supplied two-dimensional array.
      *
-     * <p>For a non-empty input, unlike {@link #wrap(char[]...)}, which copies the outer array but shares the caller's rows,
-     * this factory allocates a new outer array and clones every row. Subsequent modifications to {@code a}
-     * (or its rows) are therefore <b>not</b> visible through the returned matrix, and vice versa. A zero-row
-     * input is canonicalized to the shared empty matrix, so its outer-array identity is not retained.</p>
+     * <p>For an input with at least one row (including {@code N x 0}), unlike {@link #wrap(char[]...)},
+     * which copies the outer array but shares the caller's rows, this factory allocates a new outer array
+     * and clones every row. Subsequent modifications to {@code a} (or its rows) are therefore <b>not</b>
+     * visible through the returned matrix, and vice versa. A zero-row input is canonicalized to the shared
+     * empty matrix, so its outer-array identity is not retained.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -380,48 +386,45 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     public static CharMatrix random(final int rowCount, final int columnCount) throws IllegalArgumentException {
         checkNonNegativeShape(rowCount, columnCount);
 
-        if (rowCount == 0 && columnCount == 0) {
-            return EMPTY_CHAR_MATRIX;
+        if (rowCount == 0 || columnCount == 0) {
+            return newBlankResult(rowCount, columnCount);
         }
 
         final char[][] a = newRows(rowCount, columnCount);
+        final ThreadLocalRandom rng = ThreadLocalRandom.current();
+        long bits = 0L;
+        int available = 0;
 
-        if (rowCount > 0 && columnCount > 0) {
-            final ThreadLocalRandom rng = ThreadLocalRandom.current();
-            long bits = 0L;
-            int available = 0;
+        // Unpack four uniform 16-bit chars per 64-bit draw and carry leftover 16-bit chunks across row boundaries
+        // so narrow matrices (e.g. N x 1 or N x 3) do not discard 1-3 random chars at the end of every row.
+        for (final char[] row : a) {
+            int j = 0;
 
-            // Unpack four uniform 16-bit chars per 64-bit draw and carry leftover 16-bit chunks across row boundaries
-            // so narrow matrices (e.g. N x 1 or N x 3) do not discard 1-3 random chars at the end of every row.
-            for (final char[] row : a) {
-                int j = 0;
+            while (available > 0 && j < columnCount) {
+                row[j++] = (char) bits;
+                bits >>>= 16;
+                available--;
+            }
 
-                while (available > 0 && j < columnCount) {
+            final int quadLimit = columnCount - 3;
+
+            for (; j < quadLimit; j += 4) {
+                final long word = rng.nextLong();
+                row[j] = (char) word;
+                row[j + 1] = (char) (word >>> 16);
+                row[j + 2] = (char) (word >>> 32);
+                row[j + 3] = (char) (word >>> 48);
+            }
+
+            if (j < columnCount) {
+                bits = rng.nextLong();
+                available = 4;
+
+                do {
                     row[j++] = (char) bits;
                     bits >>>= 16;
                     available--;
-                }
-
-                final int quadLimit = columnCount - 3;
-
-                for (; j < quadLimit; j += 4) {
-                    final long word = rng.nextLong();
-                    row[j] = (char) word;
-                    row[j + 1] = (char) (word >>> 16);
-                    row[j + 2] = (char) (word >>> 32);
-                    row[j + 3] = (char) (word >>> 48);
-                }
-
-                if (j < columnCount) {
-                    bits = rng.nextLong();
-                    available = 4;
-
-                    do {
-                        row[j++] = (char) bits;
-                        bits >>>= 16;
-                        available--;
-                    } while (j < columnCount);
-                }
+                } while (j < columnCount);
             }
         }
 
@@ -465,20 +468,31 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         checkNonNegativeShape(rowCount, columnCount);
         N.checkArgNotNull(randomGenerator, cs.randomGenerator);
 
-        if (rowCount == 0 && columnCount == 0) {
-            return EMPTY_CHAR_MATRIX;
+        if (rowCount == 0 || columnCount == 0) {
+            return newBlankResult(rowCount, columnCount);
         }
 
-        // Allocate each row as needed so a failing generator does not require the full result.
+        // Draw cell (0, 0) before allocating the outer table and first row so a failing generator
+        // does not trigger large throwaway allocations.
+        final char firstCell = (char) randomGenerator.nextInt(BOUND);
         final char[][] a = new char[rowCount][];
+        final char[] firstRow = new char[columnCount];
+        firstRow[0] = firstCell;
+        for (int j = 1; j < columnCount; j++) {
+            firstRow[j] = (char) randomGenerator.nextInt(BOUND);
+        }
+        a[0] = firstRow;
 
-        for (int i = 0; i < rowCount; i++) {
+        for (int i = 1; i < rowCount; i++) {
+            final char first = (char) randomGenerator.nextInt(BOUND);
             final char[] row = new char[columnCount];
-            a[i] = row;
+            row[0] = first;
 
-            for (int j = 0; j < columnCount; j++) {
+            for (int j = 1; j < columnCount; j++) {
                 row[j] = (char) randomGenerator.nextInt(BOUND);
             }
+
+            a[i] = row;
         }
 
         return wrapResult(a, columnCount);
@@ -766,7 +780,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * @throws ClassCastException if an unchecked conversion left a non-null cell of a type other than {@code Character}
      * @see #boxed()
      */
-    public static CharMatrix unbox(final Matrix<Character> x) throws IllegalArgumentException {
+    public static CharMatrix unbox(final Matrix<Character> x) throws IllegalArgumentException, ClassCastException {
         N.checkArgNotNull(x, cs.x);
 
         if (x.isEmpty()) {
@@ -1239,7 +1253,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      *
      * matrix.updateRow(0, c -> (char) (c + 1)); // shifts row 0 by +1 -> ['B', 'C', 'D']
      * matrix.updateRow(5, c -> c);              // throws IndexOutOfBoundsException (row out of bounds)
-     * matrix.updateRow(0, null);                // throws IllegalArgumentException (operator is null)
+     * matrix.updateRow(0, (Throwables.CharUnaryOperator<RuntimeException>) null); // throws IllegalArgumentException (operator is null)
      * }</pre>
      *
      * @param <E> the type of exception that the operator may throw
@@ -1282,7 +1296,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      *
      * matrix.updateColumn(0, c -> (char) (c + 1)); // shifts column 0 by +1
      * matrix.updateColumn(5, c -> c);              // throws IndexOutOfBoundsException (column out of bounds)
-     * matrix.updateColumn(0, null);                // throws IllegalArgumentException (operator is null)
+     * matrix.updateColumn(0, (Throwables.CharUnaryOperator<RuntimeException>) null); // throws IllegalArgumentException (operator is null)
      * }</pre>
      *
      * @param <E> the type of exception that the operator may throw
@@ -1392,7 +1406,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.get(0, 1);            // returns 'b' (off-diagonal unchanged)
      * matrix.get(1, 0);            // returns 'c' (off-diagonal unchanged)
      *
-     * matrix.updateMainDiagonal(null);      // throws IllegalArgumentException (operator is null)
+     * matrix.updateMainDiagonal((Throwables.CharUnaryOperator<RuntimeException>) null); // throws IllegalArgumentException (operator is null)
      * CharMatrix nonSquare = CharMatrix.wrap(new char[][] {{'a', 'b', 'c'}, {'d', 'e', 'f'}});
      * nonSquare.updateMainDiagonal(c -> c); // supported for a rectangular matrix
      * }</pre>
@@ -1522,7 +1536,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.get(0, 0);            // returns 'a' (off-anti-diagonal unchanged)
      * matrix.get(1, 1);            // returns 'd' (off-anti-diagonal unchanged)
      *
-     * matrix.updateAntiDiagonal(null);      // throws IllegalArgumentException (operator is null)
+     * matrix.updateAntiDiagonal((Throwables.CharUnaryOperator<RuntimeException>) null); // throws IllegalArgumentException (operator is null)
      * CharMatrix nonSquare = CharMatrix.wrap(new char[][] {{'a', 'b', 'c'}, {'d', 'e', 'f'}});
      * nonSquare.updateAntiDiagonal(c -> c); // supported for a rectangular matrix
      * }</pre>
@@ -1847,37 +1861,54 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     public <E extends Exception> CharMatrix map(final Throwables.CharUnaryOperator<E> mapper) throws IllegalArgumentException, E {
         N.checkArgNotNull(mapper, cs.mapper);
 
-        if (rowCount == 0 && columnCount == 0) {
-            return EMPTY_CHAR_MATRIX;
+        if (isEmpty()) {
+            return newBlankResult(rowCount, columnCount);
         }
 
-        final char[][] result = new char[rowCount][];
+        final char[][] rows = a;
+        final int cols = columnCount;
 
-        if (!isEmpty() && Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachCallbackBlock(rowCount, columnCount, Character.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+        if (Matrices.shouldRunInParallel(this)) {
+            final char[][] result = new char[rowCount][];
+            Matrices.forEachCallbackBlock(rowCount, cols, Character.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
-                    final char[] row = a[i];
-                    final char[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, char[]::new);
+                    final char[] row = rows[i];
+                    final char first = mapper.applyAsChar(row[fromCol]);
+                    final char[] resultRow = ResultRows.acquire(result, i, cols, fromCol, toCol, char[]::new);
+                    resultRow[fromCol] = first;
 
-                    for (int j = fromCol; j < toCol; j++) {
+                    for (int j = fromCol + 1; j < toCol; j++) {
                         resultRow[j] = mapper.applyAsChar(row[j]);
                     }
                 }
             });
-        } else {
-            for (int i = 0; i < rowCount; i++) {
-                final char[] row = a[i];
-                final char[] resultRow = new char[columnCount];
-
-                for (int j = 0; j < columnCount; j++) {
-                    resultRow[j] = mapper.applyAsChar(row[j]);
-                }
-
-                result[i] = resultRow;
-            }
+            return wrapResult(result, cols);
         }
 
-        return wrapResult(result, columnCount);
+        final char[] firstSrcRow = rows[0];
+        final char firstCell = mapper.applyAsChar(firstSrcRow[0]);
+        final char[][] result = new char[rowCount][];
+        final char[] firstResultRow = new char[cols];
+        firstResultRow[0] = firstCell;
+        for (int j = 1; j < cols; j++) {
+            firstResultRow[j] = mapper.applyAsChar(firstSrcRow[j]);
+        }
+        result[0] = firstResultRow;
+
+        for (int i = 1; i < rowCount; i++) {
+            final char[] row = rows[i];
+            final char first = mapper.applyAsChar(row[0]);
+            final char[] resultRow = new char[cols];
+            resultRow[0] = first;
+
+            for (int j = 1; j < cols; j++) {
+                resultRow[j] = mapper.applyAsChar(row[j]);
+            }
+
+            result[i] = resultRow;
+        }
+
+        return wrapResult(result, cols);
     }
 
     /**
@@ -1922,33 +1953,71 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         N.checkArgNotNull(targetElementType, cs.targetElementType);
 
         final Class<R> resultElementType = Matrices.normalizeElementType(targetElementType);
-        final R[][] result = ResultRows.newTable(resultElementType, rowCount);
 
-        if (!isEmpty() && Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachCallbackBlock(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+        if (isEmpty()) {
+            final R[][] emptyResult = ResultRows.newTable(resultElementType, rowCount);
+            for (int i = 0; i < rowCount; i++) {
+                emptyResult[i] = Matrix.newIndependentRow(resultElementType, 0);
+            }
+            return Matrix.newResult(emptyResult, null, columnCount);
+        }
+
+        final char[][] rows = a;
+        final int cols = columnCount;
+
+        if (Matrices.shouldRunInParallel(this)) {
+            final R[][] result = ResultRows.newTable(resultElementType, rowCount);
+            Matrices.forEachCallbackBlock(rowCount, cols, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
-                    final char[] row = a[i];
-                    final R[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, resultElementType);
+                    final char[] row = rows[i];
+                    final R first = mapper.apply(row[fromCol]);
+                    if (first != null && !resultElementType.isInstance(first)) {
+                        throw new ArrayStoreException(first.getClass().getName());
+                    }
 
-                    for (int j = fromCol; j < toCol; j++) {
+                    final R[] resultRow = ResultRows.acquire(result, i, cols, fromCol, toCol, resultElementType);
+                    resultRow[fromCol] = first;
+
+                    for (int j = fromCol + 1; j < toCol; j++) {
                         resultRow[j] = mapper.apply(row[j]);
                     }
                 }
             });
-        } else {
-            for (int i = 0; i < rowCount; i++) {
-                final char[] row = a[i];
-                final R[] resultRow = Matrix.newIndependentRow(resultElementType, columnCount);
-
-                for (int j = 0; j < columnCount; j++) {
-                    resultRow[j] = mapper.apply(row[j]);
-                }
-
-                result[i] = resultRow;
-            }
+            return Matrix.newResult(result, null, cols);
         }
 
-        return Matrix.newResult(result, null, columnCount);
+        final char[] firstSrcRow = rows[0];
+        final R firstCell = mapper.apply(firstSrcRow[0]);
+        if (firstCell != null && !resultElementType.isInstance(firstCell)) {
+            throw new ArrayStoreException(firstCell.getClass().getName());
+        }
+
+        final R[][] result = ResultRows.newTable(resultElementType, rowCount);
+        final R[] firstResultRow = Matrix.newIndependentRow(resultElementType, cols);
+        firstResultRow[0] = firstCell;
+        for (int j = 1; j < cols; j++) {
+            firstResultRow[j] = mapper.apply(firstSrcRow[j]);
+        }
+        result[0] = firstResultRow;
+
+        for (int i = 1; i < rowCount; i++) {
+            final char[] row = rows[i];
+            final R first = mapper.apply(row[0]);
+            if (first != null && !resultElementType.isInstance(first)) {
+                throw new ArrayStoreException(first.getClass().getName());
+            }
+
+            final R[] resultRow = Matrix.newIndependentRow(resultElementType, cols);
+            resultRow[0] = first;
+
+            for (int j = 1; j < cols; j++) {
+                resultRow[j] = mapper.apply(row[j]);
+            }
+
+            result[i] = resultRow;
+        }
+
+        return Matrix.newResult(result, null, cols);
     }
 
     /**
@@ -2712,8 +2781,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * Each output row has its own storage, including the empty rows of a transposed rowless matrix.
      */
     private CharMatrix transposeCopy(final TransposeOrder order) {
-        if (rowCount == 0 && columnCount == 0) {
-            return EMPTY_CHAR_MATRIX;
+        if (isEmpty()) {
+            return newBlankResult(columnCount, rowCount);
         }
 
         final char[][] result = newRows(columnCount, rowCount);
@@ -2740,9 +2809,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             return wrapResult(result, rowCount);
         }
 
-        // A tall matrix needs only a strip of source rows. A wide matrix also needs
-        // a column bound to keep the set of destination rows in each tile small.
-        final int columnStep = columnCount >= rowCount ? TRANSPOSE_TILE_SIZE : columnCount;
+        // Tile both dimensions whenever tiling is active so tall-wide matrices do not scatter
+        // across columnCount destination rows at once and thrash L1D/TLB.
+        final int columnStep = tiled ? TRANSPOSE_TILE_SIZE : columnCount;
         final int rowStep = tiled ? TRANSPOSE_TILE_SIZE : rowCount;
 
         for (int col = 0; col < columnCount;) {
@@ -2861,7 +2930,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         }
 
         final char[][] c = newRows(newRowCount, newColumnCount);
-        final int rowLen = (int) ceilDiv(elementCount, newColumnCount);
+        final int rowLen = (int) Math.ceilDiv(elementCount, newColumnCount);
 
         if (columnCount == 1) {
             int src = 0;
@@ -3365,8 +3434,6 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * @see #subtractExact(CharMatrix)
      */
     public CharMatrix addExact(final CharMatrix other) throws IllegalArgumentException, ArithmeticException {
-        checkSameShape(other, "add");
-
         return addOrSubtractExact(other, false);
     }
 
@@ -3422,29 +3489,37 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             return newBlankResult(rowCount, columnCount);
         }
 
-        final char[][] result = new char[rowCount][];
+        final char[][] left = a;
+        final char[][] right = other.a;
+        final char[][] result = newRows(rowCount, columnCount);
         if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
             Matrices.forEachBlockInParallel(rowCount, columnCount, Character.BYTES,
-                    (fromRow, toRow, fromCol, toCol) -> addOrSubtractBlock(other.a, subtract, result, fromRow, toRow, fromCol, toCol));
+                    (fromRow, toRow, fromCol, toCol) -> addOrSubtractBlock(left, right, subtract, result, fromRow, toRow, fromCol, toCol));
         } else {
-            addOrSubtractBlock(other.a, subtract, result, 0, rowCount, 0, columnCount);
+            addOrSubtractBlock(left, right, subtract, result, 0, rowCount, 0, columnCount);
         }
 
         return wrapResult(result, columnCount);
     }
 
-    private void addOrSubtractBlock(final char[][] other, final boolean subtract, final char[][] result, final int fromRow, final int toRow, final int fromCol,
-            final int toCol) {
-        for (int i = fromRow; i < toRow; i++) {
-            final char[] row = a[i];
-            final char[] otherRow = other[i];
-            final char[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, char[]::new);
+    private static void addOrSubtractBlock(final char[][] left, final char[][] right, final boolean subtract, final char[][] result, final int fromRow,
+            final int toRow, final int fromCol, final int toCol) {
+        if (subtract) {
+            for (int i = fromRow; i < toRow; i++) {
+                final char[] row = left[i];
+                final char[] otherRow = right[i];
+                final char[] resultRow = result[i];
 
-            if (subtract) {
                 for (int j = fromCol; j < toCol; j++) {
                     resultRow[j] = (char) (row[j] - otherRow[j]);
                 }
-            } else {
+            }
+        } else {
+            for (int i = fromRow; i < toRow; i++) {
+                final char[] row = left[i];
+                final char[] otherRow = right[i];
+                final char[] resultRow = result[i];
+
                 for (int j = fromCol; j < toCol; j++) {
                     resultRow[j] = (char) (row[j] + otherRow[j]);
                 }
@@ -3484,29 +3559,37 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             return IntMatrix.newBlankResult(rowCount, columnCount);
         }
 
-        final int[][] result = new int[rowCount][];
+        final char[][] left = a;
+        final char[][] right = other.a;
+        final int[][] result = IntMatrix.newRows(rowCount, columnCount);
         if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
             Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES,
-                    (fromRow, toRow, fromCol, toCol) -> addOrSubtractWidenedBlock(other.a, subtract, result, fromRow, toRow, fromCol, toCol));
+                    (fromRow, toRow, fromCol, toCol) -> addOrSubtractWidenedBlock(left, right, subtract, result, fromRow, toRow, fromCol, toCol));
         } else {
-            addOrSubtractWidenedBlock(other.a, subtract, result, 0, rowCount, 0, columnCount);
+            addOrSubtractWidenedBlock(left, right, subtract, result, 0, rowCount, 0, columnCount);
         }
 
         return IntMatrix.wrapResult(result, columnCount);
     }
 
-    private void addOrSubtractWidenedBlock(final char[][] other, final boolean subtract, final int[][] result, final int fromRow, final int toRow,
-            final int fromCol, final int toCol) {
-        for (int i = fromRow; i < toRow; i++) {
-            final char[] row = a[i];
-            final char[] otherRow = other[i];
-            final int[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, int[]::new);
+    private static void addOrSubtractWidenedBlock(final char[][] left, final char[][] right, final boolean subtract, final int[][] result, final int fromRow,
+            final int toRow, final int fromCol, final int toCol) {
+        if (subtract) {
+            for (int i = fromRow; i < toRow; i++) {
+                final char[] row = left[i];
+                final char[] otherRow = right[i];
+                final int[] resultRow = result[i];
 
-            if (subtract) {
                 for (int j = fromCol; j < toCol; j++) {
                     resultRow[j] = row[j] - otherRow[j];
                 }
-            } else {
+            }
+        } else {
+            for (int i = fromRow; i < toRow; i++) {
+                final char[] row = left[i];
+                final char[] otherRow = right[i];
+                final int[] resultRow = result[i];
+
                 for (int j = fromCol; j < toCol; j++) {
                     resultRow[j] = row[j] + otherRow[j];
                 }
@@ -3539,29 +3622,102 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * @see #addExact(CharMatrix)
      */
     public CharMatrix subtractExact(final CharMatrix other) throws IllegalArgumentException, ArithmeticException {
-        checkSameShape(other, "subtract");
-
         return addOrSubtractExact(other, true);
     }
 
     /** Applies the same checked arithmetic to an entire matrix or to disjoint blocks of a parallel result. */
     private CharMatrix addOrSubtractExact(final CharMatrix other, final boolean subtract) {
+        checkSameShape(other, subtract ? "subtract" : "add");
+
         if (isEmpty() || (subtract && this == other)) {
             return newBlankResult(rowCount, columnCount);
         }
 
-        // Allocate rows only as their blocks start. The parallel scheduler also limits the number
-        // of rows in flight, so an early overflow can be reported without allocating the whole result.
-        final char[][] result = new char[rowCount][];
+        final char[][] left = a;
+        final char[][] right = other.a;
+        final int cols = columnCount;
 
         if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-            Matrices.matrixMultiplyExactInParallel(rowCount, columnCount, Character.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol,
-                    toCol) -> addOrSubtractExactBlock(a, other.a, subtract, result, columnCount, fromRow, toRow, fromCol, toCol));
-        } else {
-            addOrSubtractExactBlock(a, other.a, subtract, result, columnCount, 0, rowCount, 0, columnCount);
+            // Allocate rows only as their blocks start and share a failure flag so an overflow or OOM
+            // immediately cancels sibling workers before they compute or allocate more rows.
+            final char[][] result = new char[rowCount][];
+            final AtomicBoolean failed = new AtomicBoolean();
+            final BooleanSupplier cancelled = failed::get;
+            Matrices.matrixMultiplyExactInParallel(rowCount, cols, Character.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol, toCol) -> {
+                try {
+                    addOrSubtractExactBlock(left, right, subtract, result, cols, fromRow, toRow, fromCol, toCol, failed, cancelled);
+                } catch (final Throwable t) {
+                    failed.set(true);
+                    throw t;
+                }
+            });
+            return wrapResult(result, cols);
         }
 
-        return wrapResult(result, columnCount);
+        // Validate cell (0, 0) before allocating the outer table and first row so immediate overflow
+        // on a large matrix does not allocate throwaway storage first.
+        final char firstCell = subtract ? subtractExactCell(left[0][0], right[0][0]) : addExactCell(left[0][0], right[0][0]);
+        final char[][] result = new char[rowCount][];
+        final char[] firstRow = new char[cols];
+        firstRow[0] = firstCell;
+
+        if (subtract) {
+            final char[] row0 = left[0];
+            final char[] otherRow0 = right[0];
+            for (int j = 1; j < cols; j++) {
+                firstRow[j] = subtractExactCell(row0[j], otherRow0[j]);
+            }
+            result[0] = firstRow;
+
+            for (int i = 1; i < rowCount; i++) {
+                final char[] row = left[i];
+                final char[] otherRow = right[i];
+                final char first = subtractExactCell(row[0], otherRow[0]);
+                final char[] dstRow = new char[cols];
+                dstRow[0] = first;
+                for (int j = 1; j < cols; j++) {
+                    dstRow[j] = subtractExactCell(row[j], otherRow[j]);
+                }
+                result[i] = dstRow;
+            }
+        } else {
+            final char[] row0 = left[0];
+            final char[] otherRow0 = right[0];
+            for (int j = 1; j < cols; j++) {
+                firstRow[j] = addExactCell(row0[j], otherRow0[j]);
+            }
+            result[0] = firstRow;
+
+            for (int i = 1; i < rowCount; i++) {
+                final char[] row = left[i];
+                final char[] otherRow = right[i];
+                final char first = addExactCell(row[0], otherRow[0]);
+                final char[] dstRow = new char[cols];
+                dstRow[0] = first;
+                for (int j = 1; j < cols; j++) {
+                    dstRow[j] = addExactCell(row[j], otherRow[j]);
+                }
+                result[i] = dstRow;
+            }
+        }
+
+        return wrapResult(result, cols);
+    }
+
+    private static char addExactCell(final char x, final char y) throws ArithmeticException {
+        final int sum = x + y;
+        if ((sum & ~0xFFFF) != 0) {
+            throw new ArithmeticException("char overflow: " + (int) x + " + " + (int) y + " = " + sum);
+        }
+        return (char) sum;
+    }
+
+    private static char subtractExactCell(final char x, final char y) throws ArithmeticException {
+        final int diff = x - y;
+        if (diff < 0) {
+            throw new ArithmeticException("char underflow: " + (int) x + " - " + (int) y + " = " + diff);
+        }
+        return (char) diff;
     }
 
     /**
@@ -3615,42 +3771,104 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             return newBlankResult(rowCount, newColumnCount);
         }
 
+        final char[][] leftArray = a;
         final char[][] otherArray = other.a;
         final char[][] result = newRows(rowCount, newColumnCount);
 
         // With one inner column a zero left value skips an entire result row.
-        final boolean inParallel = columnCount == 1 ? Matrices.shouldRunOuterProductInParallel(this, newColumnCount, i -> a[i][0] != 0)
+        final boolean inParallel = columnCount == 1 ? Matrices.shouldRunOuterProductInParallel(this, newColumnCount, i -> leftArray[i][0] != 0)
                 : Matrices.shouldRunMatrixMultiplyInParallel(this, newColumnCount);
 
         if (inParallel) {
             final int commonCount = columnCount;
 
             Matrices.matrixMultiplyInParallel(rowCount, newColumnCount, Character.BYTES, (fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex) -> {
-                multiplyBlock(otherArray, result, fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex, commonCount);
+                multiplyBlock(leftArray, otherArray, result, fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex, commonCount);
             });
         } else {
-            multiplyBlock(otherArray, result, 0, rowCount, 0, newColumnCount, columnCount);
+            multiplyBlock(leftArray, otherArray, result, 0, rowCount, 0, newColumnCount, columnCount);
         }
 
         return wrapResult(result, newColumnCount);
     }
 
     /**
-     * Multiplies a rectangular block of result cells for {@link #matrixMultiply(CharMatrix)}, strip-mining {@code j}
-     * in {@link #MATRIX_MULTIPLY_CHAR_TILE_J}-column strips when wide so active {@code resultRow} slices stay L1-resident.
+     * Multiplies a rectangular block of result cells for {@link #matrixMultiply(CharMatrix)}, using direct stores for
+     * outer products ({@code innerCount == 1}), chunk-packed dot products for matrix-vector blocks, and
+     * {@link #MATRIX_MULTIPLY_CHAR_TILE_J}-column strip-mining for wide blocks so active {@code char[]} slices stay L1-resident.
      */
-    private void multiplyBlock(final char[][] right, final char[][] result, final int fromRow, final int toRow, final int fromCol, final int toCol,
-            final int innerCount) {
+    private static void multiplyBlock(final char[][] left, final char[][] right, final char[][] result, final int fromRow, final int toRow, final int fromCol,
+            final int toCol, final int innerCount) {
         // The non-exact product keeps the low 16 bits after each multiply-add, including when the int product wraps.
-        if (innerCount > 1 && toCol - fromCol > MATRIX_MULTIPLY_CHAR_TILE_J) {
+        if (innerCount == 1) {
+            final char[] otherRow = right[0];
+
             for (int i = fromRow; i < toRow; i++) {
-                final char[] row = a[i];
+                final char aik = left[i][0];
+
+                if (aik == 0) {
+                    continue;
+                }
+
+                final char[] resultRow = result[i];
+
+                for (int j = fromCol; j < toCol; j++) {
+                    resultRow[j] = (char) (aik * otherRow[j]);
+                }
+            }
+            return;
+        }
+
+        if (toCol - fromCol == 1 && toRow - fromRow > 1) {
+            // Pack the single right-hand column in bounded L1-sized chunks so each left row dot product
+            // scans two contiguous arrays instead of chasing right[k] pointers per row.
+            final int packSize = Math.min(innerCount, MATRIX_VECTOR_PACK_CHUNK);
+            final char[] rhs = new char[packSize];
+
+            for (int k0 = 0; k0 < innerCount;) {
+                final int kEnd = Matrices.nextChunkEnd(k0, innerCount, packSize);
+                final int len = kEnd - k0;
+
+                for (int p = 0; p < len; p++) {
+                    rhs[p] = right[k0 + p][fromCol];
+                }
+
+                for (int i = fromRow; i < toRow; i++) {
+                    final char[] row = left[i];
+                    int sum = k0 == 0 ? 0 : result[i][fromCol];
+
+                    for (int p = 0; p < len; p++) {
+                        sum += row[k0 + p] * rhs[p];
+                    }
+
+                    result[i][fromCol] = (char) sum;
+                }
+
+                // Advance to kEnd (never past innerCount) to avoid int wrap near Integer.MAX_VALUE.
+                k0 = kEnd;
+            }
+            return;
+        }
+
+        if (toCol - fromCol > MATRIX_MULTIPLY_CHAR_TILE_J) {
+            for (int i = fromRow; i < toRow; i++) {
+                final char[] row = left[i];
+                int firstNonZero = 0;
+
+                while (firstNonZero < innerCount && row[firstNonZero] == 0) {
+                    firstNonZero++;
+                }
+
+                if (firstNonZero == innerCount) {
+                    continue;
+                }
+
                 final char[] resultRow = result[i];
 
                 for (int j0 = fromCol; j0 < toCol;) {
                     final int jEnd = toCol - j0 > MATRIX_MULTIPLY_CHAR_TILE_J ? j0 + MATRIX_MULTIPLY_CHAR_TILE_J : toCol;
 
-                    for (int k = 0; k < innerCount; k++) {
+                    for (int k = firstNonZero; k < innerCount; k++) {
                         final char aik = row[k];
 
                         if (aik == 0) {
@@ -3669,7 +3887,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             }
         } else {
             for (int i = fromRow; i < toRow; i++) {
-                final char[] row = a[i];
+                final char[] row = left[i];
                 final char[] resultRow = result[i];
 
                 for (int k = 0; k < innerCount; k++) {
@@ -3720,40 +3938,99 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         }
 
         final long[][] result = LongMatrix.newRows(rowCount, resultColumnCount);
-
+        final char[][] leftArray = a;
         final char[][] otherArray = other.a;
 
-        final boolean inParallel = columnCount == 1 ? Matrices.shouldRunOuterProductInParallel(this, resultColumnCount, i -> a[i][0] != 0)
+        final boolean inParallel = columnCount == 1 ? Matrices.shouldRunOuterProductInParallel(this, resultColumnCount, i -> leftArray[i][0] != 0)
                 : Matrices.shouldRunMatrixMultiplyInParallel(this, resultColumnCount);
 
         if (inParallel) {
             final int innerCount = columnCount;
 
             Matrices.matrixMultiplyInParallel(rowCount, resultColumnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                multiplyWidenedBlock(otherArray, result, fromRow, toRow, fromCol, toCol, innerCount);
+                multiplyWidenedBlock(leftArray, otherArray, result, fromRow, toRow, fromCol, toCol, innerCount);
             });
         } else {
-            multiplyWidenedBlock(otherArray, result, 0, rowCount, 0, resultColumnCount, columnCount);
+            multiplyWidenedBlock(leftArray, otherArray, result, 0, rowCount, 0, resultColumnCount, columnCount);
         }
 
         return LongMatrix.wrapResult(result, resultColumnCount);
     }
 
     /**
-     * Multiplies a rectangular block of result cells for {@link #matrixMultiplyWidened(CharMatrix)}, strip-mining {@code j}
-     * in {@link #MATRIX_MULTIPLY_WIDENED_TILE_J}-column strips when wide so active {@code long[]} slices stay L1-resident.
+     * Multiplies a rectangular block of result cells for {@link #matrixMultiplyWidened(CharMatrix)}, using direct stores
+     * for outer products, chunk-packed dot products for matrix-vector blocks, and {@link #MATRIX_MULTIPLY_WIDENED_TILE_J}-column
+     * strip-mining for wide blocks so active {@code long[]} slices stay L1-resident.
      */
-    private void multiplyWidenedBlock(final char[][] right, final long[][] result, final int fromRow, final int toRow, final int fromCol, final int toCol,
-            final int innerCount) {
-        if (innerCount > 1 && toCol - fromCol > MATRIX_MULTIPLY_WIDENED_TILE_J) {
+    private static void multiplyWidenedBlock(final char[][] left, final char[][] right, final long[][] result, final int fromRow, final int toRow,
+            final int fromCol, final int toCol, final int innerCount) {
+        if (innerCount == 1) {
+            final char[] otherRow = right[0];
+
             for (int i = fromRow; i < toRow; i++) {
-                final char[] leftRow = a[i];
+                final long aik = left[i][0];
+
+                if (aik == 0L) {
+                    continue;
+                }
+
+                final long[] resultRow = result[i];
+
+                for (int j = fromCol; j < toCol; j++) {
+                    resultRow[j] = aik * otherRow[j];
+                }
+            }
+            return;
+        }
+
+        if (toCol - fromCol == 1 && toRow - fromRow > 1) {
+            final int packSize = Math.min(innerCount, MATRIX_VECTOR_PACK_CHUNK);
+            final char[] rhs = new char[packSize];
+
+            for (int k0 = 0; k0 < innerCount;) {
+                final int kEnd = Matrices.nextChunkEnd(k0, innerCount, packSize);
+                final int len = kEnd - k0;
+
+                for (int p = 0; p < len; p++) {
+                    rhs[p] = right[k0 + p][fromCol];
+                }
+
+                for (int i = fromRow; i < toRow; i++) {
+                    final char[] leftRow = left[i];
+                    long sum = k0 == 0 ? 0L : result[i][fromCol];
+
+                    for (int p = 0; p < len; p++) {
+                        sum += ((long) leftRow[k0 + p]) * rhs[p];
+                    }
+
+                    result[i][fromCol] = sum;
+                }
+
+                // Advance to kEnd (never past innerCount) to avoid int wrap near Integer.MAX_VALUE.
+                k0 = kEnd;
+            }
+            return;
+        }
+
+        if (toCol - fromCol > MATRIX_MULTIPLY_WIDENED_TILE_J) {
+            for (int i = fromRow; i < toRow; i++) {
+                final char[] leftRow = left[i];
+                int firstNonZero = 0;
+
+                while (firstNonZero < innerCount && leftRow[firstNonZero] == 0) {
+                    firstNonZero++;
+                }
+
+                if (firstNonZero == innerCount) {
+                    continue;
+                }
+
                 final long[] resultRow = result[i];
 
                 for (int j0 = fromCol; j0 < toCol;) {
                     final int jEnd = toCol - j0 > MATRIX_MULTIPLY_WIDENED_TILE_J ? j0 + MATRIX_MULTIPLY_WIDENED_TILE_J : toCol;
 
-                    for (int k = 0; k < innerCount; k++) {
+                    for (int k = firstNonZero; k < innerCount; k++) {
                         final long aik = leftRow[k];
 
                         if (aik == 0L) {
@@ -3772,7 +4049,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             }
         } else {
             for (int i = fromRow; i < toRow; i++) {
-                final char[] leftRow = a[i];
+                final char[] leftRow = left[i];
                 final long[] resultRow = result[i];
 
                 for (int k = 0; k < innerCount; k++) {
@@ -3836,52 +4113,77 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             return matrixMultiply(other);
         }
 
+        final char[][] leftArray = a;
         final char[][] otherArray = other.a;
         final int innerCount = columnCount;
+
+        if (rowCount == 1 && resultColumnCount == 1) {
+            final char[] leftRow = leftArray[0];
+            long sum = 0L;
+
+            for (int k = 0; k < innerCount; k++) {
+                sum += ((long) leftRow[k]) * otherArray[k][0];
+            }
+
+            if ((sum & ~0xFFFFL) != 0L) {
+                throw new ArithmeticException("char overflow: " + sum);
+            }
+
+            return wrapResult(new char[][] { { (char) sum } }, 1);
+        }
 
         final boolean inParallel = Matrices.shouldRunMatrixMultiplyInParallel(this, resultColumnCount);
 
         if (inParallel || resultColumnCount > Matrices.MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH) {
             // Each worker reuses a bounded accumulator and delays result allocation until a chunk fits.
             final char[][] result = new char[rowCount][];
-            final java.util.concurrent.atomic.AtomicBoolean failed = new java.util.concurrent.atomic.AtomicBoolean();
+            final AtomicBoolean failed = new AtomicBoolean();
 
             Matrices.matrixMultiplyExactInBands(inParallel, rowCount, resultColumnCount, Character.BYTES, long[]::new,
                     (accChunk, fromRow, toRow, fromCol, toCol) -> {
-                        for (int i = fromRow; i < toRow && !failed.get(); i++) {
-                            multiplyExactRowBand(a[i], otherArray, accChunk, innerCount, result, i, resultColumnCount, fromCol, toCol, failed);
+                        try {
+                            for (int i = fromRow; i < toRow && !failed.get(); i++) {
+                                multiplyExactRowBand(leftArray[i], otherArray, accChunk, innerCount, result, i, resultColumnCount, fromCol, toCol, failed);
+                            }
+                        } catch (final Throwable t) {
+                            failed.set(true);
+                            throw t;
                         }
                     });
 
             return wrapResult(result, resultColumnCount);
         }
 
+        if (resultColumnCount == 1) {
+            return multiplyExactVectorSequential(leftArray, otherArray, rowCount, innerCount);
+        }
+
         // Allocate rows lazily and reuse one long[] accumulator row so early overflow uses O(rowCount + resultColumnCount) memory.
         final char[][] result = new char[rowCount][];
         final long[] accRow = new long[resultColumnCount];
+        boolean accDirty = false;
 
         for (int i = 0; i < rowCount; i++) {
-            if (i > 0) {
+            final char[] leftRow = leftArray[i];
+            int firstNonZero = 0;
+
+            while (firstNonZero < innerCount && leftRow[firstNonZero] == 0) {
+                firstNonZero++;
+            }
+
+            if (firstNonZero == innerCount) {
+                result[i] = new char[resultColumnCount];
+                continue;
+            }
+
+            if (accDirty) {
                 java.util.Arrays.fill(accRow, 0L);
             }
 
-            final char[] leftRow = a[i];
-
-            for (int k = 0; k < innerCount; k++) {
-                final long aik = leftRow[k];
-
-                if (aik == 0L) {
-                    continue;
-                }
-
-                final char[] otherRow = otherArray[k];
-
-                for (int j = 0; j < resultColumnCount; j++) {
-                    accRow[j] += aik * otherRow[j];
-                }
-            }
-
-            final char[] dstRow = new char[resultColumnCount];
+            // Keep the inner multiply-add loop in a dedicated static helper so HotSpot C2 compiles it cleanly
+            // without OSR/inlining interference from the outer row-allocation loop.
+            accumulateExactRow(leftRow, otherArray, accRow, innerCount, resultColumnCount, firstNonZero);
+            accDirty = true;
 
             for (int j = 0; j < resultColumnCount; j++) {
                 final long sum = accRow[j];
@@ -3889,14 +4191,91 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
                 if ((sum & ~0xFFFFL) != 0L) {
                     throw new ArithmeticException("char overflow: " + sum);
                 }
+            }
 
-                dstRow[j] = (char) sum;
+            final char[] dstRow = new char[resultColumnCount];
+
+            for (int j = 0; j < resultColumnCount; j++) {
+                dstRow[j] = (char) accRow[j];
             }
 
             result[i] = dstRow;
         }
 
         return wrapResult(result, resultColumnCount);
+    }
+
+    /** Accumulates one non-zero left row into {@code accRow} starting at {@code firstNonZero}. */
+    private static void accumulateExactRow(final char[] leftRow, final char[][] rightRows, final long[] accRow, final int innerCount,
+            final int resultColumnCount, final int firstNonZero) {
+        for (int k = firstNonZero; k < innerCount; k++) {
+            final long aik = leftRow[k];
+
+            if (aik == 0L) {
+                continue;
+            }
+
+            final char[] otherRow = rightRows[k];
+
+            for (int j = 0; j < resultColumnCount; j++) {
+                accRow[j] += aik * otherRow[j];
+            }
+        }
+    }
+
+    /** Sequential exact matrix-vector multiply packing {@code right[*][0]} in bounded chunks when {@code innerCount} fits. */
+    private static CharMatrix multiplyExactVectorSequential(final char[][] left, final char[][] right, final int rowCount, final int innerCount)
+            throws ArithmeticException {
+        if (innerCount <= MATRIX_VECTOR_PACK_CHUNK) {
+            final char[] rhs = new char[innerCount];
+            for (int k = 0; k < innerCount; k++) {
+                rhs[k] = right[k][0];
+            }
+
+            // Validate row 0 before allocating the outer table so an immediate overflow avoids throwaway allocation.
+            long firstSum = 0L;
+            final char[] row0 = left[0];
+            for (int k = 0; k < innerCount; k++) {
+                firstSum += ((long) row0[k]) * rhs[k];
+            }
+            if ((firstSum & ~0xFFFFL) != 0L) {
+                throw new ArithmeticException("char overflow: " + firstSum);
+            }
+
+            final char[][] result = new char[rowCount][];
+            result[0] = new char[] { (char) firstSum };
+
+            for (int i = 1; i < rowCount; i++) {
+                final char[] leftRow = left[i];
+                long sum = 0L;
+                for (int k = 0; k < innerCount; k++) {
+                    sum += ((long) leftRow[k]) * rhs[k];
+                }
+                if ((sum & ~0xFFFFL) != 0L) {
+                    throw new ArithmeticException("char overflow: " + sum);
+                }
+                result[i] = new char[] { (char) sum };
+            }
+
+            return wrapResult(result, 1);
+        }
+
+        final char[][] result = new char[rowCount][];
+        for (int i = 0; i < rowCount; i++) {
+            final char[] leftRow = left[i];
+            long sum = 0L;
+            for (int k = 0; k < innerCount; k++) {
+                final long aik = leftRow[k];
+                if (aik != 0L) {
+                    sum += aik * right[k][0];
+                }
+            }
+            if ((sum & ~0xFFFFL) != 0L) {
+                throw new ArithmeticException("char overflow: " + sum);
+            }
+            result[i] = new char[] { (char) sum };
+        }
+        return wrapResult(result, 1);
     }
 
     /**
@@ -3918,8 +4297,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * @throws ArithmeticException if a cell does not fit in a {@code char}
      */
     private static void multiplyExactRowBand(final char[] leftRow, final char[][] rightRows, final long[] accChunk, final int innerCount, final char[][] result,
-            final int rowIndex, final int resultColumnCount, final int fromColumnIndex, final int toColumnIndex,
-            final java.util.concurrent.atomic.AtomicBoolean failed) throws ArithmeticException {
+            final int rowIndex, final int resultColumnCount, final int fromColumnIndex, final int toColumnIndex, final AtomicBoolean failed)
+            throws ArithmeticException {
         char[] dstRow = null;
 
         int firstNonZero = 0;
@@ -3995,34 +4374,82 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * @param toRowIndex the last row, exclusive
      * @param fromColumnIndex the first column, inclusive
      * @param toColumnIndex the last column, exclusive
+     * @param failed shared cancellation flag set when any worker fails
      * @throws ArithmeticException if a sum or difference does not fit in a {@code char}
      */
-    private static void addOrSubtractExactBlock(final char[][] left, final char[][] right, final boolean subtract, final char[][] result, final int columnCount,
-            final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex) throws ArithmeticException {
-        for (int i = fromRowIndex; i < toRowIndex; i++) {
-            final char[] row = left[i];
-            final char[] otherRow = right[i];
-            final char[] dstRow = ResultRows.acquire(result, i, columnCount, fromColumnIndex, toColumnIndex, null, char[]::new);
+    static void addOrSubtractExactBlock(final char[][] left, final char[][] right, final boolean subtract, final char[][] result, final int columnCount,
+            final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex, final AtomicBoolean failed)
+            throws ArithmeticException {
+        addOrSubtractExactBlock(left, right, subtract, result, columnCount, fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex, failed, failed::get);
+    }
 
-            if (subtract) {
-                for (int j = fromColumnIndex; j < toColumnIndex; j++) {
-                    final int diff = row[j] - otherRow[j];
+    /**
+     * Computes rows {@code [fromRowIndex, toRowIndex)} and columns {@code [fromColumnIndex, toColumnIndex)}
+     * for {@link #addExact(CharMatrix)} or {@link #subtractExact(CharMatrix)}, polling {@code cancelled}
+     * before each row and between chunks.
+     *
+     * @param left the left-hand rows
+     * @param right the right-hand rows
+     * @param subtract whether to compute {@code left - right} rather than {@code left + right}
+     * @param result the result rows, {@code null} until allocated
+     * @param columnCount the number of columns
+     * @param fromRowIndex the first row, inclusive
+     * @param toRowIndex the last row, exclusive
+     * @param fromColumnIndex the first column, inclusive
+     * @param toColumnIndex the last column, exclusive
+     * @param failed shared cancellation flag passed to {@link ResultRows}
+     * @param cancelled supplier polled before each row and between chunks to stop early on cancellation
+     * @throws ArithmeticException if a sum or difference does not fit in a {@code char}
+     */
+    static void addOrSubtractExactBlock(final char[][] left, final char[][] right, final boolean subtract, final char[][] result, final int columnCount,
+            final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex, final AtomicBoolean failed,
+            final BooleanSupplier cancelled) throws ArithmeticException {
+        final int cancelChunk = 16384;
 
-                    if (diff < 0) {
-                        throw new ArithmeticException("char underflow: " + (int) row[j] + " - " + (int) otherRow[j] + " = " + diff);
-                    }
-
-                    dstRow[j] = (char) diff;
+        if (subtract) {
+            for (int i = fromRowIndex; i < toRowIndex && !cancelled.getAsBoolean(); i++) {
+                final char[] row = left[i];
+                final char[] otherRow = right[i];
+                final char first = subtractExactCell(row[fromColumnIndex], otherRow[fromColumnIndex]);
+                final char[] dstRow = ResultRows.acquire(result, i, columnCount, fromColumnIndex, toColumnIndex, failed, char[]::new);
+                if (dstRow == null) {
+                    return;
                 }
-            } else {
-                for (int j = fromColumnIndex; j < toColumnIndex; j++) {
-                    final int sum = row[j] + otherRow[j];
+                dstRow[fromColumnIndex] = first;
 
-                    if ((sum & ~0xFFFF) != 0) {
-                        throw new ArithmeticException("char overflow: " + (int) row[j] + " + " + (int) otherRow[j] + " = " + sum);
+                // Compute jEnd via subtraction and advance j0 = jEnd to avoid int wrap near Integer.MAX_VALUE.
+                for (int j0 = fromColumnIndex + 1; j0 < toColumnIndex;) {
+                    if (j0 > fromColumnIndex + 1 && cancelled.getAsBoolean()) {
+                        return;
                     }
+                    final int jEnd = Matrices.nextChunkEnd(j0, toColumnIndex, cancelChunk);
+                    for (int j = j0; j < jEnd; j++) {
+                        dstRow[j] = subtractExactCell(row[j], otherRow[j]);
+                    }
+                    j0 = jEnd;
+                }
+            }
+        } else {
+            for (int i = fromRowIndex; i < toRowIndex && !cancelled.getAsBoolean(); i++) {
+                final char[] row = left[i];
+                final char[] otherRow = right[i];
+                final char first = addExactCell(row[fromColumnIndex], otherRow[fromColumnIndex]);
+                final char[] dstRow = ResultRows.acquire(result, i, columnCount, fromColumnIndex, toColumnIndex, failed, char[]::new);
+                if (dstRow == null) {
+                    return;
+                }
+                dstRow[fromColumnIndex] = first;
 
-                    dstRow[j] = (char) sum;
+                // Compute jEnd via subtraction and advance j0 = jEnd to avoid int wrap near Integer.MAX_VALUE.
+                for (int j0 = fromColumnIndex + 1; j0 < toColumnIndex;) {
+                    if (j0 > fromColumnIndex + 1 && cancelled.getAsBoolean()) {
+                        return;
+                    }
+                    final int jEnd = Matrices.nextChunkEnd(j0, toColumnIndex, cancelChunk);
+                    for (int j = j0; j < jEnd; j++) {
+                        dstRow[j] = addExactCell(row[j], otherRow[j]);
+                    }
+                    j0 = jEnd;
                 }
             }
         }
@@ -4358,40 +4785,58 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         checkZipShape(other);
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        if (rowCount == 0 && columnCount == 0) {
-            return EMPTY_CHAR_MATRIX;
+        if (isEmpty()) {
+            return newBlankResult(rowCount, columnCount);
         }
 
+        final char[][] rows = a;
         final char[][] otherData = other.a;
-        final char[][] result = new char[rowCount][];
+        final int cols = columnCount;
 
-        if (!isEmpty() && Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachCallbackBlock(rowCount, columnCount, Character.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+        if (Matrices.shouldRunInParallel(this)) {
+            final char[][] result = new char[rowCount][];
+            Matrices.forEachCallbackBlock(rowCount, cols, Character.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
-                    final char[] row = a[i];
+                    final char[] row = rows[i];
                     final char[] otherRow = otherData[i];
-                    final char[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, char[]::new);
+                    final char first = zipFunction.applyAsChar(row[fromCol], otherRow[fromCol]);
+                    final char[] resultRow = ResultRows.acquire(result, i, cols, fromCol, toCol, char[]::new);
+                    resultRow[fromCol] = first;
 
-                    for (int j = fromCol; j < toCol; j++) {
+                    for (int j = fromCol + 1; j < toCol; j++) {
                         resultRow[j] = zipFunction.applyAsChar(row[j], otherRow[j]);
                     }
                 }
             });
-        } else {
-            for (int i = 0; i < rowCount; i++) {
-                final char[] row = a[i];
-                final char[] otherRow = otherData[i];
-                final char[] resultRow = new char[columnCount];
-
-                for (int j = 0; j < columnCount; j++) {
-                    resultRow[j] = zipFunction.applyAsChar(row[j], otherRow[j]);
-                }
-
-                result[i] = resultRow;
-            }
+            return wrapResult(result, cols);
         }
 
-        return wrapResult(result, columnCount);
+        final char[] firstLeftRow = rows[0];
+        final char[] firstRightRow = otherData[0];
+        final char firstCell = zipFunction.applyAsChar(firstLeftRow[0], firstRightRow[0]);
+        final char[][] result = new char[rowCount][];
+        final char[] firstResultRow = new char[cols];
+        firstResultRow[0] = firstCell;
+        for (int j = 1; j < cols; j++) {
+            firstResultRow[j] = zipFunction.applyAsChar(firstLeftRow[j], firstRightRow[j]);
+        }
+        result[0] = firstResultRow;
+
+        for (int i = 1; i < rowCount; i++) {
+            final char[] row = rows[i];
+            final char[] otherRow = otherData[i];
+            final char first = zipFunction.applyAsChar(row[0], otherRow[0]);
+            final char[] resultRow = new char[cols];
+            resultRow[0] = first;
+
+            for (int j = 1; j < cols; j++) {
+                resultRow[j] = zipFunction.applyAsChar(row[j], otherRow[j]);
+            }
+
+            result[i] = resultRow;
+        }
+
+        return wrapResult(result, cols);
     }
 
     /**
@@ -4442,43 +4887,62 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         checkZipShape(other, third);
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        if (rowCount == 0 && columnCount == 0) {
-            return EMPTY_CHAR_MATRIX;
+        if (isEmpty()) {
+            return newBlankResult(rowCount, columnCount);
         }
 
+        final char[][] rows = a;
         final char[][] otherData = other.a;
         final char[][] thirdData = third.a;
-        final char[][] result = new char[rowCount][];
+        final int cols = columnCount;
 
-        if (!isEmpty() && Matrices.shouldRunInParallel(this)) {
-            Matrices.forEachCallbackBlock(rowCount, columnCount, Character.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+        if (Matrices.shouldRunInParallel(this)) {
+            final char[][] result = new char[rowCount][];
+            Matrices.forEachCallbackBlock(rowCount, cols, Character.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
-                    final char[] row = a[i];
+                    final char[] row = rows[i];
                     final char[] otherRow = otherData[i];
                     final char[] thirdRow = thirdData[i];
-                    final char[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, char[]::new);
+                    final char first = zipFunction.applyAsChar(row[fromCol], otherRow[fromCol], thirdRow[fromCol]);
+                    final char[] resultRow = ResultRows.acquire(result, i, cols, fromCol, toCol, char[]::new);
+                    resultRow[fromCol] = first;
 
-                    for (int j = fromCol; j < toCol; j++) {
+                    for (int j = fromCol + 1; j < toCol; j++) {
                         resultRow[j] = zipFunction.applyAsChar(row[j], otherRow[j], thirdRow[j]);
                     }
                 }
             });
-        } else {
-            for (int i = 0; i < rowCount; i++) {
-                final char[] row = a[i];
-                final char[] otherRow = otherData[i];
-                final char[] thirdRow = thirdData[i];
-                final char[] resultRow = new char[columnCount];
-
-                for (int j = 0; j < columnCount; j++) {
-                    resultRow[j] = zipFunction.applyAsChar(row[j], otherRow[j], thirdRow[j]);
-                }
-
-                result[i] = resultRow;
-            }
+            return wrapResult(result, cols);
         }
 
-        return wrapResult(result, columnCount);
+        final char[] firstLeftRow = rows[0];
+        final char[] firstRightRow = otherData[0];
+        final char[] firstThirdRow = thirdData[0];
+        final char firstCell = zipFunction.applyAsChar(firstLeftRow[0], firstRightRow[0], firstThirdRow[0]);
+        final char[][] result = new char[rowCount][];
+        final char[] firstResultRow = new char[cols];
+        firstResultRow[0] = firstCell;
+        for (int j = 1; j < cols; j++) {
+            firstResultRow[j] = zipFunction.applyAsChar(firstLeftRow[j], firstRightRow[j], firstThirdRow[j]);
+        }
+        result[0] = firstResultRow;
+
+        for (int i = 1; i < rowCount; i++) {
+            final char[] row = rows[i];
+            final char[] otherRow = otherData[i];
+            final char[] thirdRow = thirdData[i];
+            final char first = zipFunction.applyAsChar(row[0], otherRow[0], thirdRow[0]);
+            final char[] resultRow = new char[cols];
+            resultRow[0] = first;
+
+            for (int j = 1; j < cols; j++) {
+                resultRow[j] = zipFunction.applyAsChar(row[j], otherRow[j], thirdRow[j]);
+            }
+
+            result[i] = resultRow;
+        }
+
+        return wrapResult(result, cols);
     }
 
     /**
@@ -4964,20 +5428,20 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
                 if (rowCount == 1) {
                     System.arraycopy(localRows[0], col, c, k, fullCols);
                 } else if (shouldTileTranspose(rowCount, fullCols)) {
-                    // Strip-mine columns outer and rows inner in 32x32 tiles so source row slices and the 32
-                    // active write cache lines in c stay L1-resident across wide or tall matrices.
+                    // Strip-mine columns outer and rows inner in 32x32 tiles with cc outer / row inner
+                    // inside each tile so writes to c are contiguous (stride 1, avoiding 4K L1D set-conflict
+                    // thrashing on power-of-2 rowCounts) while the 32 active source row slices stay L1-resident.
                     for (int col0 = col; col0 < toColumnIndex;) {
                         final int colEnd = toColumnIndex - col0 > TRANSPOSE_TILE_SIZE ? col0 + TRANSPOSE_TILE_SIZE : toColumnIndex;
 
                         for (int row0 = 0; row0 < rowCount;) {
                             final int rowEnd = rowCount - row0 > TRANSPOSE_TILE_SIZE ? row0 + TRANSPOSE_TILE_SIZE : rowCount;
 
-                            for (int row = row0; row < rowEnd; row++) {
-                                final char[] srcRow = localRows[row];
-                                int dest = k + row;
+                            for (int cc = col0; cc < colEnd; cc++) {
+                                int dest = k + (cc - col0) * rowCount + row0;
 
-                                for (int cc = col0; cc < colEnd; cc++, dest += rowCount) {
-                                    c[dest] = srcRow[cc];
+                                for (int row = row0; row < rowEnd; row++) {
+                                    c[dest++] = localRows[row][cc];
                                 }
                             }
 
@@ -5190,7 +5654,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * @return the length of {@code row}, or {@code 0} if {@code row} is {@code null}
      */
     @Override
-    protected int length(final char[] row) {
+    int length(final char[] row) {
         return row == null ? 0 : row.length;
     }
 
@@ -5335,76 +5799,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Appends a quoted, escaped character to the supplied output.
-     *
-     * @param output the non-null destination
-     * @param value the non-null {@link Character} to append
-     * @throws IllegalArgumentException if {@code output} or {@code value} is {@code null}
-     * @throws ClassCastException if {@code value} is not a {@code Character}
-     * @throws RuntimeException if {@code output} rejects an append operation
-     * @throws IOException if {@code output} fails while appending the escaped character
-     */
-    @Override
-    protected void appendElementForOutput(final Appendable output, final Object value)
-            throws IllegalArgumentException, ClassCastException, RuntimeException, IOException {
-        N.checkArgNotNull(output, cs.output);
-        N.checkArgNotNull(value, cs.value);
-
-        appendEscapedCharUnchecked(output, (Character) value);
-    }
-
-    /**
-     * Appends one escaped, single-quoted character literal to an already-validated destination.
-     *
-     * @param output the non-null destination
-     * @param value the character to append
-     * @throws IOException if {@code output} fails while appending
-     */
-    static void appendEscapedCharUnchecked(final Appendable output, final char value) throws IOException {
-        output.append('\'');
-
-        switch (value) {
-            case '\b':
-                output.append("\\b");
-                break;
-            case '\t':
-                output.append("\\t");
-                break;
-            case '\n':
-                output.append("\\n");
-                break;
-            case '\f':
-                output.append("\\f");
-                break;
-            case '\r':
-                output.append("\\r");
-                break;
-            case '\'':
-                output.append("\\'");
-                break;
-            case '\\':
-                output.append("\\\\");
-                break;
-            default:
-                if (value >= 0x20 && value <= 0x7e) {
-                    output.append(value);
-                } else {
-                    // Render one UTF-16 code unit at a time. In particular, lone surrogates remain
-                    // visible and valid surrogate pairs are never silently interpreted as code points.
-                    output.append('\\').append('u');
-                    output.append(HEX_DIGITS[value >>> 12]);
-                    output.append(HEX_DIGITS[(value >>> 8) & 0xf]);
-                    output.append(HEX_DIGITS[(value >>> 4) & 0xf]);
-                    output.append(HEX_DIGITS[value & 0xf]);
-                }
-        }
-
-        output.append('\'');
-    }
-
-    /**
      * Appends one escaped, single-quoted character literal directly to a {@link StringBuilder},
-     * avoiding interface dispatch and checked {@link IOException} handling in hot loops.
+     * avoiding interface dispatch and checked I/O exception handling in hot loops.
      *
      * @param sb the non-null destination builder
      * @param value the character to append

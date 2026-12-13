@@ -148,14 +148,22 @@ class MatricesCombinationContractTest extends MatrixTestSupport {
 
     private static <T> List<T> nullOnSecondTraversal(final T matrix) {
         return new ArrayList<>(List.of(matrix)) {
-            private int traversals;
+            private int accesses;
 
             @Override
             public Iterator<T> iterator() {
-                if (++traversals == 2) {
+                if (++accesses == 2) {
                     set(0, null);
                 }
                 return super.iterator();
+            }
+
+            @Override
+            public <A> A[] toArray(final A[] a) {
+                if (++accesses == 2) {
+                    set(0, null);
+                }
+                return super.toArray(a);
             }
         };
     }

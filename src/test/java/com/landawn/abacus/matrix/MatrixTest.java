@@ -8167,7 +8167,7 @@ class MatrixTest extends MatrixTestSupport {
         public void testExactStorageValidationKeepsMessagesAndValidationOrder() {
             final IllegalArgumentException outerFailure = assertThrows(IllegalArgumentException.class,
                     () -> Matrix.wrap(Number.class, new Integer[][] { { 1 } }));
-            assertEquals("Matrix outer array must have exact element type java.lang.Number but has java.lang.Integer. "
+            assertEquals("Matrix outer array must have element type java.lang.Number or a supertype, but has java.lang.Integer. "
                     + "Use copyOf(Class, Object[][]) to widen covariant input", outerFailure.getMessage());
 
             final Number[][] covariantRows = { new Integer[] { 1 }, null };

@@ -6776,28 +6776,16 @@ class CharMatrixTest extends MatrixTestSupport {
     class AppendElementForOutputTests {
 
         @Test
-        public void testCharacterOutputChecksDestinationThenRequiredCharacterWithoutWriting() {
-            final CharMatrix matrix = CharMatrix.empty();
-            final String nullOutputMessage = assertThrows(IllegalArgumentException.class, () -> matrix.appendElementForOutput(null, 'a')).getMessage();
-            assertEquals(nullOutputMessage, assertThrows(IllegalArgumentException.class, () -> matrix.appendElementForOutput(null, null)).getMessage());
-            assertEquals(nullOutputMessage, assertThrows(IllegalArgumentException.class, () -> matrix.appendElementForOutput(null, "wrong type")).getMessage());
+        public void testAppendToValidatesDestinationAndWrapsIOException() {
+            final CharMatrix matrix = CharMatrix.wrap(new char[][] { { 'a', '\n' } });
+            assertThrows(IllegalArgumentException.class, () -> matrix.appendTo(null));
 
-            final StringBuilder output = new StringBuilder("untouched");
-            assertThrows(IllegalArgumentException.class, () -> matrix.appendElementForOutput(output, null));
-            assertThrows(ClassCastException.class, () -> matrix.appendElementForOutput(output, "wrong type"));
-            assertEquals("untouched", output.toString());
-        }
-
-        @Test
-        public void testCharacterRenderingValidatesInputsBeforeConversionAndOutput() {
-            final CharMatrix matrix = CharMatrix.empty();
-            assertThrows(IllegalArgumentException.class, () -> matrix.appendElementForOutput(null, "not a character"));
-            assertThrows(IllegalArgumentException.class, () -> matrix.appendElementForOutput(new StringBuilder(), null));
-            assertThrows(IllegalArgumentException.class, () -> matrix.appendElementForOutput(null, 'a'));
-            assertThrows(ClassCastException.class, () -> matrix.appendElementForOutput(new StringBuilder(), "not a character"));
+            final StringBuilder output = new StringBuilder();
+            matrix.appendTo(output);
+            assertEquals("['a', '\\n']", output.toString());
 
             final IOException failure = new IOException("destination unavailable");
-            final Appendable output = new Appendable() {
+            final Appendable failingOutput = new Appendable() {
                 @Override
                 public Appendable append(final CharSequence value) throws IOException {
                     throw failure;
@@ -6813,7 +6801,8 @@ class CharMatrixTest extends MatrixTestSupport {
                     throw failure;
                 }
             };
-            assertSame(failure, assertThrows(IOException.class, () -> matrix.appendElementForOutput(output, 'a')));
+            final java.io.UncheckedIOException wrapped = assertThrows(java.io.UncheckedIOException.class, () -> matrix.appendTo(failingOutput));
+            assertSame(failure, wrapped.getCause());
         }
     }
 

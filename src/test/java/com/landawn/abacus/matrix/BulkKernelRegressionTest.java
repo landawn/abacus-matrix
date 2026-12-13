@@ -259,32 +259,6 @@ class BulkKernelRegressionTest extends MatrixTestSupport {
         }
     }
 
-    /** The element-by-element rendering appendTo used for every char and object row before the direct loops. */
-    private static void appendElementByElement(final AbstractMatrix<?, ?, ?, ?, ?> matrix, final Appendable output, final Object[][] cells) throws IOException {
-        if (cells.length == 0) {
-            output.append("[]");
-            return;
-        }
-
-        for (int i = 0; i < cells.length; i++) {
-            if (i > 0) {
-                output.append(AbstractMatrix.ARRAY_PRINT_SEPARATOR);
-            }
-
-            output.append('[');
-
-            for (int j = 0; j < cells[i].length; j++) {
-                if (j > 0) {
-                    output.append(", ");
-                }
-
-                matrix.appendElementForOutput(output, cells[i][j]);
-            }
-
-            output.append(']');
-        }
-    }
-
     private static String joined(final List<String> tokens) {
         final StringBuilder sb = new StringBuilder();
         tokens.forEach(token -> sb.append(token, 2, token.length()));
@@ -292,7 +266,7 @@ class BulkKernelRegressionTest extends MatrixTestSupport {
     }
 
     @Test
-    void charAndObjectRowsRenderLikeTheElementByElementPath() throws IOException {
+    void charAndObjectRowsRenderLikeTheElementByElementPath() {
         final char[][] everyCodeUnit = new char[256][256];
 
         for (int c = 0; c <= Character.MAX_VALUE; c++) {
@@ -309,23 +283,19 @@ class BulkKernelRegressionTest extends MatrixTestSupport {
 
         for (final AbstractMatrix<?, ?, ?, ?, ?> matrix : List.<AbstractMatrix<?, ?, ?, ?, ?>> of(smallChars, objects, CharMatrix.empty(),
                 CharMatrix.wrap(new char[2][0]))) {
-            final Object[][] cells = new Object[matrix.rowCount()][matrix.columnCount()];
+            final String expected = matrix.toMultilineString();
 
-            for (int i = 0; i < cells.length; i++) {
-                for (int j = 0; j < cells[i].length; j++) {
-                    cells[i][j] = matrix instanceof CharMatrix cm ? (Object) cm.get(i, j) : objects.get(i, j);
-                }
-            }
+            final StringBuilder sb = new StringBuilder();
+            matrix.appendTo(sb);
+            assertEquals(expected, sb.toString());
 
-            final RecordingAppendable expected = new RecordingAppendable(-1);
-            appendElementByElement(matrix, expected, cells);
+            final RecordingAppendable actual = new RecordingAppendable(-1);
+            matrix.appendTo(actual);
+            assertEquals(expected, joined(actual.tokens));
 
             if (matrix instanceof CharMatrix && matrix.rowCount() > 0) {
                 // Primitive rows reach an Appendable other than a StringBuilder in staged chunks (a single append for a
                 // rendering this small), so the text and the wrapped failure are compared rather than the call sequence.
-                final RecordingAppendable actual = new RecordingAppendable(-1);
-                matrix.appendTo(actual);
-                assertEquals(joined(expected.tokens), joined(actual.tokens));
                 assertEquals(1, actual.tokens.size());
 
                 final UncheckedIOException failure = assertThrows(UncheckedIOException.class, () -> matrix.appendTo(new RecordingAppendable(0)));
@@ -333,16 +303,17 @@ class BulkKernelRegressionTest extends MatrixTestSupport {
                 continue;
             }
 
-            for (int failAfter = -1; failAfter <= expected.tokens.size(); failAfter++) {
-                final RecordingAppendable actual = new RecordingAppendable(failAfter);
+            final List<String> expectedTokens = actual.tokens;
+            for (int failAfter = 0; failAfter <= expectedTokens.size(); failAfter++) {
+                final RecordingAppendable failing = new RecordingAppendable(failAfter);
 
-                if (failAfter < 0 || failAfter >= expected.tokens.size()) {
-                    matrix.appendTo(actual);
-                    assertEquals(expected.tokens, actual.tokens);
+                if (failAfter == expectedTokens.size()) {
+                    matrix.appendTo(failing);
+                    assertEquals(expectedTokens, failing.tokens);
                 } else {
-                    final UncheckedIOException failure = assertThrows(UncheckedIOException.class, () -> matrix.appendTo(actual));
+                    final UncheckedIOException failure = assertThrows(UncheckedIOException.class, () -> matrix.appendTo(failing));
                     assertEquals("append " + failAfter, failure.getCause().getMessage());
-                    assertEquals(expected.tokens.subList(0, failAfter), actual.tokens, "partial output before append " + failAfter);
+                    assertEquals(expectedTokens.subList(0, failAfter), failing.tokens, "partial output before append " + failAfter);
                 }
             }
         }

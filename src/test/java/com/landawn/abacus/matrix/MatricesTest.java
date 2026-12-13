@@ -3416,7 +3416,7 @@ class MatricesTest extends MatrixTestSupport {
             final Matrix<Object> overflowing = Matrix.wrap((Object[][]) new Long[0][0]).resize(0, 1);
             final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
                     () -> Matrices.stackHorizontally(List.of(almostFull, oneMore, overflowing)));
-            assertEquals("Merged column count overflow: 2147483647 + 1 = 2147483648", failure.getMessage());
+            assertEquals("Merged column count overflow: 2147483647 + 1 = 2147483648 exceeds Integer.MAX_VALUE", failure.getMessage());
         }
 
         @Test
@@ -4793,19 +4793,25 @@ class MatricesTest extends MatrixTestSupport {
         public void testZip_ObjectCollectionDoesNotShareArraysInParallel() {
             final var first = Matrix.wrap(new Integer[][] { { 1, 2 }, { 3, 4 } });
             final var second = Matrix.wrap(new Integer[][] { { 5, 6 }, { 7, 8 } });
-            final var arrays = ConcurrentHashMap.<Integer[]> newKeySet();
+            final var owners = new ConcurrentHashMap<Integer[], Thread>();
+            final var freshArrays = ConcurrentHashMap.<Integer[]> newKeySet();
             final ParallelMode previous = Matrices.getParallelMode();
             Matrices.setParallelMode(ParallelMode.FORCE_ON);
             try {
                 final var result = Matrices.zip(List.of(first, second), (Integer[] values) -> {
-                    assertTrue(arrays.add(values) || !Matrices.IS_PARALLEL_STREAM_SUPPORTED, "Each parallel callback must receive its own argument array");
+                    final Thread owner = owners.putIfAbsent(values, Thread.currentThread());
+                    assertTrue(owner == null || owner == Thread.currentThread(), "Parallel callback arrays must stay thread-confined");
                     return values[0] + values[1];
                 }, true, Integer.class);
                 assertEquals(Matrix.wrap(new Integer[][] { { 6, 8 }, { 10, 12 } }), result);
-                if (Matrices.IS_PARALLEL_STREAM_SUPPORTED) {
-                    // Without parallel streams the callbacks run sequentially and may share one array.
-                    assertEquals(4, arrays.size());
-                }
+                assertTrue(owners.size() >= 1 && owners.size() <= 4);
+
+                final var unshared = Matrices.zip(List.of(first, second), (Integer[] values) -> {
+                    assertTrue(freshArrays.add(values), "Unshared callback must receive a fresh array per cell");
+                    return values[0] + values[1];
+                }, false, Integer.class);
+                assertEquals(result, unshared);
+                assertEquals(4, freshArrays.size());
                 assertEquals(Matrix.wrap(new Integer[][] { { 1, 2 }, { 3, 4 } }), first);
                 assertEquals(Matrix.wrap(new Integer[][] { { 5, 6 }, { 7, 8 } }), second);
             } finally {
@@ -5271,19 +5277,25 @@ class MatricesTest extends MatrixTestSupport {
         public void testZipToInt_ByteCollectionDoesNotShareArraysInParallel() {
             final var first = ByteMatrix.wrap(new byte[][] { { (byte) 1, (byte) 2 }, { (byte) 3, (byte) 4 } });
             final var second = ByteMatrix.wrap(new byte[][] { { (byte) 5, (byte) 6 }, { (byte) 7, (byte) 8 } });
-            final var arrays = ConcurrentHashMap.<byte[]> newKeySet();
+            final var owners = new ConcurrentHashMap<byte[], Thread>();
+            final var freshArrays = ConcurrentHashMap.<byte[]> newKeySet();
             final ParallelMode previous = Matrices.getParallelMode();
             Matrices.setParallelMode(ParallelMode.FORCE_ON);
             try {
                 final var result = Matrices.zipToInt(List.of(first, second), (byte[] values) -> {
-                    assertTrue(arrays.add(values) || !Matrices.IS_PARALLEL_STREAM_SUPPORTED, "Each parallel callback must receive its own argument array");
+                    final Thread owner = owners.putIfAbsent(values, Thread.currentThread());
+                    assertTrue(owner == null || owner == Thread.currentThread(), "Parallel callback arrays must stay thread-confined");
                     return values[0] + values[1];
                 }, true);
                 assertEquals(IntMatrix.wrap(new int[][] { { 6, 8 }, { 10, 12 } }), result);
-                if (Matrices.IS_PARALLEL_STREAM_SUPPORTED) {
-                    // Without parallel streams the callbacks run sequentially and may share one array.
-                    assertEquals(4, arrays.size());
-                }
+                assertTrue(owners.size() >= 1 && owners.size() <= 4);
+
+                final var unshared = Matrices.zipToInt(List.of(first, second), (byte[] values) -> {
+                    assertTrue(freshArrays.add(values), "Unshared callback must receive a fresh array per cell");
+                    return values[0] + values[1];
+                }, false);
+                assertEquals(result, unshared);
+                assertEquals(4, freshArrays.size());
                 assertEquals(ByteMatrix.wrap(new byte[][] { { (byte) 1, (byte) 2 }, { (byte) 3, (byte) 4 } }), first);
                 assertEquals(ByteMatrix.wrap(new byte[][] { { (byte) 5, (byte) 6 }, { (byte) 7, (byte) 8 } }), second);
             } finally {
@@ -5546,19 +5558,25 @@ class MatricesTest extends MatrixTestSupport {
         public void testZipToObj_ByteCollectionDoesNotShareArraysInParallel() {
             final var first = ByteMatrix.wrap(new byte[][] { { (byte) 1, (byte) 2 }, { (byte) 3, (byte) 4 } });
             final var second = ByteMatrix.wrap(new byte[][] { { (byte) 5, (byte) 6 }, { (byte) 7, (byte) 8 } });
-            final var arrays = ConcurrentHashMap.<byte[]> newKeySet();
+            final var owners = new ConcurrentHashMap<byte[], Thread>();
+            final var freshArrays = ConcurrentHashMap.<byte[]> newKeySet();
             final ParallelMode previous = Matrices.getParallelMode();
             Matrices.setParallelMode(ParallelMode.FORCE_ON);
             try {
                 final var result = Matrices.zipToObj(List.of(first, second), (byte[] values) -> {
-                    assertTrue(arrays.add(values) || !Matrices.IS_PARALLEL_STREAM_SUPPORTED, "Each parallel callback must receive its own argument array");
+                    final Thread owner = owners.putIfAbsent(values, Thread.currentThread());
+                    assertTrue(owner == null || owner == Thread.currentThread(), "Parallel callback arrays must stay thread-confined");
                     return values[0] + values[1];
                 }, true, Integer.class);
                 assertEquals(Matrix.wrap(new Integer[][] { { 6, 8 }, { 10, 12 } }), result);
-                if (Matrices.IS_PARALLEL_STREAM_SUPPORTED) {
-                    // Without parallel streams the callbacks run sequentially and may share one array.
-                    assertEquals(4, arrays.size());
-                }
+                assertTrue(owners.size() >= 1 && owners.size() <= 4);
+
+                final var unshared = Matrices.zipToObj(List.of(first, second), (byte[] values) -> {
+                    assertTrue(freshArrays.add(values), "Unshared callback must receive a fresh array per cell");
+                    return values[0] + values[1];
+                }, false, Integer.class);
+                assertEquals(result, unshared);
+                assertEquals(4, freshArrays.size());
                 assertEquals(ByteMatrix.wrap(new byte[][] { { (byte) 1, (byte) 2 }, { (byte) 3, (byte) 4 } }), first);
                 assertEquals(ByteMatrix.wrap(new byte[][] { { (byte) 5, (byte) 6 }, { (byte) 7, (byte) 8 } }), second);
             } finally {
@@ -5570,19 +5588,25 @@ class MatricesTest extends MatrixTestSupport {
         public void testZipToObj_IntCollectionDoesNotShareArraysInParallel() {
             final var first = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
             final var second = IntMatrix.wrap(new int[][] { { 5, 6 }, { 7, 8 } });
-            final var arrays = ConcurrentHashMap.<int[]> newKeySet();
+            final var owners = new ConcurrentHashMap<int[], Thread>();
+            final var freshArrays = ConcurrentHashMap.<int[]> newKeySet();
             final ParallelMode previous = Matrices.getParallelMode();
             Matrices.setParallelMode(ParallelMode.FORCE_ON);
             try {
                 final var result = Matrices.zipToObj(List.of(first, second), (int[] values) -> {
-                    assertTrue(arrays.add(values) || !Matrices.IS_PARALLEL_STREAM_SUPPORTED, "Each parallel callback must receive its own argument array");
+                    final Thread owner = owners.putIfAbsent(values, Thread.currentThread());
+                    assertTrue(owner == null || owner == Thread.currentThread(), "Parallel callback arrays must stay thread-confined");
                     return values[0] + values[1];
                 }, true, Integer.class);
                 assertEquals(Matrix.wrap(new Integer[][] { { 6, 8 }, { 10, 12 } }), result);
-                if (Matrices.IS_PARALLEL_STREAM_SUPPORTED) {
-                    // Without parallel streams the callbacks run sequentially and may share one array.
-                    assertEquals(4, arrays.size());
-                }
+                assertTrue(owners.size() >= 1 && owners.size() <= 4);
+
+                final var unshared = Matrices.zipToObj(List.of(first, second), (int[] values) -> {
+                    assertTrue(freshArrays.add(values), "Unshared callback must receive a fresh array per cell");
+                    return values[0] + values[1];
+                }, false, Integer.class);
+                assertEquals(result, unshared);
+                assertEquals(4, freshArrays.size());
                 assertEquals(IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } }), first);
                 assertEquals(IntMatrix.wrap(new int[][] { { 5, 6 }, { 7, 8 } }), second);
             } finally {
@@ -5594,19 +5618,25 @@ class MatricesTest extends MatrixTestSupport {
         public void testZipToObj_LongCollectionDoesNotShareArraysInParallel() {
             final var first = LongMatrix.wrap(new long[][] { { 1L, 2L }, { 3L, 4L } });
             final var second = LongMatrix.wrap(new long[][] { { 5L, 6L }, { 7L, 8L } });
-            final var arrays = ConcurrentHashMap.<long[]> newKeySet();
+            final var owners = new ConcurrentHashMap<long[], Thread>();
+            final var freshArrays = ConcurrentHashMap.<long[]> newKeySet();
             final ParallelMode previous = Matrices.getParallelMode();
             Matrices.setParallelMode(ParallelMode.FORCE_ON);
             try {
                 final var result = Matrices.zipToObj(List.of(first, second), (long[] values) -> {
-                    assertTrue(arrays.add(values) || !Matrices.IS_PARALLEL_STREAM_SUPPORTED, "Each parallel callback must receive its own argument array");
+                    final Thread owner = owners.putIfAbsent(values, Thread.currentThread());
+                    assertTrue(owner == null || owner == Thread.currentThread(), "Parallel callback arrays must stay thread-confined");
                     return values[0] + values[1];
                 }, true, Long.class);
                 assertEquals(Matrix.wrap(new Long[][] { { 6L, 8L }, { 10L, 12L } }), result);
-                if (Matrices.IS_PARALLEL_STREAM_SUPPORTED) {
-                    // Without parallel streams the callbacks run sequentially and may share one array.
-                    assertEquals(4, arrays.size());
-                }
+                assertTrue(owners.size() >= 1 && owners.size() <= 4);
+
+                final var unshared = Matrices.zipToObj(List.of(first, second), (long[] values) -> {
+                    assertTrue(freshArrays.add(values), "Unshared callback must receive a fresh array per cell");
+                    return values[0] + values[1];
+                }, false, Long.class);
+                assertEquals(result, unshared);
+                assertEquals(4, freshArrays.size());
                 assertEquals(LongMatrix.wrap(new long[][] { { 1L, 2L }, { 3L, 4L } }), first);
                 assertEquals(LongMatrix.wrap(new long[][] { { 5L, 6L }, { 7L, 8L } }), second);
             } finally {
@@ -5618,19 +5648,25 @@ class MatricesTest extends MatrixTestSupport {
         public void testZipToObj_DoubleCollectionDoesNotShareArraysInParallel() {
             final var first = DoubleMatrix.wrap(new double[][] { { 1.0d, 2.0d }, { 3.0d, 4.0d } });
             final var second = DoubleMatrix.wrap(new double[][] { { 5.0d, 6.0d }, { 7.0d, 8.0d } });
-            final var arrays = ConcurrentHashMap.<double[]> newKeySet();
+            final var owners = new ConcurrentHashMap<double[], Thread>();
+            final var freshArrays = ConcurrentHashMap.<double[]> newKeySet();
             final ParallelMode previous = Matrices.getParallelMode();
             Matrices.setParallelMode(ParallelMode.FORCE_ON);
             try {
                 final var result = Matrices.zipToObj(List.of(first, second), (double[] values) -> {
-                    assertTrue(arrays.add(values) || !Matrices.IS_PARALLEL_STREAM_SUPPORTED, "Each parallel callback must receive its own argument array");
+                    final Thread owner = owners.putIfAbsent(values, Thread.currentThread());
+                    assertTrue(owner == null || owner == Thread.currentThread(), "Parallel callback arrays must stay thread-confined");
                     return values[0] + values[1];
                 }, true, Double.class);
                 assertEquals(Matrix.wrap(new Double[][] { { 6.0d, 8.0d }, { 10.0d, 12.0d } }), result);
-                if (Matrices.IS_PARALLEL_STREAM_SUPPORTED) {
-                    // Without parallel streams the callbacks run sequentially and may share one array.
-                    assertEquals(4, arrays.size());
-                }
+                assertTrue(owners.size() >= 1 && owners.size() <= 4);
+
+                final var unshared = Matrices.zipToObj(List.of(first, second), (double[] values) -> {
+                    assertTrue(freshArrays.add(values), "Unshared callback must receive a fresh array per cell");
+                    return values[0] + values[1];
+                }, false, Double.class);
+                assertEquals(result, unshared);
+                assertEquals(4, freshArrays.size());
                 assertEquals(DoubleMatrix.wrap(new double[][] { { 1.0d, 2.0d }, { 3.0d, 4.0d } }), first);
                 assertEquals(DoubleMatrix.wrap(new double[][] { { 5.0d, 6.0d }, { 7.0d, 8.0d } }), second);
             } finally {
@@ -5805,19 +5841,25 @@ class MatricesTest extends MatrixTestSupport {
         public void testZipToLong_IntCollectionDoesNotShareArraysInParallel() {
             final var first = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
             final var second = IntMatrix.wrap(new int[][] { { 5, 6 }, { 7, 8 } });
-            final var arrays = ConcurrentHashMap.<int[]> newKeySet();
+            final var owners = new ConcurrentHashMap<int[], Thread>();
+            final var freshArrays = ConcurrentHashMap.<int[]> newKeySet();
             final ParallelMode previous = Matrices.getParallelMode();
             Matrices.setParallelMode(ParallelMode.FORCE_ON);
             try {
                 final var result = Matrices.zipToLong(List.of(first, second), (int[] values) -> {
-                    assertTrue(arrays.add(values) || !Matrices.IS_PARALLEL_STREAM_SUPPORTED, "Each parallel callback must receive its own argument array");
+                    final Thread owner = owners.putIfAbsent(values, Thread.currentThread());
+                    assertTrue(owner == null || owner == Thread.currentThread(), "Parallel callback arrays must stay thread-confined");
                     return (long) values[0] + values[1];
                 }, true);
                 assertEquals(LongMatrix.wrap(new long[][] { { 6L, 8L }, { 10L, 12L } }), result);
-                if (Matrices.IS_PARALLEL_STREAM_SUPPORTED) {
-                    // Without parallel streams the callbacks run sequentially and may share one array.
-                    assertEquals(4, arrays.size());
-                }
+                assertTrue(owners.size() >= 1 && owners.size() <= 4);
+
+                final var unshared = Matrices.zipToLong(List.of(first, second), (int[] values) -> {
+                    assertTrue(freshArrays.add(values), "Unshared callback must receive a fresh array per cell");
+                    return (long) values[0] + values[1];
+                }, false);
+                assertEquals(result, unshared);
+                assertEquals(4, freshArrays.size());
                 assertEquals(IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } }), first);
                 assertEquals(IntMatrix.wrap(new int[][] { { 5, 6 }, { 7, 8 } }), second);
             } finally {
@@ -6088,19 +6130,25 @@ class MatricesTest extends MatrixTestSupport {
         public void testZipToDouble_IntCollectionDoesNotShareArraysInParallel() {
             final var first = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
             final var second = IntMatrix.wrap(new int[][] { { 5, 6 }, { 7, 8 } });
-            final var arrays = ConcurrentHashMap.<int[]> newKeySet();
+            final var owners = new ConcurrentHashMap<int[], Thread>();
+            final var freshArrays = ConcurrentHashMap.<int[]> newKeySet();
             final ParallelMode previous = Matrices.getParallelMode();
             Matrices.setParallelMode(ParallelMode.FORCE_ON);
             try {
                 final var result = Matrices.zipToDouble(List.of(first, second), (int[] values) -> {
-                    assertTrue(arrays.add(values) || !Matrices.IS_PARALLEL_STREAM_SUPPORTED, "Each parallel callback must receive its own argument array");
+                    final Thread owner = owners.putIfAbsent(values, Thread.currentThread());
+                    assertTrue(owner == null || owner == Thread.currentThread(), "Parallel callback arrays must stay thread-confined");
                     return (double) values[0] + values[1];
                 }, true);
                 assertEquals(DoubleMatrix.wrap(new double[][] { { 6.0d, 8.0d }, { 10.0d, 12.0d } }), result);
-                if (Matrices.IS_PARALLEL_STREAM_SUPPORTED) {
-                    // Without parallel streams the callbacks run sequentially and may share one array.
-                    assertEquals(4, arrays.size());
-                }
+                assertTrue(owners.size() >= 1 && owners.size() <= 4);
+
+                final var unshared = Matrices.zipToDouble(List.of(first, second), (int[] values) -> {
+                    assertTrue(freshArrays.add(values), "Unshared callback must receive a fresh array per cell");
+                    return (double) values[0] + values[1];
+                }, false);
+                assertEquals(result, unshared);
+                assertEquals(4, freshArrays.size());
                 assertEquals(IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } }), first);
                 assertEquals(IntMatrix.wrap(new int[][] { { 5, 6 }, { 7, 8 } }), second);
             } finally {
@@ -6112,19 +6160,25 @@ class MatricesTest extends MatrixTestSupport {
         public void testZipToDouble_LongCollectionDoesNotShareArraysInParallel() {
             final var first = LongMatrix.wrap(new long[][] { { 1L, 2L }, { 3L, 4L } });
             final var second = LongMatrix.wrap(new long[][] { { 5L, 6L }, { 7L, 8L } });
-            final var arrays = ConcurrentHashMap.<long[]> newKeySet();
+            final var owners = new ConcurrentHashMap<long[], Thread>();
+            final var freshArrays = ConcurrentHashMap.<long[]> newKeySet();
             final ParallelMode previous = Matrices.getParallelMode();
             Matrices.setParallelMode(ParallelMode.FORCE_ON);
             try {
                 final var result = Matrices.zipToDouble(List.of(first, second), (long[] values) -> {
-                    assertTrue(arrays.add(values) || !Matrices.IS_PARALLEL_STREAM_SUPPORTED, "Each parallel callback must receive its own argument array");
+                    final Thread owner = owners.putIfAbsent(values, Thread.currentThread());
+                    assertTrue(owner == null || owner == Thread.currentThread(), "Parallel callback arrays must stay thread-confined");
                     return (double) values[0] + values[1];
                 }, true);
                 assertEquals(DoubleMatrix.wrap(new double[][] { { 6.0d, 8.0d }, { 10.0d, 12.0d } }), result);
-                if (Matrices.IS_PARALLEL_STREAM_SUPPORTED) {
-                    // Without parallel streams the callbacks run sequentially and may share one array.
-                    assertEquals(4, arrays.size());
-                }
+                assertTrue(owners.size() >= 1 && owners.size() <= 4);
+
+                final var unshared = Matrices.zipToDouble(List.of(first, second), (long[] values) -> {
+                    assertTrue(freshArrays.add(values), "Unshared callback must receive a fresh array per cell");
+                    return (double) values[0] + values[1];
+                }, false);
+                assertEquals(result, unshared);
+                assertEquals(4, freshArrays.size());
                 assertEquals(LongMatrix.wrap(new long[][] { { 1L, 2L }, { 3L, 4L } }), first);
                 assertEquals(LongMatrix.wrap(new long[][] { { 5L, 6L }, { 7L, 8L } }), second);
             } finally {

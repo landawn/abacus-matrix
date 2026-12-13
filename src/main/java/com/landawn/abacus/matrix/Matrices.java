@@ -82,8 +82,8 @@ import com.landawn.abacus.util.stream.Stream;
  * <p>Primitive-valued results with shape {@code 0 x 0} may reuse the corresponding matrix type's
  * shared empty instance, whereas degenerate {@code 0 x N} and {@code N x 0} shapes are preserved.
  * For the untyped n-ary stacking overloads, a single-element collection containing the shared
- * {@link Matrix#empty()} instance is returned as-is; all other non-empty results have independent
- * row storage.</p>
+ * {@link Matrix#empty()} instance is returned as-is; all other results (except reused primitive
+ * {@code 0 x 0} singletons) have independent row storage.</p>
  *
  * <p>The class also provides {@link #newMatrixArray(int, int, Class)} for typed backing-array
  * allocation, plus package-private helpers for overflow-safe work-size calculations used by
@@ -310,12 +310,35 @@ public final class Matrices {
      */
     public static boolean shouldRunInParallel(final AbstractMatrix<?, ?, ?, ?, ?> m, final long count) throws IllegalArgumentException {
         N.checkArgNotNull(m, cs.m);
-        N.checkArgument(count >= 0, AbstractMatrix.MSG_NEGATIVE_DIMENSION, cs.count, count);
         return shouldRunInParallel(count);
     }
 
-    /** Applies the current policy to an already validated work estimate. */
-    private static boolean shouldRunInParallel(final long count) {
+    /**
+     * Determines whether an operation with the given estimated work count should run in parallel
+     * under the current thread's {@link ParallelMode} and runtime capabilities.
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * Matrices.setParallelMode(ParallelMode.AUTO);
+     * Matrices.shouldRunInParallel(5000L);    // returns false (5000 < 8192)
+     * Matrices.shouldRunInParallel(-1L);      // throws IllegalArgumentException
+     * }</pre>
+     *
+     * @param count the non-negative number of work items to process
+     * @return {@code true} if parallel processing should be used; {@code false} for sequential processing
+     * @throws IllegalArgumentException if {@code count} is negative
+     * @see #setParallelMode(ParallelMode)
+     * @see ParallelMode
+     */
+    public static boolean shouldRunInParallel(final long count) throws IllegalArgumentException {
+        if (count < 0) {
+            throw new IllegalArgumentException(AbstractMatrix.formatMsg(AbstractMatrix.MSG_NEGATIVE_DIMENSION, cs.count, count));
+        }
+        return shouldRunInParallelUnchecked(count);
+    }
+
+    /** Applies the current policy to an already validated non-negative work estimate. */
+    static boolean shouldRunInParallelUnchecked(final long count) {
         if (!IS_PARALLEL_STREAM_SUPPORTED) {
             return false;
         }
@@ -659,13 +682,15 @@ public final class Matrices {
             return;
         }
 
-        if (!inParallel) {
+        final int processors = inParallel && IS_PARALLEL_STREAM_SUPPORTED
+                ? Math.min(Runtime.getRuntime().availableProcessors(), MATRIX_MULTIPLY_EXACT_MAX_WORKERS)
+                : 1;
+        if (processors <= 1) {
             final S scratch = newScratch.apply(Math.min(resultColumnCount, MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH));
             kernel.multiply(scratch, 0, rowCount, 0, resultColumnCount);
             return;
         }
 
-        final int processors = IS_PARALLEL_STREAM_SUPPORTED ? Math.min(Runtime.getRuntime().availableProcessors(), MATRIX_MULTIPLY_EXACT_MAX_WORKERS) : 1;
         final ExactBandScheduler<S> scheduler = new ExactBandScheduler<>(rowCount, resultColumnCount, elementBytes, processors, newScratch, kernel);
         final int workerCount = (int) Math.min(scheduler.unitTotal, processors);
 
@@ -693,6 +718,8 @@ public final class Matrices {
         private final int bandCount;
         /** The rows of one block; more than one only when a row is a single band. */
         private final int blockRows;
+        /** Total number of row blocks covering {@code rowCount}. */
+        private final int rowBlockCount;
         /** The blocks of rows in the window, at least one. */
         private final int windowBlocks;
         /** The number of blocks: row blocks times bands. */
@@ -723,8 +750,9 @@ public final class Matrices {
             bandCount = Math.max(1, Math.min((4 * workerCount - 1) / windowRows + 1, resultColumnCount / minBandWidth));
             // One-band rows go in blocks of about MIN_BLOCK_CELLS cells, while the window still holds about four per worker.
             blockRows = bandCount > 1 ? 1 : Math.max(1, Math.min((MIN_BLOCK_CELLS - 1) / resultColumnCount + 1, windowRows / (4 * workerCount)));
+            rowBlockCount = (int) ((rowCount - 1L) / blockRows + 1);
             windowBlocks = Math.max(1, windowRows / blockRows);
-            unitTotal = ((rowCount - 1L) / blockRows + 1) * bandCount;
+            unitTotal = (long) rowBlockCount * bandCount;
             chunkWidth = Math.min(MATRIX_MULTIPLY_EXACT_CHUNK_WIDTH, (resultColumnCount - 1) / bandCount + 1);
             finishedBands = new AtomicIntegerArray(windowBlocks);
         }
@@ -822,7 +850,6 @@ public final class Matrices {
         private void finishBand(final int rowBlock) {
             if (finishedBands.incrementAndGet(rowBlock % windowBlocks) == bandCount) {
                 synchronized (this) {
-                    final int rowBlockCount = (int) ((rowCount - 1L) / blockRows + 1);
                     int oldest = oldestUnfinishedRowBlock;
 
                     // Row blocks finish in any order. A finished block's slot is emptied before the window moves past it,
@@ -841,6 +868,18 @@ public final class Matrices {
                 }
             }
         }
+    }
+
+    /**
+     * Returns the exclusive upper bound for the next chunk starting at {@code start} without overflowing {@code int}.
+     *
+     * @param start the inclusive start index (must satisfy {@code 0 <= start < limit})
+     * @param limit the exclusive upper bound
+     * @param chunkSize the positive maximum chunk length
+     * @return {@code min(limit, start + chunkSize)} computed without signed {@code int} overflow
+     */
+    static int nextChunkEnd(final int start, final int limit, final int chunkSize) {
+        return limit - start > chunkSize ? start + chunkSize : limit;
     }
 
     /**
@@ -961,6 +1000,12 @@ public final class Matrices {
      */
     static <E extends Exception> void forEachBlockInParallel(final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex,
             final int elementBytes, final int cellCost, final BlockAction<E> action) throws IndexOutOfBoundsException, IllegalArgumentException, E {
+        validateBlockRegion(fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex, elementBytes, cellCost, action);
+        forEachBlockInParallelUnchecked(fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex, elementBytes, cellCost, action);
+    }
+
+    private static void validateBlockRegion(final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex,
+            final int elementBytes, final int cellCost, final Object action) {
         if (fromRowIndex < 0 || fromRowIndex > toRowIndex) {
             throw new IndexOutOfBoundsException(AbstractMatrix.formatMsg("Invalid row range: [{}, {})", fromRowIndex, toRowIndex));
         }
@@ -969,10 +1014,19 @@ public final class Matrices {
             throw new IndexOutOfBoundsException(AbstractMatrix.formatMsg("Invalid column range: [{}, {})", fromColumnIndex, toColumnIndex));
         }
 
-        N.checkArgument(elementBytes > 0, "elementBytes must be positive: {}", elementBytes);
-        N.checkArgument(cellCost > 0, "cellCost must be positive: {}", cellCost);
-        N.checkArgNotNull(action, cs.action);
+        if (elementBytes <= 0) {
+            throw new IllegalArgumentException("elementBytes must be positive: " + elementBytes);
+        }
 
+        if (cellCost <= 0) {
+            throw new IllegalArgumentException("cellCost must be positive: " + cellCost);
+        }
+
+        N.checkArgNotNull(action, cs.action);
+    }
+
+    private static <E extends Exception> void forEachBlockInParallelUnchecked(final int fromRowIndex, final int toRowIndex, final int fromColumnIndex,
+            final int toColumnIndex, final int elementBytes, final int cellCost, final BlockAction<E> action) throws E {
         final int rowCount = toRowIndex - fromRowIndex;
         final int columnCount = toColumnIndex - fromColumnIndex;
 
@@ -1301,6 +1355,26 @@ public final class Matrices {
             return result;
         }
 
+        if (eleType.isPrimitive()) {
+            if (eleType == int.class) {
+                return IntMatrix.newRows(rowCount, columnCount);
+            } else if (eleType == double.class) {
+                return DoubleMatrix.newRows(rowCount, columnCount);
+            } else if (eleType == long.class) {
+                return LongMatrix.newRows(rowCount, columnCount);
+            } else if (eleType == float.class) {
+                return FloatMatrix.newRows(rowCount, columnCount);
+            } else if (eleType == boolean.class) {
+                return BooleanMatrix.newRows(rowCount, columnCount);
+            } else if (eleType == byte.class) {
+                return ByteMatrix.newRows(rowCount, columnCount);
+            } else if (eleType == short.class) {
+                return ShortMatrix.newRows(rowCount, columnCount);
+            } else if (eleType == char.class) {
+                return CharMatrix.newRows(rowCount, columnCount);
+            }
+        }
+
         if (rowCount <= 8) {
             // Array.newInstance(eleType, rowCount, columnCount) always allocates a fresh outer array even when
             // rowCount == 0 (unlike N.newArray which can return a cached shared empty array), creates identity-distinct
@@ -1403,7 +1477,7 @@ public final class Matrices {
      * }
      * Matrices.getParallelMode();                          // returns ParallelMode.AUTO (still restored)
      *
-     * Matrices.runWithParallelMode(ParallelMode.FORCE_ON, null);   // throws IllegalArgumentException (null action)
+     * Matrices.runWithParallelMode(ParallelMode.FORCE_ON, (Throwables.Runnable<RuntimeException>) null);   // throws IllegalArgumentException (null action)
      * }</pre>
      *
      * @param <E> the type of exception that the action might throw
@@ -1499,7 +1573,7 @@ public final class Matrices {
      * // no-op: nothing visited for a 0x0 grid
      *
      * Matrices.forEachIndices(-1, 3, (i, j) -> {}, false); // throws IllegalArgumentException (negative rowCount)
-     * Matrices.forEachIndices(2, 3, null, false);          // throws IllegalArgumentException (null action)
+     * Matrices.forEachIndices(2, 3, (Throwables.IntBiConsumer<RuntimeException>) null, false);          // throws IllegalArgumentException (null action)
      * }</pre>
      *
      * @param <E> the type of exception that the action might throw
@@ -1549,7 +1623,7 @@ public final class Matrices {
      * count.get();                                         // == 4  (2 rows * 2 cols)
      *
      * Matrices.forEachIndices(3, 1, 0, 2, (i, j) -> {}, false);   // throws IndexOutOfBoundsException (toRow < fromRow)
-     * Matrices.forEachIndices(0, 2, 0, 2, null, false);           // throws IllegalArgumentException (null action)
+     * Matrices.forEachIndices(0, 2, 0, 2, (Throwables.IntBiConsumer<RuntimeException>) null, false);           // throws IllegalArgumentException (null action)
      * }</pre>
      *
      * @param <E> the type of exception that the action might throw
@@ -1599,6 +1673,7 @@ public final class Matrices {
 
     /** Dispatches a parallel callback operation over an already validated shape. */
     static <E extends Exception> void forEachCallbackBlock(final int rows, final int columns, final int elementBytes, final BlockAction<E> action) throws E {
+        AbstractMatrix.checkNonNegativeShape(rows, columns);
         forEachCallbackBlock(0, rows, 0, columns, elementBytes, 1, action);
     }
 
@@ -1608,17 +1683,18 @@ public final class Matrices {
      */
     static <E extends Exception> void forEachCallbackBlock(final int fromRow, final int toRow, final int fromColumn, final int toColumn, final int elementBytes,
             final int cellCost, final BlockAction<E> action) throws E {
-        final long cells = (long) (toRow - fromRow) * (toColumn - fromColumn);
+        validateBlockRegion(fromRow, toRow, fromColumn, toColumn, elementBytes, cellCost, action);
+
+        final long cells = ((long) toRow - fromRow) * ((long) toColumn - fromColumn);
         if (saturatedMultiply(cells, cellCost) <= (long) MAX_CALLBACK_BATCH_CELLS * MATRIX_MULTIPLY_TARGET_TASK_COUNT) {
-            forEachBlockInParallel(fromRow, toRow, fromColumn, toColumn, elementBytes, cellCost, action);
+            forEachBlockInParallelUnchecked(fromRow, toRow, fromColumn, toColumn, elementBytes, cellCost, action);
             return;
         }
 
-        N.checkArgNotNull(action, cs.action);
         // A single cell is indivisible even if its fold exceeds the entire batch budget.
         final int batchCells = Math.max(1, MAX_CALLBACK_BATCH_CELLS / cellCost);
         final ParallelIndexTraversal traversal = new ParallelIndexTraversal();
-        forEachBlockInParallel(fromRow, toRow, fromColumn, toColumn, elementBytes, cellCost,
+        forEachBlockInParallelUnchecked(fromRow, toRow, fromColumn, toColumn, elementBytes, cellCost,
                 (r0, r1, c0, c1) -> traversal.visitCallbackBlock(r0, r1, c0, c1, batchCells, action));
     }
 
@@ -1643,16 +1719,34 @@ public final class Matrices {
         <E extends Exception> void visitBlock(final int fromRow, final int toRow, final int fromColumn, final int toColumn,
                 final Throwables.IntBiConsumer<E> action) throws E {
             try {
-                for (int i = fromRow; i < toRow; i++) {
-                    for (int j = fromColumn; j < toColumn;) {
+                final int width = toColumn - fromColumn;
+                if (width <= BATCH_SIZE) {
+                    // Batch narrow rows together so tall/skinny regions do not poll the volatile stop flag on every row.
+                    final int rowsPerBatch = BATCH_SIZE / width;
+                    for (int i = fromRow; i < toRow;) {
                         if (stopped) {
                             return;
                         }
 
-                        // Add only the remaining distance near Integer.MAX_VALUE.
-                        final int end = j + Math.min(toColumn - j, BATCH_SIZE);
-                        for (; j < end; j++) {
-                            action.accept(i, j);
+                        final int rowEnd = i + Math.min(toRow - i, rowsPerBatch);
+                        for (; i < rowEnd; i++) {
+                            for (int j = fromColumn; j < toColumn; j++) {
+                                action.accept(i, j);
+                            }
+                        }
+                    }
+                } else {
+                    for (int i = fromRow; i < toRow; i++) {
+                        for (int j = fromColumn; j < toColumn;) {
+                            if (stopped) {
+                                return;
+                            }
+
+                            // Add only the remaining distance near Integer.MAX_VALUE.
+                            final int end = j + Math.min(toColumn - j, BATCH_SIZE);
+                            for (; j < end; j++) {
+                                action.accept(i, j);
+                            }
                         }
                     }
                 }
@@ -2248,7 +2342,7 @@ public final class Matrices {
      *
      * IntMatrix bad = IntMatrix.wrap(new int[][] {{1, 2, 3}});      // 1x3, b is 2x2
      * Matrices.forEachCartesianIndices(bad, b, (i, j, k) -> {});  // throws IllegalArgumentException (3 != 2)
-     * Matrices.forEachCartesianIndices(a, b, null);               // throws IllegalArgumentException (null action)
+     * Matrices.forEachCartesianIndices(a, b, (Throwables.IntTriConsumer<RuntimeException>) null);               // throws IllegalArgumentException (null action)
      * }</pre>
      *
      * @param <E> the type of exception that {@code action} might throw
@@ -2263,10 +2357,12 @@ public final class Matrices {
      */
     public static <E extends Exception> void forEachCartesianIndices(final AbstractMatrix<?, ?, ?, ?, ?> a, final AbstractMatrix<?, ?, ?, ?, ?> b,
             final Throwables.IntTriConsumer<E> action) throws IllegalArgumentException, E {
-        N.checkArgNotNull(a, cs.a);
-        N.checkArgNotNull(b, cs.b);
+        validateCartesianOperands(a, b, action);
+        if (a.rowCount == 0 || a.columnCount == 0 || b.columnCount == 0) {
+            return;
+        }
 
-        forEachCartesianIndices(a, b, action, shouldRunMatrixMultiplyInParallel(a, b.columnCount));
+        forEachCartesianIndicesValidated(a, b, action, shouldRunMatrixMultiplyInParallel(a, b.columnCount));
     }
 
     /**
@@ -2300,7 +2396,7 @@ public final class Matrices {
      *
      * IntMatrix bad = IntMatrix.wrap(new int[][] {{1, 2, 3}});             // 1x3, b is 2x2
      * Matrices.forEachCartesianIndices(bad, b, (i, j, k) -> {}, false);  // throws IllegalArgumentException (3 != 2)
-     * Matrices.forEachCartesianIndices(a, b, null, false);               // throws IllegalArgumentException (null action)
+     * Matrices.forEachCartesianIndices(a, b, (Throwables.IntTriConsumer<RuntimeException>) null, false);               // throws IllegalArgumentException (null action)
      * }</pre>
      *
      * @param <E> the type of exception that {@code action} might throw
@@ -2316,6 +2412,15 @@ public final class Matrices {
      */
     public static <E extends Exception> void forEachCartesianIndices(final AbstractMatrix<?, ?, ?, ?, ?> a, final AbstractMatrix<?, ?, ?, ?, ?> b,
             final Throwables.IntTriConsumer<E> action, final boolean inParallel) throws IllegalArgumentException, E {
+        validateCartesianOperands(a, b, action);
+        if (a.rowCount == 0 || a.columnCount == 0 || b.columnCount == 0) {
+            return;
+        }
+
+        forEachCartesianIndicesValidated(a, b, action, inParallel);
+    }
+
+    private static void validateCartesianOperands(final AbstractMatrix<?, ?, ?, ?, ?> a, final AbstractMatrix<?, ?, ?, ?, ?> b, final Object action) {
         N.checkArgNotNull(a, cs.a);
         N.checkArgNotNull(b, cs.b);
 
@@ -2326,13 +2431,13 @@ public final class Matrices {
         }
 
         N.checkArgNotNull(action, cs.action);
+    }
 
+    private static <E extends Exception> void forEachCartesianIndicesValidated(final AbstractMatrix<?, ?, ?, ?, ?> a, final AbstractMatrix<?, ?, ?, ?, ?> b,
+            final Throwables.IntTriConsumer<E> action, final boolean inParallel) throws E {
         final int rows = a.rowCount;
         final int common = a.columnCount;
         final int columns = b.columnCount;
-        if (rows == 0 || common == 0 || columns == 0) {
-            return;
-        }
 
         // Sequentially, visit shorter axes first (ties favor i, then k, then j).
         // In parallel, partition the longer output axis so only one task ever owns
@@ -2469,8 +2574,8 @@ public final class Matrices {
      * @param matrices the matrices to stack vertically, must not be {@code null}, empty, or contain {@code null} elements
      * @return a matrix containing the rows of all input matrices, never {@code null}; normally a new
      *         instance, with the shared empty-instance exceptions described above
-     * @throws IllegalArgumentException if {@code matrices} is {@code null}, empty, contains {@code null} elements, contains matrices with
-     *         mismatched column counts, or the combined row count exceeds {@code Integer.MAX_VALUE}
+     * @throws IllegalArgumentException if {@code matrices} is {@code null}, empty, contains {@code null} elements, contains matrices of
+     *         different concrete matrix classes, contains matrices with mismatched column counts, or the combined row count exceeds {@code Integer.MAX_VALUE}
      * @throws SecurityException if a security manager denies access to type metadata while inferring the common runtime element type
      * @see AbstractMatrix#stackVertically(AbstractMatrix)
      * @see #stackVertically(Collection, Class)
@@ -2521,8 +2626,8 @@ public final class Matrices {
      * @param matrices the matrices to stack horizontally, must not be {@code null}, empty, or contain {@code null} elements
      * @return a matrix containing the columns of all input matrices, never {@code null}; normally a new
      *         instance, with the shared empty-instance exceptions described above
-     * @throws IllegalArgumentException if {@code matrices} is {@code null}, empty, contains {@code null} elements, contains matrices with
-     *         mismatched row counts, or the combined column count exceeds {@code Integer.MAX_VALUE}
+     * @throws IllegalArgumentException if {@code matrices} is {@code null}, empty, contains {@code null} elements, contains matrices of
+     *         different concrete matrix classes, contains matrices with mismatched row counts, or the combined column count exceeds {@code Integer.MAX_VALUE}
      * @throws SecurityException if a security manager denies access to type metadata while inferring the common runtime element type
      * @see AbstractMatrix#stackHorizontally(AbstractMatrix)
      * @see #stackHorizontally(Collection, Class)
@@ -2611,13 +2716,12 @@ public final class Matrices {
      */
     private static <T> Matrix<T> stackTypedMatrices(final Collection<? extends Matrix<? extends T>> matrices, final Class<T> targetElementType,
             final boolean vertically) throws IllegalArgumentException {
-        // Validate the collection in signature order before taking the snapshot, then re-run the same checks on the
-        // snapshot so a collection mutated in between cannot slip invalid input past them.
+        // Validate collection shape and targetElementType in signature order before snapshotting, then revalidate the
+        // snapshot so concurrent mutation cannot slip invalid inputs past the checks.
         N.checkArgNotEmpty(matrices, cs.matrices);
         checkStackDimensions(matrices, vertically);
         N.checkArgNotNull(targetElementType, cs.targetElementType);
         final Class<T> normalizedTargetType = normalizeElementType(targetElementType);
-        checkStackElementTypes(matrices, normalizedTargetType);
 
         final Matrix<?>[] snapshot = matrices.toArray(EMPTY_OBJECT_MATRICES);
         final int mergedDimension = checkStackDimensions(snapshot, vertically);
@@ -2661,11 +2765,13 @@ public final class Matrices {
                 }
 
                 if (current != fixed) {
-                    problem = AbstractMatrix.formatMsg(vertically ? AbstractMatrix.MSG_VSTACK_COLUMN_MISMATCH : AbstractMatrix.MSG_HSTACK_ROW_MISMATCH, fixed,
-                            current);
+                    problem = AbstractMatrix.formatMsg(
+                            vertically ? "Column count mismatch for stackVertically: {}[0] has {} columns but {}[{}] has {}"
+                                    : "Row count mismatch for stackHorizontally: {}[0] has {} rows but {}[{}] has {}",
+                            cs.matrices, fixed, cs.matrices, index, current);
                 } else if (added > Integer.MAX_VALUE - merged) {
-                    problem = AbstractMatrix.formatMsg(vertically ? "Merged row count overflow: {} + {} = {}" : "Merged column count overflow: {} + {} = {}",
-                            merged, added, (long) merged + added);
+                    problem = AbstractMatrix.formatMsg(vertically ? "Merged row count overflow: {} + {} = {} exceeds Integer.MAX_VALUE"
+                            : "Merged column count overflow: {} + {} = {} exceeds Integer.MAX_VALUE", merged, added, (long) merged + added);
                 } else {
                     merged += added;
                 }
@@ -2696,24 +2802,6 @@ public final class Matrices {
         return snapshot.length > 0 && merged <= Integer.MAX_VALUE ? (int) merged : checkStackDimensions(Arrays.asList(snapshot), vertically);
     }
 
-    /**
-     * Verifies that every matrix has a runtime element type that {@code normalizedTargetType} can store.
-     *
-     * @param matrices the matrices to check; must not be {@code null}
-     * @param normalizedTargetType the validated, normalized target element type
-     * @throws IllegalArgumentException if a matrix is {@code null} or its runtime element type is not assignable to
-     *         {@code normalizedTargetType}
-     */
-    private static void checkStackElementTypes(final Iterable<? extends Matrix<?>> matrices, final Class<?> normalizedTargetType) {
-        int index = 0;
-        for (final Matrix<?> matrix : matrices) {
-            if (matrix == null) {
-                throw new IllegalArgumentException(cs.matrices + "[" + index + "] is null");
-            }
-            checkStackElementType(matrix, index++, normalizedTargetType);
-        }
-    }
-
     private static void checkStackElementType(final Matrix<?> matrix, final int index, final Class<?> targetType) {
         if (!targetType.isAssignableFrom(matrix.elementType)) {
             throw new IllegalArgumentException(AbstractMatrix.formatMsg("Target element type {} cannot safely store {}[{}]'s runtime element type {}",
@@ -2736,7 +2824,7 @@ public final class Matrices {
             final Class<T> resultElementType, final boolean vertically) {
         final int columns = vertically ? snapshot[0].columnCount : mergedDimension;
         final T[][] rows = (T[][]) copyStackedRows(snapshot, mergedDimension, resultElementType, vertically);
-        return Matrix.newResult(rows, resultElementType, columns);
+        return Matrix.newResult(rows, null, columns);
     }
 
     /** Validates the snapshot before allocating rows or resolving the writable element type. */
@@ -2827,6 +2915,26 @@ public final class Matrices {
             }
         }
 
+        if (count == 1) {
+            // Single non-empty operand: clone matching rows directly instead of zero-allocating and copying.
+            final Class<?> resultRowType = resultElementType.arrayType();
+            final Object[] result = resultElementType == Object.class ? new Object[rowCount][]
+                    : (Object[]) java.lang.reflect.Array.newInstance(resultRowType, rowCount);
+            final Object[] srcRows = snapshot[0].a;
+            for (int r = 0; r < rowCount; r++) {
+                final Object source = srcRows[r];
+                if (source.getClass() == resultRowType) {
+                    result[r] = cloneRow(source);
+                } else {
+                    final Object copy = resultElementType == Object.class ? new Object[columnCount]
+                            : java.lang.reflect.Array.newInstance(resultElementType, columnCount);
+                    System.arraycopy(source, 0, copy, 0, columnCount);
+                    result[r] = copy;
+                }
+            }
+            return result;
+        }
+
         final Object[] result = allocateRows(rowCount, columnCount, resultElementType);
         for (int r = 0; r < rowCount; r++) {
             final Object row = result[r];
@@ -2884,24 +2992,52 @@ public final class Matrices {
         };
     }
 
+    /** Processes one scheduled block of a zip operation, polling {@code traversal} when non-null. */
+    @FunctionalInterface
+    interface ZipBlockAction<E extends Exception> {
+        void accept(int fromRowIndex, int toRowIndex, int fromColumnIndex, int toColumnIndex, ParallelIndexTraversal traversal, int batchCells) throws E;
+    }
+
     /**
-     * Runs one typed zip loop over the entire result or once per parallel block. A block sees the
-     * same input rows throughout its inner loops. A sequential callback may reuse one argument
-     * array, while a parallel zip gives every callback a distinct array even for a single block.
+     * Runs one typed zip loop over the entire result or once per parallel block. Unlike
+     * {@link #forEachCallbackBlock}, the action runs once per scheduled block (never subdivided
+     * externally into micro-batches), so task-local buffers, hoisted row tables, and full-row
+     * ownership are preserved while large parallel zips still poll {@code traversal.stopped}
+     * between batches.
      */
     private static <E extends Exception> void forEachZipBlock(final AbstractMatrix<?, ?, ?, ?, ?> first, final int elementBytes, final int cellCost,
-            final boolean parallel, final BlockAction<E> action) throws E {
-        if (parallel) {
-            forEachCallbackBlock(0, first.rowCount, 0, first.columnCount, elementBytes, cellCost, action);
-        } else {
-            action.accept(0, first.rowCount, 0, first.columnCount);
+            final boolean parallel, final ZipBlockAction<E> action) throws E {
+        if (!parallel) {
+            action.accept(0, first.rowCount, 0, first.columnCount, null, 0);
+            return;
         }
+
+        if (saturatedMultiply(first.elementCount, cellCost) <= (long) MAX_CALLBACK_BATCH_CELLS * MATRIX_MULTIPLY_TARGET_TASK_COUNT) {
+            forEachBlockInParallelUnchecked(0, first.rowCount, 0, first.columnCount, elementBytes, cellCost,
+                    (fromRow, toRow, fromCol, toCol) -> action.accept(fromRow, toRow, fromCol, toCol, null, 0));
+            return;
+        }
+
+        final int batchCells = Math.max(1, MAX_CALLBACK_BATCH_CELLS / cellCost);
+        final ParallelIndexTraversal traversal = new ParallelIndexTraversal();
+        forEachBlockInParallelUnchecked(0, first.rowCount, 0, first.columnCount, elementBytes, cellCost, (fromRow, toRow, fromCol, toCol) -> {
+            if (traversal.stopped) {
+                return;
+            }
+
+            try {
+                action.accept(fromRow, toRow, fromCol, toCol, traversal, batchCells);
+            } catch (final Throwable failure) {
+                traversal.stopped = true;
+                throw failure;
+            }
+        });
     }
 
     private static boolean shouldHoistZipRows(final int columns, final int inputs, final boolean parallel) {
         // A sequential zip has just one reusable row buffer. Only parallel tasks can multiply
-        // that memory cost. A one-column band reads each row once, so it never needs a buffer.
-        return columns > 1 && (!parallel || inputs <= MAX_HOISTED_FOLD_INPUTS);
+        // that memory cost. Very narrow bands read each row too few times to amortize hoisting.
+        return columns >= 4 && (!parallel || inputs <= MAX_HOISTED_FOLD_INPUTS);
     }
 
     /**
@@ -3049,7 +3185,7 @@ public final class Matrices {
      * @see #zip(ByteMatrix, ByteMatrix, ByteMatrix, Throwables.ByteTernaryOperator)
      * @see #zipToObj(Collection, Throwables.ByteNFunction, Class)
      */
-    public static <E extends Exception> ByteMatrix zip(final Collection<ByteMatrix> coll, final Throwables.ByteBinaryOperator<E> zipFunction)
+    public static <E extends Exception> ByteMatrix zip(final Collection<? extends ByteMatrix> coll, final Throwables.ByteBinaryOperator<E> zipFunction)
             throws IllegalArgumentException, E {
         checkShapeForZip(coll);
         N.checkArgNotNull(zipFunction, cs.zipFunction);
@@ -3073,42 +3209,67 @@ public final class Matrices {
         final byte[][] result = columnCount == 0 ? ByteMatrix.newRows(rowCount, 0) : new byte[rowCount][];
 
         if (rowCount > 0 && columnCount > 0) {
-            final boolean parallel = shouldRunInParallel(saturatedMultiply(matrices[0].elementCount, size));
-            forEachZipBlock(matrices[0], Byte.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol) -> {
-                if (shouldHoistZipRows(toCol - fromCol, size, parallel)) {
-                    final byte[][] rows = new byte[size][];
+            final boolean parallel = shouldRunInParallelUnchecked(saturatedMultiply(matrices[0].elementCount, size));
+            forEachZipBlock(matrices[0], Byte.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol, traversal, batchCells) -> {
+                final boolean hoist = shouldHoistZipRows(toCol - fromCol, size, parallel);
+                final byte[][] rows = hoist ? new byte[size][] : null;
+                final int colStep = traversal != null && toCol - fromCol > batchCells ? batchCells : toCol - fromCol;
 
-                    for (int i = fromRow; i < toRow; i++) {
+                for (int i = fromRow; i < toRow; i++) {
+                    if (traversal != null && traversal.stopped) {
+                        return;
+                    }
+
+                    final byte[] firstRow;
+                    if (hoist) {
                         for (int k = 0; k < size; k++) {
                             rows[k] = matrices[k].a[i];
                         }
+                        firstRow = rows[0];
+                    } else {
+                        firstRow = matrices[0].a[i];
+                    }
 
-                        final byte[] firstRow = rows[0];
-                        final byte[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, byte[]::new);
-
-                        for (int j = fromCol; j < toCol; j++) {
-                            byte zipped = firstRow[j];
-
-                            for (int k = 1; k < size; k++) {
-                                zipped = zipFunction.applyAsByte(zipped, rows[k][j]);
-                            }
-
-                            resultRow[j] = zipped;
+                    byte first = firstRow[fromCol];
+                    if (hoist) {
+                        for (int k = 1; k < size; k++) {
+                            first = zipFunction.applyAsByte(first, rows[k][fromCol]);
+                        }
+                    } else {
+                        for (int k = 1; k < size; k++) {
+                            first = zipFunction.applyAsByte(first, matrices[k].a[i][fromCol]);
                         }
                     }
-                } else {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final byte[] firstRow = matrices[0].a[i];
-                        final byte[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, byte[]::new);
 
-                        for (int j = fromCol; j < toCol; j++) {
-                            byte zipped = firstRow[j];
+                    final byte[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, byte[]::new);
+                    resultRow[fromCol] = first;
 
-                            for (int k = 1; k < size; k++) {
-                                zipped = zipFunction.applyAsByte(zipped, matrices[k].a[i][j]);
+                    for (int j = fromCol + 1; j < toCol;) {
+                        if (traversal != null && traversal.stopped) {
+                            return;
+                        }
+
+                        final int end = j + Math.min(toCol - j, colStep);
+                        if (hoist) {
+                            for (; j < end; j++) {
+                                byte zipped = firstRow[j];
+
+                                for (int k = 1; k < size; k++) {
+                                    zipped = zipFunction.applyAsByte(zipped, rows[k][j]);
+                                }
+
+                                resultRow[j] = zipped;
                             }
+                        } else {
+                            for (; j < end; j++) {
+                                byte zipped = firstRow[j];
 
-                            resultRow[j] = zipped;
+                                for (int k = 1; k < size; k++) {
+                                    zipped = zipFunction.applyAsByte(zipped, matrices[k].a[i][j]);
+                                }
+
+                                resultRow[j] = zipped;
+                            }
                         }
                     }
                 }
@@ -3178,14 +3339,29 @@ public final class Matrices {
 
         if (rowCount > 0 && columnCount > 0) {
             final boolean parallel = shouldRunInParallel(a);
-            forEachZipBlock(a, Integer.BYTES, 1, parallel, (fromRow, toRow, fromCol, toCol) -> {
+            forEachZipBlock(a, Integer.BYTES, 1, parallel, (fromRow, toRow, fromCol, toCol, traversal, batchCells) -> {
+                final int colStep = traversal != null && toCol - fromCol > batchCells ? batchCells : toCol - fromCol;
+
                 for (int i = fromRow; i < toRow; i++) {
+                    if (traversal != null && traversal.stopped) {
+                        return;
+                    }
+
                     final byte[] aRow = aa[i];
                     final byte[] bRow = ba[i];
+                    final int first = zipFunction.apply(aRow[fromCol], bRow[fromCol]);
                     final int[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, int[]::new);
+                    resultRow[fromCol] = first;
 
-                    for (int j = fromCol; j < toCol; j++) {
-                        resultRow[j] = zipFunction.apply(aRow[j], bRow[j]);
+                    for (int j = fromCol + 1; j < toCol;) {
+                        if (traversal != null && traversal.stopped) {
+                            return;
+                        }
+
+                        final int end = j + Math.min(toCol - j, colStep);
+                        for (; j < end; j++) {
+                            resultRow[j] = zipFunction.apply(aRow[j], bRow[j]);
+                        }
                     }
                 }
             });
@@ -3262,15 +3438,30 @@ public final class Matrices {
 
         if (rowCount > 0 && columnCount > 0) {
             final boolean parallel = shouldRunInParallel(a);
-            forEachZipBlock(a, Integer.BYTES, 1, parallel, (fromRow, toRow, fromCol, toCol) -> {
+            forEachZipBlock(a, Integer.BYTES, 1, parallel, (fromRow, toRow, fromCol, toCol, traversal, batchCells) -> {
+                final int colStep = traversal != null && toCol - fromCol > batchCells ? batchCells : toCol - fromCol;
+
                 for (int i = fromRow; i < toRow; i++) {
+                    if (traversal != null && traversal.stopped) {
+                        return;
+                    }
+
                     final byte[] aRow = aa[i];
                     final byte[] bRow = ba[i];
                     final byte[] cRow = ca[i];
+                    final int first = zipFunction.apply(aRow[fromCol], bRow[fromCol], cRow[fromCol]);
                     final int[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, int[]::new);
+                    resultRow[fromCol] = first;
 
-                    for (int j = fromCol; j < toCol; j++) {
-                        resultRow[j] = zipFunction.apply(aRow[j], bRow[j], cRow[j]);
+                    for (int j = fromCol + 1; j < toCol;) {
+                        if (traversal != null && traversal.stopped) {
+                            return;
+                        }
+
+                        final int end = j + Math.min(toCol - j, colStep);
+                        for (; j < end; j++) {
+                            resultRow[j] = zipFunction.apply(aRow[j], bRow[j], cRow[j]);
+                        }
                     }
                 }
             });
@@ -3330,7 +3521,7 @@ public final class Matrices {
      * @see #zipToInt(Collection, Throwables.ByteNFunction, boolean)
      * @see #zipToInt(ByteMatrix, ByteMatrix, Throwables.ByteBiFunction)
      */
-    public static <E extends Exception> IntMatrix zipToInt(final Collection<ByteMatrix> coll, final Throwables.ByteNFunction<Integer, E> zipFunction)
+    public static <E extends Exception> IntMatrix zipToInt(final Collection<? extends ByteMatrix> coll, final Throwables.ByteNFunction<Integer, E> zipFunction)
             throws IllegalArgumentException, E, NullPointerException {
         return zipToInt(coll, zipFunction, false);
     }
@@ -3343,9 +3534,10 @@ public final class Matrices {
      * (one from each matrix at each position) and returns an {@code Integer}. The {@code shareIntermediateArray}
      * parameter controls memory optimization:</p>
      * <ul>
-     * <li>{@code true} and sequential execution: Reuses the same intermediate array for all positions,
-     *     reducing memory allocations but requiring the zip function to not retain references to the array</li>
-     * <li>{@code false} or parallel execution: Creates a new array for each position, safer but uses more memory</li>
+     * <li>{@code true}: Reuses one thread-confined intermediate array per execution task across positions
+     *     (never shared concurrently across threads), reducing memory allocations but requiring the zip function
+     *     not to retain references to the array</li>
+     * <li>{@code false}: Creates a new array for each position, safer but uses more memory</li>
      * </ul>
      *
      * <p><b>&#9888;&#65039; Warning:</b> When {@code shareIntermediateArray} is {@code true}, the zip function must NOT
@@ -3386,7 +3578,7 @@ public final class Matrices {
      * @param <E> the type of exception that the zip function might throw
      * @param coll the collection of matrices to combine, must not be {@code null}, empty, or contain {@code null} elements
      * @param zipFunction the function that takes an array of bytes and returns a non-{@code null} {@code Integer}; must not be {@code null} and must be thread-safe if execution is parallelized
-     * @param shareIntermediateArray {@code true} to reuse the intermediate array (sequential execution only);
+     * @param shareIntermediateArray {@code true} to reuse a thread-confined intermediate array per task;
      *                               {@code false} to create new arrays for each position
      * @return an {@link IntMatrix} with the combined values, never {@code null}
      * @throws IllegalArgumentException if {@code coll} is {@code null}, empty, or contains {@code null} elements; if matrices have different
@@ -3396,7 +3588,7 @@ public final class Matrices {
      * @see #zipToInt(Collection, Throwables.ByteNFunction)
      * @see #zipToInt(ByteMatrix, ByteMatrix, Throwables.ByteBiFunction)
      */
-    public static <E extends Exception> IntMatrix zipToInt(final Collection<ByteMatrix> coll, final Throwables.ByteNFunction<Integer, E> zipFunction,
+    public static <E extends Exception> IntMatrix zipToInt(final Collection<? extends ByteMatrix> coll, final Throwables.ByteNFunction<Integer, E> zipFunction,
             final boolean shareIntermediateArray) throws IllegalArgumentException, E, NullPointerException {
         checkShapeForZip(coll);
         N.checkArgNotNull(zipFunction, cs.zipFunction);
@@ -3413,42 +3605,66 @@ public final class Matrices {
         final int[][] result = columnCount == 0 ? IntMatrix.newRows(rowCount, 0) : new int[rowCount][];
 
         if (rowCount > 0 && columnCount > 0) {
-            final boolean parallel = shouldRunInParallel(saturatedMultiply(matrices[0].elementCount, size));
-            final byte[] sharedArray = !parallel && shareIntermediateArray ? new byte[size] : null;
+            final boolean parallel = shouldRunInParallelUnchecked(saturatedMultiply(matrices[0].elementCount, size));
 
-            forEachZipBlock(matrices[0], Integer.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol) -> {
-                if (shouldHoistZipRows(toCol - fromCol, size, parallel)) {
-                    final byte[][] rows = new byte[size][];
+            forEachZipBlock(matrices[0], Integer.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol, traversal, batchCells) -> {
+                final boolean hoist = shouldHoistZipRows(toCol - fromCol, size, parallel);
+                final byte[][] rows = hoist ? new byte[size][] : null;
+                final byte[] taskShared = shareIntermediateArray ? new byte[size] : null;
+                final int colStep = traversal != null && toCol - fromCol > batchCells ? batchCells : toCol - fromCol;
 
-                    for (int i = fromRow; i < toRow; i++) {
+                for (int i = fromRow; i < toRow; i++) {
+                    if (traversal != null && traversal.stopped) {
+                        return;
+                    }
+
+                    if (hoist) {
                         for (int k = 0; k < size; k++) {
                             rows[k] = matrices[k].a[i];
                         }
+                    }
 
-                        final int[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, int[]::new);
-
-                        for (int j = fromCol; j < toCol; j++) {
-                            final byte[] tmp = sharedArray == null ? new byte[size] : sharedArray;
-
-                            for (int k = 0; k < size; k++) {
-                                tmp[k] = rows[k][j];
-                            }
-
-                            resultRow[j] = zipFunction.apply(tmp);
+                    final byte[] firstTmp = taskShared == null ? new byte[size] : taskShared;
+                    if (hoist) {
+                        for (int k = 0; k < size; k++) {
+                            firstTmp[k] = rows[k][fromCol];
+                        }
+                    } else {
+                        for (int k = 0; k < size; k++) {
+                            firstTmp[k] = matrices[k].a[i][fromCol];
                         }
                     }
-                } else {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final int[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, int[]::new);
 
-                        for (int j = fromCol; j < toCol; j++) {
-                            final byte[] tmp = sharedArray == null ? new byte[size] : sharedArray;
+                    final int first = zipFunction.apply(firstTmp);
+                    final int[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, int[]::new);
+                    resultRow[fromCol] = first;
 
-                            for (int k = 0; k < size; k++) {
-                                tmp[k] = matrices[k].a[i][j];
+                    for (int j = fromCol + 1; j < toCol;) {
+                        if (traversal != null && traversal.stopped) {
+                            return;
+                        }
+
+                        final int end = j + Math.min(toCol - j, colStep);
+                        if (hoist) {
+                            for (; j < end; j++) {
+                                final byte[] tmp = taskShared == null ? new byte[size] : taskShared;
+
+                                for (int k = 0; k < size; k++) {
+                                    tmp[k] = rows[k][j];
+                                }
+
+                                resultRow[j] = zipFunction.apply(tmp);
                             }
+                        } else {
+                            for (; j < end; j++) {
+                                final byte[] tmp = taskShared == null ? new byte[size] : taskShared;
 
-                            resultRow[j] = zipFunction.apply(tmp);
+                                for (int k = 0; k < size; k++) {
+                                    tmp[k] = matrices[k].a[i][j];
+                                }
+
+                                resultRow[j] = zipFunction.apply(tmp);
+                            }
                         }
                     }
                 }
@@ -3513,8 +3729,9 @@ public final class Matrices {
      * @see #zipToObj(Collection, Throwables.ByteNFunction, boolean, Class)
      * @see #zip(Collection, Throwables.ByteBinaryOperator)
      */
-    public static <R, E extends Exception> Matrix<R> zipToObj(final Collection<ByteMatrix> coll, final Throwables.ByteNFunction<? extends R, E> zipFunction,
-            final Class<R> targetElementType) throws IllegalArgumentException, E, ArrayStoreException {
+    public static <R, E extends Exception> Matrix<R> zipToObj(final Collection<? extends ByteMatrix> coll,
+            final Throwables.ByteNFunction<? extends R, E> zipFunction, final Class<R> targetElementType)
+            throws IllegalArgumentException, E, ArrayStoreException {
         return zipToObj(coll, zipFunction, false, targetElementType);
     }
 
@@ -3526,9 +3743,10 @@ public final class Matrices {
      * (one from each matrix at each position). The {@code shareIntermediateArray} parameter controls
      * memory optimization:</p>
      * <ul>
-     * <li>{@code true} and sequential execution: Reuses the same intermediate array for all positions,
-     *     reducing memory allocations but requiring the zip function to not retain references to the array</li>
-     * <li>{@code false} or parallel execution: Creates a new array for each position, safer but uses more memory</li>
+     * <li>{@code true}: Reuses one thread-confined intermediate array per execution task across positions
+     *     (never shared concurrently across threads), reducing memory allocations but requiring the zip function
+     *     not to retain references to the array</li>
+     * <li>{@code false}: Creates a new array for each position, safer but uses more memory</li>
      * </ul>
      *
      * <p><b>&#9888;&#65039; Warning:</b> When {@code shareIntermediateArray} is {@code true}, the zip function must NOT
@@ -3567,7 +3785,7 @@ public final class Matrices {
      * @param <E> the type of exception that the zip function might throw
      * @param coll the collection of matrices to combine, must not be {@code null}, empty, or contain {@code null} elements
      * @param zipFunction the function that takes an array of bytes (one from each matrix) and returns a result of type R, must not be {@code null} and must be thread-safe if execution is parallelized
-     * @param shareIntermediateArray {@code true} to reuse the intermediate array (sequential execution only);
+     * @param shareIntermediateArray {@code true} to reuse a thread-confined intermediate array per task;
      *                               {@code false} to create new arrays for each position
      * @param targetElementType the class of the result element type; primitive scalar types will be auto-wrapped, must not be {@code null}
      *        or {@code void.class}
@@ -3581,8 +3799,9 @@ public final class Matrices {
      * @see #zipToObj(Collection, Throwables.ByteNFunction, Class)
      * @see #zip(Collection, Throwables.ByteBinaryOperator)
      */
-    public static <R, E extends Exception> Matrix<R> zipToObj(final Collection<ByteMatrix> coll, final Throwables.ByteNFunction<? extends R, E> zipFunction,
-            final boolean shareIntermediateArray, final Class<R> targetElementType) throws IllegalArgumentException, E, ArrayStoreException {
+    public static <R, E extends Exception> Matrix<R> zipToObj(final Collection<? extends ByteMatrix> coll,
+            final Throwables.ByteNFunction<? extends R, E> zipFunction, final boolean shareIntermediateArray, final Class<R> targetElementType)
+            throws IllegalArgumentException, E, ArrayStoreException {
         checkShapeForZip(coll);
         N.checkArgNotNull(zipFunction, cs.zipFunction);
         N.checkArgNotNull(targetElementType, cs.targetElementType);
@@ -3595,49 +3814,77 @@ public final class Matrices {
         final R[][] result = columnCount == 0 ? allocateMatrixArray(rowCount, 0, normalizedTargetType) : ResultRows.newTable(normalizedTargetType, rowCount);
 
         if (rowCount > 0 && columnCount > 0) {
-            final boolean parallel = shouldRunInParallel(saturatedMultiply(matrices[0].elementCount, size));
-            final byte[] sharedArray = !parallel && shareIntermediateArray ? new byte[size] : null;
+            final boolean parallel = shouldRunInParallelUnchecked(saturatedMultiply(matrices[0].elementCount, size));
 
-            forEachZipBlock(matrices[0], Long.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol) -> {
-                if (shouldHoistZipRows(toCol - fromCol, size, parallel)) {
-                    final byte[][] rows = new byte[size][];
+            forEachZipBlock(matrices[0], Integer.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol, traversal, batchCells) -> {
+                final boolean hoist = shouldHoistZipRows(toCol - fromCol, size, parallel);
+                final byte[][] rows = hoist ? new byte[size][] : null;
+                final byte[] taskShared = shareIntermediateArray ? new byte[size] : null;
+                final int colStep = traversal != null && toCol - fromCol > batchCells ? batchCells : toCol - fromCol;
 
-                    for (int i = fromRow; i < toRow; i++) {
+                for (int i = fromRow; i < toRow; i++) {
+                    if (traversal != null && traversal.stopped) {
+                        return;
+                    }
+
+                    if (hoist) {
                         for (int k = 0; k < size; k++) {
                             rows[k] = matrices[k].a[i];
                         }
+                    }
 
-                        final R[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, normalizedTargetType);
-
-                        for (int j = fromCol; j < toCol; j++) {
-                            final byte[] tmp = sharedArray == null ? new byte[size] : sharedArray;
-
-                            for (int k = 0; k < size; k++) {
-                                tmp[k] = rows[k][j];
-                            }
-
-                            resultRow[j] = zipFunction.apply(tmp);
+                    final byte[] firstTmp = taskShared == null ? new byte[size] : taskShared;
+                    if (hoist) {
+                        for (int k = 0; k < size; k++) {
+                            firstTmp[k] = rows[k][fromCol];
+                        }
+                    } else {
+                        for (int k = 0; k < size; k++) {
+                            firstTmp[k] = matrices[k].a[i][fromCol];
                         }
                     }
-                } else {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final R[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, normalizedTargetType);
 
-                        for (int j = fromCol; j < toCol; j++) {
-                            final byte[] tmp = sharedArray == null ? new byte[size] : sharedArray;
+                    final R first = zipFunction.apply(firstTmp);
+                    if (first != null && !normalizedTargetType.isInstance(first)) {
+                        throw new ArrayStoreException(first.getClass().getName());
+                    }
 
-                            for (int k = 0; k < size; k++) {
-                                tmp[k] = matrices[k].a[i][j];
+                    final R[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, normalizedTargetType);
+                    resultRow[fromCol] = first;
+
+                    for (int j = fromCol + 1; j < toCol;) {
+                        if (traversal != null && traversal.stopped) {
+                            return;
+                        }
+
+                        final int end = j + Math.min(toCol - j, colStep);
+                        if (hoist) {
+                            for (; j < end; j++) {
+                                final byte[] tmp = taskShared == null ? new byte[size] : taskShared;
+
+                                for (int k = 0; k < size; k++) {
+                                    tmp[k] = rows[k][j];
+                                }
+
+                                resultRow[j] = zipFunction.apply(tmp);
                             }
+                        } else {
+                            for (; j < end; j++) {
+                                final byte[] tmp = taskShared == null ? new byte[size] : taskShared;
 
-                            resultRow[j] = zipFunction.apply(tmp);
+                                for (int k = 0; k < size; k++) {
+                                    tmp[k] = matrices[k].a[i][j];
+                                }
+
+                                resultRow[j] = zipFunction.apply(tmp);
+                            }
                         }
                     }
                 }
             });
         }
 
-        return Matrix.newResult(result, normalizedTargetType, columnCount);
+        return Matrix.newResult(result, null, columnCount);
     }
 
     /**
@@ -3788,7 +4035,7 @@ public final class Matrices {
      * @see #zip(IntMatrix, IntMatrix, IntMatrix, Throwables.IntTernaryOperator)
      * @see #zipToObj(Collection, Throwables.IntNFunction, Class)
      */
-    public static <E extends Exception> IntMatrix zip(final Collection<IntMatrix> coll, final Throwables.IntBinaryOperator<E> zipFunction)
+    public static <E extends Exception> IntMatrix zip(final Collection<? extends IntMatrix> coll, final Throwables.IntBinaryOperator<E> zipFunction)
             throws IllegalArgumentException, E {
         checkShapeForZip(coll);
         N.checkArgNotNull(zipFunction, cs.zipFunction);
@@ -3812,42 +4059,67 @@ public final class Matrices {
         final int[][] result = columnCount == 0 ? IntMatrix.newRows(rowCount, 0) : new int[rowCount][];
 
         if (rowCount > 0 && columnCount > 0) {
-            final boolean parallel = shouldRunInParallel(saturatedMultiply(matrices[0].elementCount, size));
-            forEachZipBlock(matrices[0], Integer.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol) -> {
-                if (shouldHoistZipRows(toCol - fromCol, size, parallel)) {
-                    final int[][] rows = new int[size][];
+            final boolean parallel = shouldRunInParallelUnchecked(saturatedMultiply(matrices[0].elementCount, size));
+            forEachZipBlock(matrices[0], Integer.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol, traversal, batchCells) -> {
+                final boolean hoist = shouldHoistZipRows(toCol - fromCol, size, parallel);
+                final int[][] rows = hoist ? new int[size][] : null;
+                final int colStep = traversal != null && toCol - fromCol > batchCells ? batchCells : toCol - fromCol;
 
-                    for (int i = fromRow; i < toRow; i++) {
+                for (int i = fromRow; i < toRow; i++) {
+                    if (traversal != null && traversal.stopped) {
+                        return;
+                    }
+
+                    final int[] firstRow;
+                    if (hoist) {
                         for (int k = 0; k < size; k++) {
                             rows[k] = matrices[k].a[i];
                         }
+                        firstRow = rows[0];
+                    } else {
+                        firstRow = matrices[0].a[i];
+                    }
 
-                        final int[] firstRow = rows[0];
-                        final int[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, int[]::new);
-
-                        for (int j = fromCol; j < toCol; j++) {
-                            int zipped = firstRow[j];
-
-                            for (int k = 1; k < size; k++) {
-                                zipped = zipFunction.applyAsInt(zipped, rows[k][j]);
-                            }
-
-                            resultRow[j] = zipped;
+                    int first = firstRow[fromCol];
+                    if (hoist) {
+                        for (int k = 1; k < size; k++) {
+                            first = zipFunction.applyAsInt(first, rows[k][fromCol]);
+                        }
+                    } else {
+                        for (int k = 1; k < size; k++) {
+                            first = zipFunction.applyAsInt(first, matrices[k].a[i][fromCol]);
                         }
                     }
-                } else {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final int[] firstRow = matrices[0].a[i];
-                        final int[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, int[]::new);
 
-                        for (int j = fromCol; j < toCol; j++) {
-                            int zipped = firstRow[j];
+                    final int[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, int[]::new);
+                    resultRow[fromCol] = first;
 
-                            for (int k = 1; k < size; k++) {
-                                zipped = zipFunction.applyAsInt(zipped, matrices[k].a[i][j]);
+                    for (int j = fromCol + 1; j < toCol;) {
+                        if (traversal != null && traversal.stopped) {
+                            return;
+                        }
+
+                        final int end = j + Math.min(toCol - j, colStep);
+                        if (hoist) {
+                            for (; j < end; j++) {
+                                int zipped = firstRow[j];
+
+                                for (int k = 1; k < size; k++) {
+                                    zipped = zipFunction.applyAsInt(zipped, rows[k][j]);
+                                }
+
+                                resultRow[j] = zipped;
                             }
+                        } else {
+                            for (; j < end; j++) {
+                                int zipped = firstRow[j];
 
-                            resultRow[j] = zipped;
+                                for (int k = 1; k < size; k++) {
+                                    zipped = zipFunction.applyAsInt(zipped, matrices[k].a[i][j]);
+                                }
+
+                                resultRow[j] = zipped;
+                            }
                         }
                     }
                 }
@@ -3916,14 +4188,29 @@ public final class Matrices {
 
         if (rowCount > 0 && columnCount > 0) {
             final boolean parallel = shouldRunInParallel(a);
-            forEachZipBlock(a, Long.BYTES, 1, parallel, (fromRow, toRow, fromCol, toCol) -> {
+            forEachZipBlock(a, Long.BYTES, 1, parallel, (fromRow, toRow, fromCol, toCol, traversal, batchCells) -> {
+                final int colStep = traversal != null && toCol - fromCol > batchCells ? batchCells : toCol - fromCol;
+
                 for (int i = fromRow; i < toRow; i++) {
+                    if (traversal != null && traversal.stopped) {
+                        return;
+                    }
+
                     final int[] aRow = aa[i];
                     final int[] bRow = ba[i];
+                    final long first = zipFunction.apply(aRow[fromCol], bRow[fromCol]);
                     final long[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, long[]::new);
+                    resultRow[fromCol] = first;
 
-                    for (int j = fromCol; j < toCol; j++) {
-                        resultRow[j] = zipFunction.apply(aRow[j], bRow[j]);
+                    for (int j = fromCol + 1; j < toCol;) {
+                        if (traversal != null && traversal.stopped) {
+                            return;
+                        }
+
+                        final int end = j + Math.min(toCol - j, colStep);
+                        for (; j < end; j++) {
+                            resultRow[j] = zipFunction.apply(aRow[j], bRow[j]);
+                        }
                     }
                 }
             });
@@ -3996,15 +4283,30 @@ public final class Matrices {
 
         if (rowCount > 0 && columnCount > 0) {
             final boolean parallel = shouldRunInParallel(a);
-            forEachZipBlock(a, Long.BYTES, 1, parallel, (fromRow, toRow, fromCol, toCol) -> {
+            forEachZipBlock(a, Long.BYTES, 1, parallel, (fromRow, toRow, fromCol, toCol, traversal, batchCells) -> {
+                final int colStep = traversal != null && toCol - fromCol > batchCells ? batchCells : toCol - fromCol;
+
                 for (int i = fromRow; i < toRow; i++) {
+                    if (traversal != null && traversal.stopped) {
+                        return;
+                    }
+
                     final int[] aRow = aa[i];
                     final int[] bRow = ba[i];
                     final int[] cRow = ca[i];
+                    final long first = zipFunction.apply(aRow[fromCol], bRow[fromCol], cRow[fromCol]);
                     final long[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, long[]::new);
+                    resultRow[fromCol] = first;
 
-                    for (int j = fromCol; j < toCol; j++) {
-                        resultRow[j] = zipFunction.apply(aRow[j], bRow[j], cRow[j]);
+                    for (int j = fromCol + 1; j < toCol;) {
+                        if (traversal != null && traversal.stopped) {
+                            return;
+                        }
+
+                        final int end = j + Math.min(toCol - j, colStep);
+                        for (; j < end; j++) {
+                            resultRow[j] = zipFunction.apply(aRow[j], bRow[j], cRow[j]);
+                        }
                     }
                 }
             });
@@ -4062,7 +4364,7 @@ public final class Matrices {
      * @see #zipToLong(Collection, Throwables.IntNFunction, boolean)
      * @see #zipToLong(IntMatrix, IntMatrix, Throwables.IntBiFunction)
      */
-    public static <E extends Exception> LongMatrix zipToLong(final Collection<IntMatrix> coll, final Throwables.IntNFunction<Long, E> zipFunction)
+    public static <E extends Exception> LongMatrix zipToLong(final Collection<? extends IntMatrix> coll, final Throwables.IntNFunction<Long, E> zipFunction)
             throws IllegalArgumentException, E, NullPointerException {
         return zipToLong(coll, zipFunction, false);
     }
@@ -4075,9 +4377,10 @@ public final class Matrices {
      * (one from each matrix at each position) and returns a {@code Long}. The {@code shareIntermediateArray}
      * parameter controls memory optimization:</p>
      * <ul>
-     * <li>{@code true} and sequential execution: Reuses the same intermediate array for all positions,
-     *     reducing memory allocations but requiring the zip function to not retain references to the array</li>
-     * <li>{@code false} or parallel execution: Creates a new array for each position, safer but uses more memory</li>
+     * <li>{@code true}: Reuses one thread-confined intermediate array per execution task across positions
+     *     (never shared concurrently across threads), reducing memory allocations but requiring the zip function
+     *     not to retain references to the array</li>
+     * <li>{@code false}: Creates a new array for each position, safer but uses more memory</li>
      * </ul>
      *
      * <p><b>&#9888;&#65039; Warning:</b> When {@code shareIntermediateArray} is {@code true}, the zip function must NOT
@@ -4118,7 +4421,7 @@ public final class Matrices {
      * @param <E> the type of exception that the zip function might throw
      * @param coll the collection of matrices to combine, must not be {@code null}, empty, or contain {@code null} elements
      * @param zipFunction the function that takes an array of integers and returns a non-{@code null} {@code Long}; must not be {@code null} and must be thread-safe if execution is parallelized
-     * @param shareIntermediateArray {@code true} to reuse the intermediate array (sequential execution only);
+     * @param shareIntermediateArray {@code true} to reuse a thread-confined intermediate array per task;
      *                               {@code false} to create new arrays for each position
      * @return a {@link LongMatrix} with the combined values, never {@code null}
      * @throws IllegalArgumentException if {@code coll} is {@code null}, empty, or contains {@code null} elements; if matrices have different
@@ -4128,7 +4431,7 @@ public final class Matrices {
      * @see #zipToLong(Collection, Throwables.IntNFunction)
      * @see #zipToLong(IntMatrix, IntMatrix, Throwables.IntBiFunction)
      */
-    public static <E extends Exception> LongMatrix zipToLong(final Collection<IntMatrix> coll, final Throwables.IntNFunction<Long, E> zipFunction,
+    public static <E extends Exception> LongMatrix zipToLong(final Collection<? extends IntMatrix> coll, final Throwables.IntNFunction<Long, E> zipFunction,
             final boolean shareIntermediateArray) throws IllegalArgumentException, E, NullPointerException {
         checkShapeForZip(coll);
         N.checkArgNotNull(zipFunction, cs.zipFunction);
@@ -4145,42 +4448,66 @@ public final class Matrices {
         final long[][] result = columnCount == 0 ? LongMatrix.newRows(rowCount, 0) : new long[rowCount][];
 
         if (rowCount > 0 && columnCount > 0) {
-            final boolean parallel = shouldRunInParallel(saturatedMultiply(matrices[0].elementCount, size));
-            final int[] sharedArray = !parallel && shareIntermediateArray ? new int[size] : null;
+            final boolean parallel = shouldRunInParallelUnchecked(saturatedMultiply(matrices[0].elementCount, size));
 
-            forEachZipBlock(matrices[0], Long.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol) -> {
-                if (shouldHoistZipRows(toCol - fromCol, size, parallel)) {
-                    final int[][] rows = new int[size][];
+            forEachZipBlock(matrices[0], Long.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol, traversal, batchCells) -> {
+                final boolean hoist = shouldHoistZipRows(toCol - fromCol, size, parallel);
+                final int[][] rows = hoist ? new int[size][] : null;
+                final int[] taskShared = shareIntermediateArray ? new int[size] : null;
+                final int colStep = traversal != null && toCol - fromCol > batchCells ? batchCells : toCol - fromCol;
 
-                    for (int i = fromRow; i < toRow; i++) {
+                for (int i = fromRow; i < toRow; i++) {
+                    if (traversal != null && traversal.stopped) {
+                        return;
+                    }
+
+                    if (hoist) {
                         for (int k = 0; k < size; k++) {
                             rows[k] = matrices[k].a[i];
                         }
+                    }
 
-                        final long[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, long[]::new);
-
-                        for (int j = fromCol; j < toCol; j++) {
-                            final int[] tmp = sharedArray == null ? new int[size] : sharedArray;
-
-                            for (int k = 0; k < size; k++) {
-                                tmp[k] = rows[k][j];
-                            }
-
-                            resultRow[j] = zipFunction.apply(tmp);
+                    final int[] firstTmp = taskShared == null ? new int[size] : taskShared;
+                    if (hoist) {
+                        for (int k = 0; k < size; k++) {
+                            firstTmp[k] = rows[k][fromCol];
+                        }
+                    } else {
+                        for (int k = 0; k < size; k++) {
+                            firstTmp[k] = matrices[k].a[i][fromCol];
                         }
                     }
-                } else {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final long[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, long[]::new);
 
-                        for (int j = fromCol; j < toCol; j++) {
-                            final int[] tmp = sharedArray == null ? new int[size] : sharedArray;
+                    final long first = zipFunction.apply(firstTmp);
+                    final long[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, long[]::new);
+                    resultRow[fromCol] = first;
 
-                            for (int k = 0; k < size; k++) {
-                                tmp[k] = matrices[k].a[i][j];
+                    for (int j = fromCol + 1; j < toCol;) {
+                        if (traversal != null && traversal.stopped) {
+                            return;
+                        }
+
+                        final int end = j + Math.min(toCol - j, colStep);
+                        if (hoist) {
+                            for (; j < end; j++) {
+                                final int[] tmp = taskShared == null ? new int[size] : taskShared;
+
+                                for (int k = 0; k < size; k++) {
+                                    tmp[k] = rows[k][j];
+                                }
+
+                                resultRow[j] = zipFunction.apply(tmp);
                             }
+                        } else {
+                            for (; j < end; j++) {
+                                final int[] tmp = taskShared == null ? new int[size] : taskShared;
 
-                            resultRow[j] = zipFunction.apply(tmp);
+                                for (int k = 0; k < size; k++) {
+                                    tmp[k] = matrices[k].a[i][j];
+                                }
+
+                                resultRow[j] = zipFunction.apply(tmp);
+                            }
                         }
                     }
                 }
@@ -4250,14 +4577,29 @@ public final class Matrices {
 
         if (rowCount > 0 && columnCount > 0) {
             final boolean parallel = shouldRunInParallel(a);
-            forEachZipBlock(a, Double.BYTES, 1, parallel, (fromRow, toRow, fromCol, toCol) -> {
+            forEachZipBlock(a, Double.BYTES, 1, parallel, (fromRow, toRow, fromCol, toCol, traversal, batchCells) -> {
+                final int colStep = traversal != null && toCol - fromCol > batchCells ? batchCells : toCol - fromCol;
+
                 for (int i = fromRow; i < toRow; i++) {
+                    if (traversal != null && traversal.stopped) {
+                        return;
+                    }
+
                     final int[] aRow = aa[i];
                     final int[] bRow = ba[i];
+                    final double first = zipFunction.apply(aRow[fromCol], bRow[fromCol]);
                     final double[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, double[]::new);
+                    resultRow[fromCol] = first;
 
-                    for (int j = fromCol; j < toCol; j++) {
-                        resultRow[j] = zipFunction.apply(aRow[j], bRow[j]);
+                    for (int j = fromCol + 1; j < toCol;) {
+                        if (traversal != null && traversal.stopped) {
+                            return;
+                        }
+
+                        final int end = j + Math.min(toCol - j, colStep);
+                        for (; j < end; j++) {
+                            resultRow[j] = zipFunction.apply(aRow[j], bRow[j]);
+                        }
                     }
                 }
             });
@@ -4330,15 +4672,30 @@ public final class Matrices {
 
         if (rowCount > 0 && columnCount > 0) {
             final boolean parallel = shouldRunInParallel(a);
-            forEachZipBlock(a, Double.BYTES, 1, parallel, (fromRow, toRow, fromCol, toCol) -> {
+            forEachZipBlock(a, Double.BYTES, 1, parallel, (fromRow, toRow, fromCol, toCol, traversal, batchCells) -> {
+                final int colStep = traversal != null && toCol - fromCol > batchCells ? batchCells : toCol - fromCol;
+
                 for (int i = fromRow; i < toRow; i++) {
+                    if (traversal != null && traversal.stopped) {
+                        return;
+                    }
+
                     final int[] aRow = aa[i];
                     final int[] bRow = ba[i];
                     final int[] cRow = ca[i];
+                    final double first = zipFunction.apply(aRow[fromCol], bRow[fromCol], cRow[fromCol]);
                     final double[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, double[]::new);
+                    resultRow[fromCol] = first;
 
-                    for (int j = fromCol; j < toCol; j++) {
-                        resultRow[j] = zipFunction.apply(aRow[j], bRow[j], cRow[j]);
+                    for (int j = fromCol + 1; j < toCol;) {
+                        if (traversal != null && traversal.stopped) {
+                            return;
+                        }
+
+                        final int end = j + Math.min(toCol - j, colStep);
+                        for (; j < end; j++) {
+                            resultRow[j] = zipFunction.apply(aRow[j], bRow[j], cRow[j]);
+                        }
                     }
                 }
             });
@@ -4391,8 +4748,8 @@ public final class Matrices {
      * @see #zipToDouble(Collection, Throwables.IntNFunction, boolean)
      * @see #zipToDouble(IntMatrix, IntMatrix, Throwables.IntBiFunction)
      */
-    public static <E extends Exception> DoubleMatrix zipToDouble(final Collection<IntMatrix> coll, final Throwables.IntNFunction<Double, E> zipFunction)
-            throws IllegalArgumentException, E, NullPointerException {
+    public static <E extends Exception> DoubleMatrix zipToDouble(final Collection<? extends IntMatrix> coll,
+            final Throwables.IntNFunction<Double, E> zipFunction) throws IllegalArgumentException, E, NullPointerException {
         return zipToDouble(coll, zipFunction, false);
     }
 
@@ -4404,9 +4761,10 @@ public final class Matrices {
      * (one from each matrix at each position) and returns a {@code Double}. The {@code shareIntermediateArray}
      * parameter controls memory optimization:</p>
      * <ul>
-     * <li>{@code true} and sequential execution: Reuses the same intermediate array for all positions,
-     *     reducing memory allocations but requiring the zip function to not retain references to the array</li>
-     * <li>{@code false} or parallel execution: Creates a new array for each position, safer but uses more memory</li>
+     * <li>{@code true}: Reuses one thread-confined intermediate array per execution task across positions
+     *     (never shared concurrently across threads), reducing memory allocations but requiring the zip function
+     *     not to retain references to the array</li>
+     * <li>{@code false}: Creates a new array for each position, safer but uses more memory</li>
      * </ul>
      *
      * <p><b>&#9888;&#65039; Warning:</b> When {@code shareIntermediateArray} is {@code true}, the zip function must NOT
@@ -4444,7 +4802,7 @@ public final class Matrices {
      * @param <E> the type of exception that the zip function might throw
      * @param coll the collection of matrices to combine, must not be {@code null}, empty, or contain {@code null} elements
      * @param zipFunction the function that takes an array of integers and returns a non-{@code null} {@code Double}; must not be {@code null} and must be thread-safe if execution is parallelized
-     * @param shareIntermediateArray {@code true} to reuse the intermediate array (sequential execution only);
+     * @param shareIntermediateArray {@code true} to reuse a thread-confined intermediate array per task;
      *                               {@code false} to create new arrays for each position
      * @return a {@link DoubleMatrix} with the combined values, never {@code null}
      * @throws IllegalArgumentException if {@code coll} is {@code null}, empty, or contains {@code null} elements; if matrices have different
@@ -4454,8 +4812,9 @@ public final class Matrices {
      * @see #zipToDouble(Collection, Throwables.IntNFunction)
      * @see #zipToDouble(IntMatrix, IntMatrix, Throwables.IntBiFunction)
      */
-    public static <E extends Exception> DoubleMatrix zipToDouble(final Collection<IntMatrix> coll, final Throwables.IntNFunction<Double, E> zipFunction,
-            final boolean shareIntermediateArray) throws IllegalArgumentException, E, NullPointerException {
+    public static <E extends Exception> DoubleMatrix zipToDouble(final Collection<? extends IntMatrix> coll,
+            final Throwables.IntNFunction<Double, E> zipFunction, final boolean shareIntermediateArray)
+            throws IllegalArgumentException, E, NullPointerException {
         checkShapeForZip(coll);
         N.checkArgNotNull(zipFunction, cs.zipFunction);
         final IntMatrix[] matrices = snapshotSameShapeForZip(coll, EMPTY_INT_MATRICES);
@@ -4471,42 +4830,66 @@ public final class Matrices {
         final double[][] result = columnCount == 0 ? DoubleMatrix.newRows(rowCount, 0) : new double[rowCount][];
 
         if (rowCount > 0 && columnCount > 0) {
-            final boolean parallel = shouldRunInParallel(saturatedMultiply(matrices[0].elementCount, size));
-            final int[] sharedArray = !parallel && shareIntermediateArray ? new int[size] : null;
+            final boolean parallel = shouldRunInParallelUnchecked(saturatedMultiply(matrices[0].elementCount, size));
 
-            forEachZipBlock(matrices[0], Double.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol) -> {
-                if (shouldHoistZipRows(toCol - fromCol, size, parallel)) {
-                    final int[][] rows = new int[size][];
+            forEachZipBlock(matrices[0], Double.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol, traversal, batchCells) -> {
+                final boolean hoist = shouldHoistZipRows(toCol - fromCol, size, parallel);
+                final int[][] rows = hoist ? new int[size][] : null;
+                final int[] taskShared = shareIntermediateArray ? new int[size] : null;
+                final int colStep = traversal != null && toCol - fromCol > batchCells ? batchCells : toCol - fromCol;
 
-                    for (int i = fromRow; i < toRow; i++) {
+                for (int i = fromRow; i < toRow; i++) {
+                    if (traversal != null && traversal.stopped) {
+                        return;
+                    }
+
+                    if (hoist) {
                         for (int k = 0; k < size; k++) {
                             rows[k] = matrices[k].a[i];
                         }
+                    }
 
-                        final double[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, double[]::new);
-
-                        for (int j = fromCol; j < toCol; j++) {
-                            final int[] tmp = sharedArray == null ? new int[size] : sharedArray;
-
-                            for (int k = 0; k < size; k++) {
-                                tmp[k] = rows[k][j];
-                            }
-
-                            resultRow[j] = zipFunction.apply(tmp);
+                    final int[] firstTmp = taskShared == null ? new int[size] : taskShared;
+                    if (hoist) {
+                        for (int k = 0; k < size; k++) {
+                            firstTmp[k] = rows[k][fromCol];
+                        }
+                    } else {
+                        for (int k = 0; k < size; k++) {
+                            firstTmp[k] = matrices[k].a[i][fromCol];
                         }
                     }
-                } else {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final double[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, double[]::new);
 
-                        for (int j = fromCol; j < toCol; j++) {
-                            final int[] tmp = sharedArray == null ? new int[size] : sharedArray;
+                    final double first = zipFunction.apply(firstTmp);
+                    final double[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, double[]::new);
+                    resultRow[fromCol] = first;
 
-                            for (int k = 0; k < size; k++) {
-                                tmp[k] = matrices[k].a[i][j];
+                    for (int j = fromCol + 1; j < toCol;) {
+                        if (traversal != null && traversal.stopped) {
+                            return;
+                        }
+
+                        final int end = j + Math.min(toCol - j, colStep);
+                        if (hoist) {
+                            for (; j < end; j++) {
+                                final int[] tmp = taskShared == null ? new int[size] : taskShared;
+
+                                for (int k = 0; k < size; k++) {
+                                    tmp[k] = rows[k][j];
+                                }
+
+                                resultRow[j] = zipFunction.apply(tmp);
                             }
+                        } else {
+                            for (; j < end; j++) {
+                                final int[] tmp = taskShared == null ? new int[size] : taskShared;
 
-                            resultRow[j] = zipFunction.apply(tmp);
+                                for (int k = 0; k < size; k++) {
+                                    tmp[k] = matrices[k].a[i][j];
+                                }
+
+                                resultRow[j] = zipFunction.apply(tmp);
+                            }
                         }
                     }
                 }
@@ -4569,8 +4952,9 @@ public final class Matrices {
      * @see #zipToObj(Collection, Throwables.IntNFunction, boolean, Class)
      * @see #zip(Collection, Throwables.IntBinaryOperator)
      */
-    public static <R, E extends Exception> Matrix<R> zipToObj(final Collection<IntMatrix> coll, final Throwables.IntNFunction<? extends R, E> zipFunction,
-            final Class<R> targetElementType) throws IllegalArgumentException, E, ArrayStoreException {
+    public static <R, E extends Exception> Matrix<R> zipToObj(final Collection<? extends IntMatrix> coll,
+            final Throwables.IntNFunction<? extends R, E> zipFunction, final Class<R> targetElementType)
+            throws IllegalArgumentException, E, ArrayStoreException {
         return zipToObj(coll, zipFunction, false, targetElementType);
     }
 
@@ -4582,9 +4966,10 @@ public final class Matrices {
      * (one from each matrix at each position). The {@code shareIntermediateArray} parameter controls
      * memory optimization:</p>
      * <ul>
-     * <li>{@code true} and sequential execution: Reuses the same intermediate array for all positions,
-     *     reducing memory allocations but requiring the zip function to not retain references to the array</li>
-     * <li>{@code false} or parallel execution: Creates a new array for each position, safer but uses more memory</li>
+     * <li>{@code true}: Reuses one thread-confined intermediate array per execution task across positions
+     *     (never shared concurrently across threads), reducing memory allocations but requiring the zip function
+     *     not to retain references to the array</li>
+     * <li>{@code false}: Creates a new array for each position, safer but uses more memory</li>
      * </ul>
      *
      * <p><b>&#9888;&#65039; Warning:</b> When {@code shareIntermediateArray} is {@code true}, the zip function must NOT
@@ -4623,7 +5008,7 @@ public final class Matrices {
      * @param <E> the type of exception that the zip function might throw
      * @param coll the collection of matrices to combine, must not be {@code null}, empty, or contain {@code null} elements
      * @param zipFunction the function that takes an array of integers (one from each matrix) and returns a result of type R, must not be {@code null} and must be thread-safe if execution is parallelized
-     * @param shareIntermediateArray {@code true} to reuse the intermediate array (sequential execution only);
+     * @param shareIntermediateArray {@code true} to reuse a thread-confined intermediate array per task;
      *                               {@code false} to create new arrays for each position
      * @param targetElementType the class of the result element type; primitive scalar types will be auto-wrapped, must not be {@code null}
      *        or {@code void.class}
@@ -4637,8 +5022,9 @@ public final class Matrices {
      * @see #zipToObj(Collection, Throwables.IntNFunction, Class)
      * @see #zip(Collection, Throwables.IntBinaryOperator)
      */
-    public static <R, E extends Exception> Matrix<R> zipToObj(final Collection<IntMatrix> coll, final Throwables.IntNFunction<? extends R, E> zipFunction,
-            final boolean shareIntermediateArray, final Class<R> targetElementType) throws IllegalArgumentException, E, ArrayStoreException {
+    public static <R, E extends Exception> Matrix<R> zipToObj(final Collection<? extends IntMatrix> coll,
+            final Throwables.IntNFunction<? extends R, E> zipFunction, final boolean shareIntermediateArray, final Class<R> targetElementType)
+            throws IllegalArgumentException, E, ArrayStoreException {
         checkShapeForZip(coll);
         N.checkArgNotNull(zipFunction, cs.zipFunction);
         N.checkArgNotNull(targetElementType, cs.targetElementType);
@@ -4651,49 +5037,77 @@ public final class Matrices {
         final R[][] result = columnCount == 0 ? allocateMatrixArray(rowCount, 0, normalizedTargetType) : ResultRows.newTable(normalizedTargetType, rowCount);
 
         if (rowCount > 0 && columnCount > 0) {
-            final boolean parallel = shouldRunInParallel(saturatedMultiply(matrices[0].elementCount, size));
-            final int[] sharedArray = !parallel && shareIntermediateArray ? new int[size] : null;
+            final boolean parallel = shouldRunInParallelUnchecked(saturatedMultiply(matrices[0].elementCount, size));
 
-            forEachZipBlock(matrices[0], Long.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol) -> {
-                if (shouldHoistZipRows(toCol - fromCol, size, parallel)) {
-                    final int[][] rows = new int[size][];
+            forEachZipBlock(matrices[0], Integer.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol, traversal, batchCells) -> {
+                final boolean hoist = shouldHoistZipRows(toCol - fromCol, size, parallel);
+                final int[][] rows = hoist ? new int[size][] : null;
+                final int[] taskShared = shareIntermediateArray ? new int[size] : null;
+                final int colStep = traversal != null && toCol - fromCol > batchCells ? batchCells : toCol - fromCol;
 
-                    for (int i = fromRow; i < toRow; i++) {
+                for (int i = fromRow; i < toRow; i++) {
+                    if (traversal != null && traversal.stopped) {
+                        return;
+                    }
+
+                    if (hoist) {
                         for (int k = 0; k < size; k++) {
                             rows[k] = matrices[k].a[i];
                         }
+                    }
 
-                        final R[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, normalizedTargetType);
-
-                        for (int j = fromCol; j < toCol; j++) {
-                            final int[] tmp = sharedArray == null ? new int[size] : sharedArray;
-
-                            for (int k = 0; k < size; k++) {
-                                tmp[k] = rows[k][j];
-                            }
-
-                            resultRow[j] = zipFunction.apply(tmp);
+                    final int[] firstTmp = taskShared == null ? new int[size] : taskShared;
+                    if (hoist) {
+                        for (int k = 0; k < size; k++) {
+                            firstTmp[k] = rows[k][fromCol];
+                        }
+                    } else {
+                        for (int k = 0; k < size; k++) {
+                            firstTmp[k] = matrices[k].a[i][fromCol];
                         }
                     }
-                } else {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final R[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, normalizedTargetType);
 
-                        for (int j = fromCol; j < toCol; j++) {
-                            final int[] tmp = sharedArray == null ? new int[size] : sharedArray;
+                    final R first = zipFunction.apply(firstTmp);
+                    if (first != null && !normalizedTargetType.isInstance(first)) {
+                        throw new ArrayStoreException(first.getClass().getName());
+                    }
 
-                            for (int k = 0; k < size; k++) {
-                                tmp[k] = matrices[k].a[i][j];
+                    final R[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, normalizedTargetType);
+                    resultRow[fromCol] = first;
+
+                    for (int j = fromCol + 1; j < toCol;) {
+                        if (traversal != null && traversal.stopped) {
+                            return;
+                        }
+
+                        final int end = j + Math.min(toCol - j, colStep);
+                        if (hoist) {
+                            for (; j < end; j++) {
+                                final int[] tmp = taskShared == null ? new int[size] : taskShared;
+
+                                for (int k = 0; k < size; k++) {
+                                    tmp[k] = rows[k][j];
+                                }
+
+                                resultRow[j] = zipFunction.apply(tmp);
                             }
+                        } else {
+                            for (; j < end; j++) {
+                                final int[] tmp = taskShared == null ? new int[size] : taskShared;
 
-                            resultRow[j] = zipFunction.apply(tmp);
+                                for (int k = 0; k < size; k++) {
+                                    tmp[k] = matrices[k].a[i][j];
+                                }
+
+                                resultRow[j] = zipFunction.apply(tmp);
+                            }
                         }
                     }
                 }
             });
         }
 
-        return Matrix.newResult(result, normalizedTargetType, columnCount);
+        return Matrix.newResult(result, null, columnCount);
     }
 
     /**
@@ -4844,7 +5258,7 @@ public final class Matrices {
      * @see #zip(LongMatrix, LongMatrix, LongMatrix, Throwables.LongTernaryOperator)
      * @see #zipToObj(Collection, Throwables.LongNFunction, Class)
      */
-    public static <E extends Exception> LongMatrix zip(final Collection<LongMatrix> coll, final Throwables.LongBinaryOperator<E> zipFunction)
+    public static <E extends Exception> LongMatrix zip(final Collection<? extends LongMatrix> coll, final Throwables.LongBinaryOperator<E> zipFunction)
             throws IllegalArgumentException, E {
         checkShapeForZip(coll);
         N.checkArgNotNull(zipFunction, cs.zipFunction);
@@ -4868,42 +5282,67 @@ public final class Matrices {
         final long[][] result = columnCount == 0 ? LongMatrix.newRows(rowCount, 0) : new long[rowCount][];
 
         if (rowCount > 0 && columnCount > 0) {
-            final boolean parallel = shouldRunInParallel(saturatedMultiply(matrices[0].elementCount, size));
-            forEachZipBlock(matrices[0], Long.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol) -> {
-                if (shouldHoistZipRows(toCol - fromCol, size, parallel)) {
-                    final long[][] rows = new long[size][];
+            final boolean parallel = shouldRunInParallelUnchecked(saturatedMultiply(matrices[0].elementCount, size));
+            forEachZipBlock(matrices[0], Long.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol, traversal, batchCells) -> {
+                final boolean hoist = shouldHoistZipRows(toCol - fromCol, size, parallel);
+                final long[][] rows = hoist ? new long[size][] : null;
+                final int colStep = traversal != null && toCol - fromCol > batchCells ? batchCells : toCol - fromCol;
 
-                    for (int i = fromRow; i < toRow; i++) {
+                for (int i = fromRow; i < toRow; i++) {
+                    if (traversal != null && traversal.stopped) {
+                        return;
+                    }
+
+                    final long[] firstRow;
+                    if (hoist) {
                         for (int k = 0; k < size; k++) {
                             rows[k] = matrices[k].a[i];
                         }
+                        firstRow = rows[0];
+                    } else {
+                        firstRow = matrices[0].a[i];
+                    }
 
-                        final long[] firstRow = rows[0];
-                        final long[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, long[]::new);
-
-                        for (int j = fromCol; j < toCol; j++) {
-                            long zipped = firstRow[j];
-
-                            for (int k = 1; k < size; k++) {
-                                zipped = zipFunction.applyAsLong(zipped, rows[k][j]);
-                            }
-
-                            resultRow[j] = zipped;
+                    long first = firstRow[fromCol];
+                    if (hoist) {
+                        for (int k = 1; k < size; k++) {
+                            first = zipFunction.applyAsLong(first, rows[k][fromCol]);
+                        }
+                    } else {
+                        for (int k = 1; k < size; k++) {
+                            first = zipFunction.applyAsLong(first, matrices[k].a[i][fromCol]);
                         }
                     }
-                } else {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final long[] firstRow = matrices[0].a[i];
-                        final long[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, long[]::new);
 
-                        for (int j = fromCol; j < toCol; j++) {
-                            long zipped = firstRow[j];
+                    final long[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, long[]::new);
+                    resultRow[fromCol] = first;
 
-                            for (int k = 1; k < size; k++) {
-                                zipped = zipFunction.applyAsLong(zipped, matrices[k].a[i][j]);
+                    for (int j = fromCol + 1; j < toCol;) {
+                        if (traversal != null && traversal.stopped) {
+                            return;
+                        }
+
+                        final int end = j + Math.min(toCol - j, colStep);
+                        if (hoist) {
+                            for (; j < end; j++) {
+                                long zipped = firstRow[j];
+
+                                for (int k = 1; k < size; k++) {
+                                    zipped = zipFunction.applyAsLong(zipped, rows[k][j]);
+                                }
+
+                                resultRow[j] = zipped;
                             }
+                        } else {
+                            for (; j < end; j++) {
+                                long zipped = firstRow[j];
 
-                            resultRow[j] = zipped;
+                                for (int k = 1; k < size; k++) {
+                                    zipped = zipFunction.applyAsLong(zipped, matrices[k].a[i][j]);
+                                }
+
+                                resultRow[j] = zipped;
+                            }
                         }
                     }
                 }
@@ -4974,14 +5413,29 @@ public final class Matrices {
 
         if (rowCount > 0 && columnCount > 0) {
             final boolean parallel = shouldRunInParallel(a);
-            forEachZipBlock(a, Double.BYTES, 1, parallel, (fromRow, toRow, fromCol, toCol) -> {
+            forEachZipBlock(a, Double.BYTES, 1, parallel, (fromRow, toRow, fromCol, toCol, traversal, batchCells) -> {
+                final int colStep = traversal != null && toCol - fromCol > batchCells ? batchCells : toCol - fromCol;
+
                 for (int i = fromRow; i < toRow; i++) {
+                    if (traversal != null && traversal.stopped) {
+                        return;
+                    }
+
                     final long[] aRow = aa[i];
                     final long[] bRow = ba[i];
+                    final double first = zipFunction.apply(aRow[fromCol], bRow[fromCol]);
                     final double[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, double[]::new);
+                    resultRow[fromCol] = first;
 
-                    for (int j = fromCol; j < toCol; j++) {
-                        resultRow[j] = zipFunction.apply(aRow[j], bRow[j]);
+                    for (int j = fromCol + 1; j < toCol;) {
+                        if (traversal != null && traversal.stopped) {
+                            return;
+                        }
+
+                        final int end = j + Math.min(toCol - j, colStep);
+                        for (; j < end; j++) {
+                            resultRow[j] = zipFunction.apply(aRow[j], bRow[j]);
+                        }
                     }
                 }
             });
@@ -5054,15 +5508,30 @@ public final class Matrices {
 
         if (rowCount > 0 && columnCount > 0) {
             final boolean parallel = shouldRunInParallel(a);
-            forEachZipBlock(a, Double.BYTES, 1, parallel, (fromRow, toRow, fromCol, toCol) -> {
+            forEachZipBlock(a, Double.BYTES, 1, parallel, (fromRow, toRow, fromCol, toCol, traversal, batchCells) -> {
+                final int colStep = traversal != null && toCol - fromCol > batchCells ? batchCells : toCol - fromCol;
+
                 for (int i = fromRow; i < toRow; i++) {
+                    if (traversal != null && traversal.stopped) {
+                        return;
+                    }
+
                     final long[] aRow = aa[i];
                     final long[] bRow = ba[i];
                     final long[] cRow = ca[i];
+                    final double first = zipFunction.apply(aRow[fromCol], bRow[fromCol], cRow[fromCol]);
                     final double[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, double[]::new);
+                    resultRow[fromCol] = first;
 
-                    for (int j = fromCol; j < toCol; j++) {
-                        resultRow[j] = zipFunction.apply(aRow[j], bRow[j], cRow[j]);
+                    for (int j = fromCol + 1; j < toCol;) {
+                        if (traversal != null && traversal.stopped) {
+                            return;
+                        }
+
+                        final int end = j + Math.min(toCol - j, colStep);
+                        for (; j < end; j++) {
+                            resultRow[j] = zipFunction.apply(aRow[j], bRow[j], cRow[j]);
+                        }
                     }
                 }
             });
@@ -5115,8 +5584,8 @@ public final class Matrices {
      * @see #zipToDouble(Collection, Throwables.LongNFunction, boolean)
      * @see #zipToDouble(LongMatrix, LongMatrix, Throwables.LongBiFunction)
      */
-    public static <E extends Exception> DoubleMatrix zipToDouble(final Collection<LongMatrix> coll, final Throwables.LongNFunction<Double, E> zipFunction)
-            throws IllegalArgumentException, E, NullPointerException {
+    public static <E extends Exception> DoubleMatrix zipToDouble(final Collection<? extends LongMatrix> coll,
+            final Throwables.LongNFunction<Double, E> zipFunction) throws IllegalArgumentException, E, NullPointerException {
         return zipToDouble(coll, zipFunction, false);
     }
 
@@ -5128,9 +5597,10 @@ public final class Matrices {
      * (one from each matrix at each position) and returns a {@code Double}. The {@code shareIntermediateArray}
      * parameter controls memory optimization:</p>
      * <ul>
-     * <li>{@code true} and sequential execution: Reuses the same intermediate array for all positions,
-     *     reducing memory allocations but requiring the zip function to not retain references to the array</li>
-     * <li>{@code false} or parallel execution: Creates a new array for each position, safer but uses more memory</li>
+     * <li>{@code true}: Reuses one thread-confined intermediate array per execution task across positions
+     *     (never shared concurrently across threads), reducing memory allocations but requiring the zip function
+     *     not to retain references to the array</li>
+     * <li>{@code false}: Creates a new array for each position, safer but uses more memory</li>
      * </ul>
      *
      * <p><b>&#9888;&#65039; Warning:</b> When {@code shareIntermediateArray} is {@code true}, the zip function must NOT
@@ -5167,7 +5637,7 @@ public final class Matrices {
      * @param <E> the type of exception that the zip function might throw
      * @param coll the collection of matrices to combine, must not be {@code null}, empty, or contain {@code null} elements
      * @param zipFunction the function that takes an array of longs and returns a non-{@code null} {@code Double}; must not be {@code null} and must be thread-safe if execution is parallelized
-     * @param shareIntermediateArray {@code true} to reuse the intermediate array (sequential execution only);
+     * @param shareIntermediateArray {@code true} to reuse a thread-confined intermediate array per task;
      *                               {@code false} to create new arrays for each position
      * @return a {@link DoubleMatrix} with the combined values, never {@code null}
      * @throws IllegalArgumentException if {@code coll} is {@code null}, empty, or contains {@code null} elements; if matrices have different
@@ -5177,8 +5647,9 @@ public final class Matrices {
      * @see #zipToDouble(Collection, Throwables.LongNFunction)
      * @see #zipToDouble(LongMatrix, LongMatrix, Throwables.LongBiFunction)
      */
-    public static <E extends Exception> DoubleMatrix zipToDouble(final Collection<LongMatrix> coll, final Throwables.LongNFunction<Double, E> zipFunction,
-            final boolean shareIntermediateArray) throws IllegalArgumentException, E, NullPointerException {
+    public static <E extends Exception> DoubleMatrix zipToDouble(final Collection<? extends LongMatrix> coll,
+            final Throwables.LongNFunction<Double, E> zipFunction, final boolean shareIntermediateArray)
+            throws IllegalArgumentException, E, NullPointerException {
         checkShapeForZip(coll);
         N.checkArgNotNull(zipFunction, cs.zipFunction);
         final LongMatrix[] matrices = snapshotSameShapeForZip(coll, EMPTY_LONG_MATRICES);
@@ -5194,42 +5665,66 @@ public final class Matrices {
         final double[][] result = columnCount == 0 ? DoubleMatrix.newRows(rowCount, 0) : new double[rowCount][];
 
         if (rowCount > 0 && columnCount > 0) {
-            final boolean parallel = shouldRunInParallel(saturatedMultiply(matrices[0].elementCount, size));
-            final long[] sharedArray = !parallel && shareIntermediateArray ? new long[size] : null;
+            final boolean parallel = shouldRunInParallelUnchecked(saturatedMultiply(matrices[0].elementCount, size));
 
-            forEachZipBlock(matrices[0], Double.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol) -> {
-                if (shouldHoistZipRows(toCol - fromCol, size, parallel)) {
-                    final long[][] rows = new long[size][];
+            forEachZipBlock(matrices[0], Double.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol, traversal, batchCells) -> {
+                final boolean hoist = shouldHoistZipRows(toCol - fromCol, size, parallel);
+                final long[][] rows = hoist ? new long[size][] : null;
+                final long[] taskShared = shareIntermediateArray ? new long[size] : null;
+                final int colStep = traversal != null && toCol - fromCol > batchCells ? batchCells : toCol - fromCol;
 
-                    for (int i = fromRow; i < toRow; i++) {
+                for (int i = fromRow; i < toRow; i++) {
+                    if (traversal != null && traversal.stopped) {
+                        return;
+                    }
+
+                    if (hoist) {
                         for (int k = 0; k < size; k++) {
                             rows[k] = matrices[k].a[i];
                         }
+                    }
 
-                        final double[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, double[]::new);
-
-                        for (int j = fromCol; j < toCol; j++) {
-                            final long[] tmp = sharedArray == null ? new long[size] : sharedArray;
-
-                            for (int k = 0; k < size; k++) {
-                                tmp[k] = rows[k][j];
-                            }
-
-                            resultRow[j] = zipFunction.apply(tmp);
+                    final long[] firstTmp = taskShared == null ? new long[size] : taskShared;
+                    if (hoist) {
+                        for (int k = 0; k < size; k++) {
+                            firstTmp[k] = rows[k][fromCol];
+                        }
+                    } else {
+                        for (int k = 0; k < size; k++) {
+                            firstTmp[k] = matrices[k].a[i][fromCol];
                         }
                     }
-                } else {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final double[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, double[]::new);
 
-                        for (int j = fromCol; j < toCol; j++) {
-                            final long[] tmp = sharedArray == null ? new long[size] : sharedArray;
+                    final double first = zipFunction.apply(firstTmp);
+                    final double[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, double[]::new);
+                    resultRow[fromCol] = first;
 
-                            for (int k = 0; k < size; k++) {
-                                tmp[k] = matrices[k].a[i][j];
+                    for (int j = fromCol + 1; j < toCol;) {
+                        if (traversal != null && traversal.stopped) {
+                            return;
+                        }
+
+                        final int end = j + Math.min(toCol - j, colStep);
+                        if (hoist) {
+                            for (; j < end; j++) {
+                                final long[] tmp = taskShared == null ? new long[size] : taskShared;
+
+                                for (int k = 0; k < size; k++) {
+                                    tmp[k] = rows[k][j];
+                                }
+
+                                resultRow[j] = zipFunction.apply(tmp);
                             }
+                        } else {
+                            for (; j < end; j++) {
+                                final long[] tmp = taskShared == null ? new long[size] : taskShared;
 
-                            resultRow[j] = zipFunction.apply(tmp);
+                                for (int k = 0; k < size; k++) {
+                                    tmp[k] = matrices[k].a[i][j];
+                                }
+
+                                resultRow[j] = zipFunction.apply(tmp);
+                            }
                         }
                     }
                 }
@@ -5291,8 +5786,9 @@ public final class Matrices {
      * @see #zipToObj(Collection, Throwables.LongNFunction, boolean, Class)
      * @see #zip(Collection, Throwables.LongBinaryOperator)
      */
-    public static <R, E extends Exception> Matrix<R> zipToObj(final Collection<LongMatrix> coll, final Throwables.LongNFunction<? extends R, E> zipFunction,
-            final Class<R> targetElementType) throws IllegalArgumentException, E, ArrayStoreException {
+    public static <R, E extends Exception> Matrix<R> zipToObj(final Collection<? extends LongMatrix> coll,
+            final Throwables.LongNFunction<? extends R, E> zipFunction, final Class<R> targetElementType)
+            throws IllegalArgumentException, E, ArrayStoreException {
         return zipToObj(coll, zipFunction, false, targetElementType);
     }
 
@@ -5304,9 +5800,10 @@ public final class Matrices {
      * (one from each matrix at each position). The {@code shareIntermediateArray} parameter controls
      * memory optimization:</p>
      * <ul>
-     * <li>{@code true} and sequential execution: Reuses the same intermediate array for all positions,
-     *     reducing memory allocations but requiring the zip function to not retain references to the array</li>
-     * <li>{@code false} or parallel execution: Creates a new array for each position, safer but uses more memory</li>
+     * <li>{@code true}: Reuses one thread-confined intermediate array per execution task across positions
+     *     (never shared concurrently across threads), reducing memory allocations but requiring the zip function
+     *     not to retain references to the array</li>
+     * <li>{@code false}: Creates a new array for each position, safer but uses more memory</li>
      * </ul>
      *
      * <p><b>&#9888;&#65039; Warning:</b> When {@code shareIntermediateArray} is {@code true}, the zip function must NOT
@@ -5346,7 +5843,7 @@ public final class Matrices {
      * @param <E> the type of exception that the zip function might throw
      * @param coll the collection of matrices to combine, must not be {@code null}, empty, or contain {@code null} elements
      * @param zipFunction the function that takes an array of longs (one from each matrix) and returns a result of type R, must not be {@code null} and must be thread-safe if execution is parallelized
-     * @param shareIntermediateArray {@code true} to reuse the intermediate array (sequential execution only);
+     * @param shareIntermediateArray {@code true} to reuse a thread-confined intermediate array per task;
      *                               {@code false} to create new arrays for each position
      * @param targetElementType the class of the result element type; primitive scalar types will be auto-wrapped, must not be {@code null}
      *        or {@code void.class}
@@ -5360,8 +5857,9 @@ public final class Matrices {
      * @see #zipToObj(Collection, Throwables.LongNFunction, Class)
      * @see #zip(Collection, Throwables.LongBinaryOperator)
      */
-    public static <R, E extends Exception> Matrix<R> zipToObj(final Collection<LongMatrix> coll, final Throwables.LongNFunction<? extends R, E> zipFunction,
-            final boolean shareIntermediateArray, final Class<R> targetElementType) throws IllegalArgumentException, E, ArrayStoreException {
+    public static <R, E extends Exception> Matrix<R> zipToObj(final Collection<? extends LongMatrix> coll,
+            final Throwables.LongNFunction<? extends R, E> zipFunction, final boolean shareIntermediateArray, final Class<R> targetElementType)
+            throws IllegalArgumentException, E, ArrayStoreException {
         checkShapeForZip(coll);
         N.checkArgNotNull(zipFunction, cs.zipFunction);
         N.checkArgNotNull(targetElementType, cs.targetElementType);
@@ -5374,49 +5872,77 @@ public final class Matrices {
         final R[][] result = columnCount == 0 ? allocateMatrixArray(rowCount, 0, normalizedTargetType) : ResultRows.newTable(normalizedTargetType, rowCount);
 
         if (rowCount > 0 && columnCount > 0) {
-            final boolean parallel = shouldRunInParallel(saturatedMultiply(matrices[0].elementCount, size));
-            final long[] sharedArray = !parallel && shareIntermediateArray ? new long[size] : null;
+            final boolean parallel = shouldRunInParallelUnchecked(saturatedMultiply(matrices[0].elementCount, size));
 
-            forEachZipBlock(matrices[0], Long.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol) -> {
-                if (shouldHoistZipRows(toCol - fromCol, size, parallel)) {
-                    final long[][] rows = new long[size][];
+            forEachZipBlock(matrices[0], Integer.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol, traversal, batchCells) -> {
+                final boolean hoist = shouldHoistZipRows(toCol - fromCol, size, parallel);
+                final long[][] rows = hoist ? new long[size][] : null;
+                final long[] taskShared = shareIntermediateArray ? new long[size] : null;
+                final int colStep = traversal != null && toCol - fromCol > batchCells ? batchCells : toCol - fromCol;
 
-                    for (int i = fromRow; i < toRow; i++) {
+                for (int i = fromRow; i < toRow; i++) {
+                    if (traversal != null && traversal.stopped) {
+                        return;
+                    }
+
+                    if (hoist) {
                         for (int k = 0; k < size; k++) {
                             rows[k] = matrices[k].a[i];
                         }
+                    }
 
-                        final R[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, normalizedTargetType);
-
-                        for (int j = fromCol; j < toCol; j++) {
-                            final long[] tmp = sharedArray == null ? new long[size] : sharedArray;
-
-                            for (int k = 0; k < size; k++) {
-                                tmp[k] = rows[k][j];
-                            }
-
-                            resultRow[j] = zipFunction.apply(tmp);
+                    final long[] firstTmp = taskShared == null ? new long[size] : taskShared;
+                    if (hoist) {
+                        for (int k = 0; k < size; k++) {
+                            firstTmp[k] = rows[k][fromCol];
+                        }
+                    } else {
+                        for (int k = 0; k < size; k++) {
+                            firstTmp[k] = matrices[k].a[i][fromCol];
                         }
                     }
-                } else {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final R[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, normalizedTargetType);
 
-                        for (int j = fromCol; j < toCol; j++) {
-                            final long[] tmp = sharedArray == null ? new long[size] : sharedArray;
+                    final R first = zipFunction.apply(firstTmp);
+                    if (first != null && !normalizedTargetType.isInstance(first)) {
+                        throw new ArrayStoreException(first.getClass().getName());
+                    }
 
-                            for (int k = 0; k < size; k++) {
-                                tmp[k] = matrices[k].a[i][j];
+                    final R[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, normalizedTargetType);
+                    resultRow[fromCol] = first;
+
+                    for (int j = fromCol + 1; j < toCol;) {
+                        if (traversal != null && traversal.stopped) {
+                            return;
+                        }
+
+                        final int end = j + Math.min(toCol - j, colStep);
+                        if (hoist) {
+                            for (; j < end; j++) {
+                                final long[] tmp = taskShared == null ? new long[size] : taskShared;
+
+                                for (int k = 0; k < size; k++) {
+                                    tmp[k] = rows[k][j];
+                                }
+
+                                resultRow[j] = zipFunction.apply(tmp);
                             }
+                        } else {
+                            for (; j < end; j++) {
+                                final long[] tmp = taskShared == null ? new long[size] : taskShared;
 
-                            resultRow[j] = zipFunction.apply(tmp);
+                                for (int k = 0; k < size; k++) {
+                                    tmp[k] = matrices[k].a[i][j];
+                                }
+
+                                resultRow[j] = zipFunction.apply(tmp);
+                            }
                         }
                     }
                 }
             });
         }
 
-        return Matrix.newResult(result, normalizedTargetType, columnCount);
+        return Matrix.newResult(result, null, columnCount);
     }
 
     /**
@@ -5568,7 +6094,7 @@ public final class Matrices {
      * @see #zip(DoubleMatrix, DoubleMatrix, DoubleMatrix, Throwables.DoubleTernaryOperator)
      * @see #zipToObj(Collection, Throwables.DoubleNFunction, Class)
      */
-    public static <E extends Exception> DoubleMatrix zip(final Collection<DoubleMatrix> coll, final Throwables.DoubleBinaryOperator<E> zipFunction)
+    public static <E extends Exception> DoubleMatrix zip(final Collection<? extends DoubleMatrix> coll, final Throwables.DoubleBinaryOperator<E> zipFunction)
             throws IllegalArgumentException, E {
         checkShapeForZip(coll);
         N.checkArgNotNull(zipFunction, cs.zipFunction);
@@ -5592,42 +6118,67 @@ public final class Matrices {
         final double[][] result = columnCount == 0 ? DoubleMatrix.newRows(rowCount, 0) : new double[rowCount][];
 
         if (rowCount > 0 && columnCount > 0) {
-            final boolean parallel = shouldRunInParallel(saturatedMultiply(matrices[0].elementCount, size));
-            forEachZipBlock(matrices[0], Double.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol) -> {
-                if (shouldHoistZipRows(toCol - fromCol, size, parallel)) {
-                    final double[][] rows = new double[size][];
+            final boolean parallel = shouldRunInParallelUnchecked(saturatedMultiply(matrices[0].elementCount, size));
+            forEachZipBlock(matrices[0], Double.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol, traversal, batchCells) -> {
+                final boolean hoist = shouldHoistZipRows(toCol - fromCol, size, parallel);
+                final double[][] rows = hoist ? new double[size][] : null;
+                final int colStep = traversal != null && toCol - fromCol > batchCells ? batchCells : toCol - fromCol;
 
-                    for (int i = fromRow; i < toRow; i++) {
+                for (int i = fromRow; i < toRow; i++) {
+                    if (traversal != null && traversal.stopped) {
+                        return;
+                    }
+
+                    final double[] firstRow;
+                    if (hoist) {
                         for (int k = 0; k < size; k++) {
                             rows[k] = matrices[k].a[i];
                         }
+                        firstRow = rows[0];
+                    } else {
+                        firstRow = matrices[0].a[i];
+                    }
 
-                        final double[] firstRow = rows[0];
-                        final double[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, double[]::new);
-
-                        for (int j = fromCol; j < toCol; j++) {
-                            double zipped = firstRow[j];
-
-                            for (int k = 1; k < size; k++) {
-                                zipped = zipFunction.applyAsDouble(zipped, rows[k][j]);
-                            }
-
-                            resultRow[j] = zipped;
+                    double first = firstRow[fromCol];
+                    if (hoist) {
+                        for (int k = 1; k < size; k++) {
+                            first = zipFunction.applyAsDouble(first, rows[k][fromCol]);
+                        }
+                    } else {
+                        for (int k = 1; k < size; k++) {
+                            first = zipFunction.applyAsDouble(first, matrices[k].a[i][fromCol]);
                         }
                     }
-                } else {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final double[] firstRow = matrices[0].a[i];
-                        final double[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, double[]::new);
 
-                        for (int j = fromCol; j < toCol; j++) {
-                            double zipped = firstRow[j];
+                    final double[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, double[]::new);
+                    resultRow[fromCol] = first;
 
-                            for (int k = 1; k < size; k++) {
-                                zipped = zipFunction.applyAsDouble(zipped, matrices[k].a[i][j]);
+                    for (int j = fromCol + 1; j < toCol;) {
+                        if (traversal != null && traversal.stopped) {
+                            return;
+                        }
+
+                        final int end = j + Math.min(toCol - j, colStep);
+                        if (hoist) {
+                            for (; j < end; j++) {
+                                double zipped = firstRow[j];
+
+                                for (int k = 1; k < size; k++) {
+                                    zipped = zipFunction.applyAsDouble(zipped, rows[k][j]);
+                                }
+
+                                resultRow[j] = zipped;
                             }
+                        } else {
+                            for (; j < end; j++) {
+                                double zipped = firstRow[j];
 
-                            resultRow[j] = zipped;
+                                for (int k = 1; k < size; k++) {
+                                    zipped = zipFunction.applyAsDouble(zipped, matrices[k].a[i][j]);
+                                }
+
+                                resultRow[j] = zipped;
+                            }
                         }
                     }
                 }
@@ -5686,8 +6237,9 @@ public final class Matrices {
      * @see #zipToObj(Collection, Throwables.DoubleNFunction, boolean, Class)
      * @see #zip(Collection, Throwables.DoubleBinaryOperator)
      */
-    public static <R, E extends Exception> Matrix<R> zipToObj(final Collection<DoubleMatrix> coll, final Throwables.DoubleNFunction<? extends R, E> zipFunction,
-            final Class<R> targetElementType) throws IllegalArgumentException, E, ArrayStoreException {
+    public static <R, E extends Exception> Matrix<R> zipToObj(final Collection<? extends DoubleMatrix> coll,
+            final Throwables.DoubleNFunction<? extends R, E> zipFunction, final Class<R> targetElementType)
+            throws IllegalArgumentException, E, ArrayStoreException {
         return zipToObj(coll, zipFunction, false, targetElementType);
     }
 
@@ -5699,9 +6251,10 @@ public final class Matrices {
      * (one from each matrix at each position). The {@code shareIntermediateArray} parameter controls
      * memory optimization:</p>
      * <ul>
-     * <li>{@code true} and sequential execution: Reuses the same intermediate array for all positions,
-     *     reducing memory allocations but requiring the zip function to not retain references to the array</li>
-     * <li>{@code false} or parallel execution: Creates a new array for each position, safer but uses more memory</li>
+     * <li>{@code true}: Reuses one thread-confined intermediate array per execution task across positions
+     *     (never shared concurrently across threads), reducing memory allocations but requiring the zip function
+     *     not to retain references to the array</li>
+     * <li>{@code false}: Creates a new array for each position, safer but uses more memory</li>
      * </ul>
      *
      * <p><b>&#9888;&#65039; Warning:</b> When {@code shareIntermediateArray} is {@code true}, the zip function must NOT
@@ -5737,7 +6290,7 @@ public final class Matrices {
      * @param <E> the type of exception that the zip function might throw
      * @param coll the collection of matrices to combine, must not be {@code null}, empty, or contain {@code null} elements
      * @param zipFunction the function that takes an array of doubles (one from each matrix) and returns a result of type R, must not be {@code null} and must be thread-safe if execution is parallelized
-     * @param shareIntermediateArray {@code true} to reuse the intermediate array (sequential execution only);
+     * @param shareIntermediateArray {@code true} to reuse a thread-confined intermediate array per task;
      *                               {@code false} to create new arrays for each position
      * @param targetElementType the class of the result element type; primitive scalar types will be auto-wrapped, must not be {@code null}
      *        or {@code void.class}
@@ -5751,8 +6304,9 @@ public final class Matrices {
      * @see #zipToObj(Collection, Throwables.DoubleNFunction, Class)
      * @see #zip(Collection, Throwables.DoubleBinaryOperator)
      */
-    public static <R, E extends Exception> Matrix<R> zipToObj(final Collection<DoubleMatrix> coll, final Throwables.DoubleNFunction<? extends R, E> zipFunction,
-            final boolean shareIntermediateArray, final Class<R> targetElementType) throws IllegalArgumentException, E, ArrayStoreException {
+    public static <R, E extends Exception> Matrix<R> zipToObj(final Collection<? extends DoubleMatrix> coll,
+            final Throwables.DoubleNFunction<? extends R, E> zipFunction, final boolean shareIntermediateArray, final Class<R> targetElementType)
+            throws IllegalArgumentException, E, ArrayStoreException {
         checkShapeForZip(coll);
         N.checkArgNotNull(zipFunction, cs.zipFunction);
         N.checkArgNotNull(targetElementType, cs.targetElementType);
@@ -5765,49 +6319,77 @@ public final class Matrices {
         final R[][] result = columnCount == 0 ? allocateMatrixArray(rowCount, 0, normalizedTargetType) : ResultRows.newTable(normalizedTargetType, rowCount);
 
         if (rowCount > 0 && columnCount > 0) {
-            final boolean parallel = shouldRunInParallel(saturatedMultiply(matrices[0].elementCount, size));
-            final double[] sharedArray = !parallel && shareIntermediateArray ? new double[size] : null;
+            final boolean parallel = shouldRunInParallelUnchecked(saturatedMultiply(matrices[0].elementCount, size));
 
-            forEachZipBlock(matrices[0], Long.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol) -> {
-                if (shouldHoistZipRows(toCol - fromCol, size, parallel)) {
-                    final double[][] rows = new double[size][];
+            forEachZipBlock(matrices[0], Integer.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol, traversal, batchCells) -> {
+                final boolean hoist = shouldHoistZipRows(toCol - fromCol, size, parallel);
+                final double[][] rows = hoist ? new double[size][] : null;
+                final double[] taskShared = shareIntermediateArray ? new double[size] : null;
+                final int colStep = traversal != null && toCol - fromCol > batchCells ? batchCells : toCol - fromCol;
 
-                    for (int i = fromRow; i < toRow; i++) {
+                for (int i = fromRow; i < toRow; i++) {
+                    if (traversal != null && traversal.stopped) {
+                        return;
+                    }
+
+                    if (hoist) {
                         for (int k = 0; k < size; k++) {
                             rows[k] = matrices[k].a[i];
                         }
+                    }
 
-                        final R[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, normalizedTargetType);
-
-                        for (int j = fromCol; j < toCol; j++) {
-                            final double[] tmp = sharedArray == null ? new double[size] : sharedArray;
-
-                            for (int k = 0; k < size; k++) {
-                                tmp[k] = rows[k][j];
-                            }
-
-                            resultRow[j] = zipFunction.apply(tmp);
+                    final double[] firstTmp = taskShared == null ? new double[size] : taskShared;
+                    if (hoist) {
+                        for (int k = 0; k < size; k++) {
+                            firstTmp[k] = rows[k][fromCol];
+                        }
+                    } else {
+                        for (int k = 0; k < size; k++) {
+                            firstTmp[k] = matrices[k].a[i][fromCol];
                         }
                     }
-                } else {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final R[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, normalizedTargetType);
 
-                        for (int j = fromCol; j < toCol; j++) {
-                            final double[] tmp = sharedArray == null ? new double[size] : sharedArray;
+                    final R first = zipFunction.apply(firstTmp);
+                    if (first != null && !normalizedTargetType.isInstance(first)) {
+                        throw new ArrayStoreException(first.getClass().getName());
+                    }
 
-                            for (int k = 0; k < size; k++) {
-                                tmp[k] = matrices[k].a[i][j];
+                    final R[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, normalizedTargetType);
+                    resultRow[fromCol] = first;
+
+                    for (int j = fromCol + 1; j < toCol;) {
+                        if (traversal != null && traversal.stopped) {
+                            return;
+                        }
+
+                        final int end = j + Math.min(toCol - j, colStep);
+                        if (hoist) {
+                            for (; j < end; j++) {
+                                final double[] tmp = taskShared == null ? new double[size] : taskShared;
+
+                                for (int k = 0; k < size; k++) {
+                                    tmp[k] = rows[k][j];
+                                }
+
+                                resultRow[j] = zipFunction.apply(tmp);
                             }
+                        } else {
+                            for (; j < end; j++) {
+                                final double[] tmp = taskShared == null ? new double[size] : taskShared;
 
-                            resultRow[j] = zipFunction.apply(tmp);
+                                for (int k = 0; k < size; k++) {
+                                    tmp[k] = matrices[k].a[i][j];
+                                }
+
+                                resultRow[j] = zipFunction.apply(tmp);
+                            }
                         }
                     }
                 }
             });
         }
 
-        return Matrix.newResult(result, normalizedTargetType, columnCount);
+        return Matrix.newResult(result, null, columnCount);
     }
 
     /**
@@ -6106,7 +6688,7 @@ public final class Matrices {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
         final Matrix<T>[] matrices = (Matrix<T>[]) snapshotSameShapeForZip(coll, EMPTY_OBJECT_MATRICES);
 
-        return zip(matrices, zipFunction, resolveCommonElementType(matrices), false);
+        return zip(matrices, zipFunction, resolveCommonElementType(matrices));
     }
 
     /**
@@ -6170,10 +6752,10 @@ public final class Matrices {
         checkShapeForZip(coll);
         N.checkArgNotNull(zipFunction, cs.zipFunction);
         final Class<T> normalizedElementType = normalizeElementType(elementType);
-        checkCompatibleElementTypes(coll, normalizedElementType, "element type");
         final Matrix<T>[] matrices = (Matrix<T>[]) snapshotSameShapeForZip(coll, EMPTY_OBJECT_MATRICES);
+        checkCompatibleElementTypes(matrices, normalizedElementType, "element type");
 
-        return zip(matrices, zipFunction, normalizedElementType, true);
+        return zip(matrices, zipFunction, normalizedElementType);
     }
 
     /**
@@ -6184,20 +6766,13 @@ public final class Matrices {
      * @param matrices the validated, non-empty, null-free, same-shaped matrix snapshot
      * @param zipFunction the non-{@code null} binary operator
      * @param normalizedElementType the non-{@code null}, normalized result and input supertype
-     * @param checkElementTypes whether to re-verify element-type assignability on {@code matrices}
      * @return a newly allocated {@link Matrix} containing the combined results
-     * @throws IllegalArgumentException if {@code checkElementTypes} is true and a non-empty matrix's element type is incompatible with
-     *         {@code normalizedElementType}
      * @throws E if {@code zipFunction} throws while combining values from two or more matrices
      * @throws ArrayStoreException if a combined value cannot be stored in the result rows
      */
     @SuppressWarnings("unchecked")
     private static <T, E extends Exception> Matrix<T> zip(final Matrix<T>[] matrices, final Throwables.BinaryOperator<T, E> zipFunction,
-            final Class<T> normalizedElementType, final boolean checkElementTypes) throws IllegalArgumentException, E, ArrayStoreException {
-        if (checkElementTypes) {
-            checkCompatibleElementTypes(matrices, normalizedElementType, "element type");
-        }
-
+            final Class<T> normalizedElementType) throws E, ArrayStoreException {
         final int size = matrices.length;
         final int rowCount = matrices[0].rowCount;
         final int columnCount = matrices[0].columnCount;
@@ -6212,49 +6787,78 @@ public final class Matrices {
         final T[][] result = columnCount == 0 ? allocateMatrixArray(rowCount, 0, normalizedElementType) : ResultRows.newTable(normalizedElementType, rowCount);
 
         if (rowCount > 0 && columnCount > 0) {
-            final boolean parallel = shouldRunInParallel(saturatedMultiply(matrices[0].elementCount, size));
-            forEachZipBlock(matrices[0], Long.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol) -> {
-                if (shouldHoistZipRows(toCol - fromCol, size, parallel)) {
-                    final T[][] rows = (T[][]) new Object[size][]; // T erases to Object, so this buffer accepts every input's row array
+            final boolean parallel = shouldRunInParallelUnchecked(saturatedMultiply(matrices[0].elementCount, size));
+            forEachZipBlock(matrices[0], Integer.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol, traversal, batchCells) -> {
+                final boolean hoist = shouldHoistZipRows(toCol - fromCol, size, parallel);
+                final T[][] rows = hoist ? (T[][]) new Object[size][] : null; // T erases to Object, so this buffer accepts every input's row array
+                final int colStep = traversal != null && toCol - fromCol > batchCells ? batchCells : toCol - fromCol;
 
-                    for (int i = fromRow; i < toRow; i++) {
+                for (int i = fromRow; i < toRow; i++) {
+                    if (traversal != null && traversal.stopped) {
+                        return;
+                    }
+
+                    final T[] firstRow;
+                    if (hoist) {
                         for (int k = 0; k < size; k++) {
                             rows[k] = matrices[k].a[i];
                         }
+                        firstRow = rows[0];
+                    } else {
+                        firstRow = matrices[0].a[i];
+                    }
 
-                        final T[] firstRow = rows[0];
-                        final T[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, normalizedElementType);
-
-                        for (int j = fromCol; j < toCol; j++) {
-                            T zipped = firstRow[j];
-
-                            for (int k = 1; k < size; k++) {
-                                zipped = zipFunction.apply(zipped, rows[k][j]);
-                            }
-
-                            resultRow[j] = zipped;
+                    T first = firstRow[fromCol];
+                    if (hoist) {
+                        for (int k = 1; k < size; k++) {
+                            first = zipFunction.apply(first, rows[k][fromCol]);
+                        }
+                    } else {
+                        for (int k = 1; k < size; k++) {
+                            first = zipFunction.apply(first, matrices[k].a[i][fromCol]);
                         }
                     }
-                } else {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final T[] firstRow = matrices[0].a[i];
-                        final T[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, normalizedElementType);
 
-                        for (int j = fromCol; j < toCol; j++) {
-                            T zipped = firstRow[j];
+                    if (first != null && !normalizedElementType.isInstance(first)) {
+                        throw new ArrayStoreException(first.getClass().getName());
+                    }
 
-                            for (int k = 1; k < size; k++) {
-                                zipped = zipFunction.apply(zipped, matrices[k].a[i][j]);
+                    final T[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, normalizedElementType);
+                    resultRow[fromCol] = first;
+
+                    for (int j = fromCol + 1; j < toCol;) {
+                        if (traversal != null && traversal.stopped) {
+                            return;
+                        }
+
+                        final int end = j + Math.min(toCol - j, colStep);
+                        if (hoist) {
+                            for (; j < end; j++) {
+                                T zipped = firstRow[j];
+
+                                for (int k = 1; k < size; k++) {
+                                    zipped = zipFunction.apply(zipped, rows[k][j]);
+                                }
+
+                                resultRow[j] = zipped;
                             }
+                        } else {
+                            for (; j < end; j++) {
+                                T zipped = firstRow[j];
 
-                            resultRow[j] = zipped;
+                                for (int k = 1; k < size; k++) {
+                                    zipped = zipFunction.apply(zipped, matrices[k].a[i][j]);
+                                }
+
+                                resultRow[j] = zipped;
+                            }
                         }
                     }
                 }
             });
         }
 
-        return Matrix.newResult(result, normalizedElementType, columnCount);
+        return Matrix.newResult(result, null, columnCount);
     }
 
     /**
@@ -6387,9 +6991,10 @@ public final class Matrices {
      *
      * <p>The {@code shareIntermediateArray} parameter controls memory optimization:</p>
      * <ul>
-     * <li>{@code true} and sequential execution: Reuses the same intermediate array for all positions,
-     *     reducing memory allocations but requiring the zip function to not retain references to the array</li>
-     * <li>{@code false} or parallel execution: Creates a new array for each position, safer but uses more memory</li>
+     * <li>{@code true}: Reuses one thread-confined intermediate array per execution task across positions
+     *     (never shared concurrently across threads), reducing memory allocations but requiring the zip function
+     *     not to retain references to the array</li>
+     * <li>{@code false}: Creates a new array for each position, safer but uses more memory</li>
      * </ul>
      *
      * <p><b>&#9888;&#65039; Warning:</b> When {@code shareIntermediateArray} is {@code true}, the zip function must NOT
@@ -6430,7 +7035,7 @@ public final class Matrices {
      * @param <E> the type of exception that the zip function might throw
      * @param coll the collection of matrices to combine, must not be {@code null}, empty, or contain {@code null} elements
      * @param zipFunction the function that takes an array of values (one from each matrix) and returns a result of type R, must not be {@code null} and must be thread-safe if execution is parallelized
-     * @param shareIntermediateArray {@code true} to reuse the intermediate array (sequential execution only);
+     * @param shareIntermediateArray {@code true} to reuse a thread-confined intermediate array per task;
      *                               {@code false} to create new arrays for each position
      * @param targetElementType the class of the result element type; primitive scalar types will be auto-wrapped, must not be {@code null}
      *        or {@code void.class}
@@ -6464,7 +7069,7 @@ public final class Matrices {
 
     /**
      * Combines multiple generic {@link Matrix} objects element-wise using explicit callback-array and
-     * result element types, with optional sequential callback-array reuse.
+     * result element types, with optional thread-confined callback-array reuse.
      *
      * <p>All matrices in {@code coll} must have identical dimensions. At each cell position {@code (i, j)},
      * {@code zipFunction} receives an array of exact runtime component type {@code inputElementType}
@@ -6476,9 +7081,10 @@ public final class Matrices {
      *
      * <p>The {@code shareIntermediateArray} parameter controls memory optimization:</p>
      * <ul>
-     * <li>{@code true} and sequential execution: Reuses the same intermediate array for all positions,
-     *     reducing memory allocations but requiring {@code zipFunction} not to retain references to the array.</li>
-     * <li>{@code false} or parallel execution: Allocates a distinct callback array for every cell.</li>
+     * <li>{@code true}: Reuses one thread-confined intermediate array per execution task across positions
+     *     (never shared concurrently across threads), reducing memory allocations but requiring {@code zipFunction}
+     *     not to retain references to the array.</li>
+     * <li>{@code false}: Allocates a distinct callback array for every cell.</li>
      * </ul>
      *
      * <p><b>&#9888;&#65039; Warning:</b> When {@code shareIntermediateArray} is {@code true}, {@code zipFunction}
@@ -6500,7 +7106,7 @@ public final class Matrices {
      * @param <E> the type of exception that the zip function might throw
      * @param coll the collection of same-shaped matrices to combine, must not be {@code null}, empty, or contain {@code null} elements
      * @param zipFunction the function that takes an array of values (one from each matrix in iteration order) and returns a result of type R, must not be {@code null} and must be thread-safe if execution is parallelized
-     * @param shareIntermediateArray {@code true} to reuse the intermediate array (sequential execution only);
+     * @param shareIntermediateArray {@code true} to reuse a thread-confined intermediate array per task;
      *                               {@code false} to create new arrays for each position
      * @param inputElementType the exact runtime component type of the callback array; primitive scalar types will be auto-wrapped, must not be {@code null}
      *        or {@code void.class}, and must be assignable from every non-empty input matrix's runtime element type
@@ -6550,7 +7156,7 @@ public final class Matrices {
      * @param <E> the type of exception that the zip function might throw
      * @param matrices the validated, non-empty, null-free, same-shaped matrix snapshot
      * @param zipFunction the non-{@code null} per-cell aggregation function
-     * @param shareIntermediateArray whether sequential execution may reuse one callback array
+     * @param shareIntermediateArray whether each sequential or parallel task may reuse one thread-confined callback array
      * @param normalizedInputType the non-{@code null}, normalized callback-array component type
      * @param normalizedTargetType the non-{@code null}, normalized result component type
      * @return a newly allocated {@link Matrix} containing the combined values
@@ -6566,51 +7172,78 @@ public final class Matrices {
         final R[][] result = columnCount == 0 ? allocateMatrixArray(rowCount, 0, normalizedTargetType) : ResultRows.newTable(normalizedTargetType, rowCount);
 
         if (rowCount > 0 && columnCount > 0) {
-            final boolean parallel = shouldRunInParallel(saturatedMultiply(matrices[0].elementCount, size));
-            // Allocate the requested array directly. Cloning a blank template retains a second
-            // input-sized array and copies its nulls before every cell overwrites them.
-            final T[] sharedArray = !parallel && shareIntermediateArray ? Matrix.newIndependentRow(normalizedInputType, size) : null;
+            final boolean parallel = shouldRunInParallelUnchecked(saturatedMultiply(matrices[0].elementCount, size));
 
-            forEachZipBlock(matrices[0], Long.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol) -> {
-                if (shouldHoistZipRows(toCol - fromCol, size, parallel)) {
-                    final T[][] rows = (T[][]) new Object[size][]; // T erases to Object, so this buffer accepts every input's row array
+            forEachZipBlock(matrices[0], Integer.BYTES, size, parallel, (fromRow, toRow, fromCol, toCol, traversal, batchCells) -> {
+                final boolean hoist = shouldHoistZipRows(toCol - fromCol, size, parallel);
+                final T[][] rows = hoist ? (T[][]) new Object[size][] : null; // T erases to Object, so this buffer accepts every input's row array
+                // Allocate one thread-confined callback array per task when sharing is requested.
+                final T[] taskShared = shareIntermediateArray ? Matrix.newIndependentRow(normalizedInputType, size) : null;
+                final int colStep = traversal != null && toCol - fromCol > batchCells ? batchCells : toCol - fromCol;
 
-                    for (int i = fromRow; i < toRow; i++) {
+                for (int i = fromRow; i < toRow; i++) {
+                    if (traversal != null && traversal.stopped) {
+                        return;
+                    }
+
+                    if (hoist) {
                         for (int k = 0; k < size; k++) {
                             rows[k] = matrices[k].a[i];
                         }
+                    }
 
-                        final R[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, normalizedTargetType);
-
-                        for (int j = fromCol; j < toCol; j++) {
-                            final T[] tmp = sharedArray == null ? Matrix.newIndependentRow(normalizedInputType, size) : sharedArray;
-
-                            for (int k = 0; k < size; k++) {
-                                tmp[k] = rows[k][j];
-                            }
-
-                            resultRow[j] = zipFunction.apply(tmp);
+                    final T[] firstTmp = taskShared == null ? Matrix.newIndependentRow(normalizedInputType, size) : taskShared;
+                    if (hoist) {
+                        for (int k = 0; k < size; k++) {
+                            firstTmp[k] = rows[k][fromCol];
+                        }
+                    } else {
+                        for (int k = 0; k < size; k++) {
+                            firstTmp[k] = matrices[k].a[i][fromCol];
                         }
                     }
-                } else {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final R[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, normalizedTargetType);
 
-                        for (int j = fromCol; j < toCol; j++) {
-                            final T[] tmp = sharedArray == null ? Matrix.newIndependentRow(normalizedInputType, size) : sharedArray;
+                    final R first = zipFunction.apply(firstTmp);
+                    if (first != null && !normalizedTargetType.isInstance(first)) {
+                        throw new ArrayStoreException(first.getClass().getName());
+                    }
 
-                            for (int k = 0; k < size; k++) {
-                                tmp[k] = matrices[k].a[i][j];
+                    final R[] resultRow = ResultRows.acquire(result, i, columnCount, fromCol, toCol, normalizedTargetType);
+                    resultRow[fromCol] = first;
+
+                    for (int j = fromCol + 1; j < toCol;) {
+                        if (traversal != null && traversal.stopped) {
+                            return;
+                        }
+
+                        final int end = j + Math.min(toCol - j, colStep);
+                        if (hoist) {
+                            for (; j < end; j++) {
+                                final T[] tmp = taskShared == null ? Matrix.newIndependentRow(normalizedInputType, size) : taskShared;
+
+                                for (int k = 0; k < size; k++) {
+                                    tmp[k] = rows[k][j];
+                                }
+
+                                resultRow[j] = zipFunction.apply(tmp);
                             }
+                        } else {
+                            for (; j < end; j++) {
+                                final T[] tmp = taskShared == null ? Matrix.newIndependentRow(normalizedInputType, size) : taskShared;
 
-                            resultRow[j] = zipFunction.apply(tmp);
+                                for (int k = 0; k < size; k++) {
+                                    tmp[k] = matrices[k].a[i][j];
+                                }
+
+                                resultRow[j] = zipFunction.apply(tmp);
+                            }
                         }
                     }
                 }
             });
         }
 
-        return Matrix.newResult(result, normalizedTargetType, columnCount);
+        return Matrix.newResult(result, null, columnCount);
     }
 
     /**
@@ -6874,7 +7507,7 @@ public final class Matrices {
 
             try {
                 methodCount = candidate.getMethods().length;
-            } catch (final NoClassDefFoundError missingSignatureType) {
+            } catch (final LinkageError missingSignatureType) {
                 return selectMostSpecificCommonType(interfaces);
             }
 
@@ -7003,7 +7636,6 @@ public final class Matrices {
      * @throws IllegalArgumentException if either matrix is {@code null} or their dimensions differ
      */
     private static void checkThirdShapeForZip(final AbstractMatrix<?, ?, ?, ?, ?> a, final AbstractMatrix<?, ?, ?, ?, ?> c) throws IllegalArgumentException {
-        N.checkArgNotNull(a, cs.a);
         N.checkArgNotNull(c, cs.c);
 
         if (a.rowCount != c.rowCount || a.columnCount != c.columnCount) {
@@ -7065,7 +7697,11 @@ public final class Matrices {
         }
 
         final M first = snapshot[0];
-        for (final M matrix : snapshot) {
+        if (first == null) {
+            checkShapeForZip(Arrays.asList(snapshot));
+        }
+        for (int i = 1; i < snapshot.length; i++) {
+            final M matrix = snapshot[i];
             if (matrix == null || matrix.rowCount != first.rowCount || matrix.columnCount != first.columnCount) {
                 // Only the error path needs a list view to identify the highest-priority failure.
                 checkShapeForZip(Arrays.asList(snapshot));

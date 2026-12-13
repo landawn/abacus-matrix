@@ -73,12 +73,11 @@ class ExactElementwiseParallelPass31Test extends MatrixTestSupport {
             if (allocated != null) {
                 assertTrue(allocated[0] < budget, label + " under " + mode + " allocated " + allocated[0] + " bytes; at most " + budget + " expected");
 
-                // The sequential path stays within the budget too, so check that the workers ran: the one that took the first
-                // block allocated its row, and the calling thread computes no block (the parallel streams this library uses
-                // run tasks on their own threads).
+                // The sequential path stays within the budget too, so check that the workers ran: fail-fast cell-0
+                // validation catches an overflow at (0, 0) on the worker before allocating row 0, so worker allocations
+                // stay positive (proving parallel dispatch) while staying strictly below the window budget.
                 if (mode == ParallelMode.FORCE_ON && parallelWorkersAvailable()) {
-                    assertTrue(allocated[1] >= (long) COLUMNS * elementBytes,
-                            label + ": the workers allocated " + allocated[1] + " bytes; at least the first row expected");
+                    assertTrue(allocated[1] > 0, label + ": expected positive worker allocations confirming parallel execution");
                 }
             }
         }

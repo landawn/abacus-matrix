@@ -29,8 +29,12 @@
  * <p>All concrete types support element access, row and column access, copying, resizing, reshaping,
  * transposition, rotation, repetition, stacking, mapping, zipping, and row-major and column-major
  * traversal. Every primitive specialization supports boxing via {@code boxed()} and unboxing via static
- * {@code unbox(Matrix)}. The non-boolean primitive types also
- * support element-wise addition and subtraction, matrix multiplication, and numeric conversion.
+ * {@code unbox(Matrix)}. The non-boolean primitive types also support element-wise addition and
+ * subtraction, matrix multiplication, and numeric conversion. Narrower integral types
+ * ({@code ByteMatrix}, {@code CharMatrix}, {@code ShortMatrix}, and {@code IntMatrix}) also provide
+ * widened and overflow-checked ({@code *Exact}) arithmetic, {@code LongMatrix} provides
+ * {@code *Exact} arithmetic, and {@code FloatMatrix} provides double-precision widened arithmetic
+ * ({@code addWidened}, {@code subtractWidened}, and {@code matrixMultiplyWidened}).
  * {@link com.landawn.abacus.matrix.BooleanMatrix} provides boolean operations and reductions instead, and
  * converts to an {@link com.landawn.abacus.matrix.IntMatrix} of {@code 0} and {@code 1} values through
  * {@code toIntMatrix()}.</p>
@@ -199,7 +203,8 @@
  * has one owner, so its common-dimension indices still arrive in ascending order.</p>
  *
  * <p>Use {@link com.landawn.abacus.matrix.Matrices#setParallelMode(ParallelMode)} to configure the
- * current thread, or
+ * current thread, {@link com.landawn.abacus.matrix.Matrices#shouldRunInParallel(long)} to query the
+ * current thread's parallelization policy for a given work estimate, or
  * {@link com.landawn.abacus.matrix.Matrices#runWithParallelMode(ParallelMode, com.landawn.abacus.util.Throwables.Runnable)}
  * and its value-returning counterpart
  * {@link com.landawn.abacus.matrix.Matrices#callWithParallelMode(ParallelMode, com.landawn.abacus.util.Throwables.Supplier)}

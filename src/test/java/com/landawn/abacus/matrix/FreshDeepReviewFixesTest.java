@@ -1829,10 +1829,12 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
 
     @Test
     void matrixTransposeAndRotationsMatchReferenceOnUntiledAndTiledShapes() {
-        // Untiled: an axis below TRANSPOSE_TILE_MIN_SIDE, or both axes below TRANSPOSE_TILE_THRESHOLD.
-        assertFalse(AbstractMatrix.shouldTileTranspose(100_000, 2));
-        assertFalse(AbstractMatrix.shouldTileTranspose(3, 100_000));
+        // Untiled: an axis below TRANSPOSE_TILE_MIN_SIDE (2), or both axes below TRANSPOSE_TILE_THRESHOLD (64).
+        assertFalse(AbstractMatrix.shouldTileTranspose(100_000, 1));
+        assertFalse(AbstractMatrix.shouldTileTranspose(1, 100_000));
         assertFalse(AbstractMatrix.shouldTileTranspose(63, 63));
+        assertTrue(AbstractMatrix.shouldTileTranspose(2, 64));
+        assertTrue(AbstractMatrix.shouldTileTranspose(64, 2));
         assertTrue(AbstractMatrix.shouldTileTranspose(4, 64));
         assertTrue(AbstractMatrix.shouldTileTranspose(64, 4));
 
@@ -2300,9 +2302,9 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
         matrix.appendTo(sb);
         assertEquals(multiline, sb.toString());
 
-        final StringBuilder cellOut = new StringBuilder();
-        matrix.appendElementForOutput(cellOut, cyclic);
-        assertEquals("[self, [...]]", cellOut.toString());
+        final java.io.StringWriter writerOut = new java.io.StringWriter();
+        matrix.appendTo(writerOut);
+        assertEquals(multiline, writerOut.toString());
     }
 
     @Test

@@ -1585,21 +1585,20 @@ class DeepReviewFixesRegressionTest extends MatrixTestSupport {
         widenedCopy.set(0, 0, 2.5d);
         assertEquals(2.5d, widenedCopy.get(0, 0));
 
-        // 4. Parallel callback-array isolation on 5-arg Matrices.zip(..., shareIntermediateArray = true, inputType, targetType).
+        // 4. Parallel callback-array thread confinement & reuse on 5-arg Matrices.zip(..., shareIntermediateArray = true, inputType, targetType).
         final Matrix<Integer> p1 = IntMatrix.random(8, 32, new Random(1)).boxed();
         final Matrix<Integer> p2 = IntMatrix.random(8, 32, new Random(2)).boxed();
-        final Set<Integer[]> seenArrays = Collections.newSetFromMap(new IdentityHashMap<>());
+        final IdentityHashMap<Integer[], Thread> arrayOwners = new IdentityHashMap<>();
         final Object lock = new Object();
         final Matrix<Integer> zippedPar = under(ParallelMode.FORCE_ON, () -> Matrices.zip(List.of(p1, p2), arr -> {
+            final Thread current = Thread.currentThread();
             synchronized (lock) {
-                assertTrue(seenArrays.add(arr) || !Matrices.IS_PARALLEL_STREAM_SUPPORTED, "Parallel 5-arg zip must never share callback arrays");
+                final Thread prev = arrayOwners.putIfAbsent(arr, current);
+                assertTrue(prev == null || prev == current, "Parallel 5-arg zip must never share callback arrays across threads");
             }
             return arr[0] + arr[1];
         }, true, Integer.class, Integer.class));
-        if (Matrices.IS_PARALLEL_STREAM_SUPPORTED) {
-            // Without parallel streams the callbacks run sequentially and may share one array.
-            assertEquals(8 * 32, seenArrays.size());
-        }
+        assertTrue(arrayOwners.size() < 8 * 32, "Thread-confined reuse should allocate far fewer arrays than total cells: " + arrayOwners.size());
         assertEquals(p1.get(3, 7) + p2.get(3, 7), zippedPar.get(3, 7));
 
         // 5. Explicit-type Matrices.stackVertically / stackHorizontally(Collection, Class) & covariant stackHorizontally.
@@ -1675,11 +1674,11 @@ class DeepReviewFixesRegressionTest extends MatrixTestSupport {
                 assertThrows(IllegalArgumentException.class, () -> Matrices.stackHorizontally(Arrays.asList(m2x2, null), Number.class)).getMessage());
 
         // Shape mismatch is reported before a null or incompatible target type (signature order: matrices, then type).
-        assertEquals("Column count mismatch for stackVertically: this matrix has 2 columns but other has 3",
+        assertEquals("Column count mismatch for stackVertically: matrices[0] has 2 columns but matrices[1] has 3",
                 assertThrows(IllegalArgumentException.class, () -> Matrices.stackVertically(List.of(m2x2, m1x3), (Class<Number>) null)).getMessage());
-        assertEquals("Column count mismatch for stackVertically: this matrix has 2 columns but other has 3",
+        assertEquals("Column count mismatch for stackVertically: matrices[0] has 2 columns but matrices[1] has 3",
                 assertThrows(IllegalArgumentException.class, () -> Matrices.stackVertically(List.of(m2x2, m1x3), (Class) String.class)).getMessage());
-        assertEquals("Row count mismatch for stackHorizontally: this matrix has 2 rows but other has 1",
+        assertEquals("Row count mismatch for stackHorizontally: matrices[0] has 2 rows but matrices[1] has 1",
                 assertThrows(IllegalArgumentException.class, () -> Matrices.stackHorizontally(List.of(m2x2, m1x3), (Class<Number>) null)).getMessage());
         assertEquals("'targetElementType' cannot be null",
                 assertThrows(IllegalArgumentException.class, () -> Matrices.stackVertically(List.of(m2x2), (Class<Number>) null)).getMessage());
