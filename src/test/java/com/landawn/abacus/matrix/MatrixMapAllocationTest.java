@@ -17,6 +17,18 @@ class MatrixMapAllocationTest extends MatrixTestSupport {
     private static final IllegalStateException FAILURE = new IllegalStateException("first callback");
 
     @Test
+    void aFailedFirstCellAlsoAvoidsTheOuterTableForTallMatrices() {
+        final IntMatrix tall = IntMatrix.wrap(new int[131072][1]);
+        final Matrix<Integer> references = tall.boxed();
+        // Even with compressed references an eager outer table alone would exceed 512 KiB.
+        checkAllocation(() -> tall.map(x -> abort()));
+        checkAllocation(() -> tall.mapToObj(x -> abort(), String.class));
+        checkAllocation(() -> tall.zipWith(tall, (x, y) -> abort()));
+        checkAllocation(() -> references.mapToInt(x -> abort()));
+        checkAllocation(() -> references.zipWith(references, references, (x, y, z) -> abort(), String.class));
+    }
+
+    @Test
     void sequentialCallbacksFailBeforeAllocatingUnvisitedRows() {
         final BooleanMatrix booleans = BooleanMatrix.wrap(new boolean[512][1024]);
         checkAllocation(() -> booleans.map(x -> abort()));

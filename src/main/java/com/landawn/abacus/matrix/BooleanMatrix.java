@@ -131,7 +131,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      *         different lengths (i.e. the array is not rectangular), or if two positions reference the same row array
      */
     public BooleanMatrix(final boolean[][] a) throws IllegalArgumentException {
-        super(N.checkArgNotNull(a, cs.a), boolean.class);
+        super(a, boolean.class);
     }
 
     /**
@@ -143,7 +143,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      *         if a row is {@code null} or its length differs from {@code columnCount}, or if two rows are the same array
      */
     BooleanMatrix(final boolean[][] a, final int columnCount) throws IllegalArgumentException {
-        super(N.checkArgNotNull(a, cs.a), boolean.class, columnCount);
+        super(a, boolean.class, columnCount);
     }
 
     /**
@@ -158,7 +158,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      *         from {@code columnCount}, or two rows are the same array
      */
     private BooleanMatrix(final boolean[][] a, final int columnCount, final boolean rowsAreKnownDistinct) throws IllegalArgumentException {
-        super(N.checkArgNotNull(a, cs.a), boolean.class, columnCount, rowsAreKnownDistinct);
+        super(a, boolean.class, columnCount, rowsAreKnownDistinct);
     }
 
     /**
@@ -664,31 +664,40 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
 
         final int rowCount = x.rowCount;
         final int columnCount = x.columnCount;
-        final boolean[][] result = newRows(rowCount, columnCount);
-
-        final Boolean[][] src = x.a;
+        final Boolean[][] rows = x.a;
+        final boolean[][] result;
 
         if (Matrices.shouldRunInParallel(x, x.elementCount / BOXED_CELLS_PER_WORK_UNIT)) {
+            result = newRows(rowCount, columnCount);
             Matrices.forEachBlockInParallel(rowCount, columnCount, Byte.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
-                    final Boolean[] srcRow = src[i];
+                    final Boolean[] sourceRow = rows[i];
                     final boolean[] resultRow = result[i];
 
                     for (int j = fromCol; j < toCol; j++) {
-                        final Boolean v = srcRow[j];
-                        resultRow[j] = v != null && v;
+                        final Boolean value = sourceRow[j];
+                        resultRow[j] = value != null && value;
                     }
                 }
             });
-        } else {
+        } else if (columnCount == 1) {
+            result = new boolean[rowCount][];
             for (int i = 0; i < rowCount; i++) {
-                final Boolean[] srcRow = src[i];
-                final boolean[] resultRow = result[i];
+                final Boolean value = rows[i][0];
+                result[i] = new boolean[] { value != null && value };
+            }
+        } else {
+            result = new boolean[rowCount][];
+            for (int i = 0; i < rowCount; i++) {
+                final Boolean[] sourceRow = rows[i];
+                final boolean[] resultRow = new boolean[columnCount];
 
                 for (int j = 0; j < columnCount; j++) {
-                    final Boolean v = srcRow[j];
-                    resultRow[j] = v != null && v;
+                    final Boolean value = sourceRow[j];
+                    resultRow[j] = value != null && value;
                 }
+
+                result[i] = resultRow;
             }
         }
 
@@ -1764,19 +1773,15 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             return wrapResult(result, cols);
         }
 
-        final boolean[] firstSrcRow = rows[0];
-        final boolean firstCell = mapper.applyAsBoolean(firstSrcRow[0]);
-        final boolean[][] result = new boolean[rowCount][];
-        final boolean[] firstResultRow = new boolean[cols];
-        firstResultRow[0] = firstCell;
-        for (int j = 1; j < cols; j++) {
-            firstResultRow[j] = mapper.applyAsBoolean(firstSrcRow[j]);
-        }
-        result[0] = firstResultRow;
-
-        for (int i = 1; i < rowCount; i++) {
+        // A callback may fail at the first cell. Allocate the table and each row only after its first value succeeds.
+        boolean[][] result = null;
+        for (int i = 0; i < rowCount; i++) {
             final boolean[] row = rows[i];
             final boolean first = mapper.applyAsBoolean(row[0]);
+            if (result == null) {
+                result = new boolean[rowCount][];
+            }
+
             final boolean[] resultRow = new boolean[cols];
             resultRow[0] = first;
 
@@ -1837,11 +1842,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
         final Class<R> resultElementType = Matrices.normalizeElementType(targetElementType);
 
         if (isEmpty()) {
-            final R[][] emptyResult = ResultRows.newTable(resultElementType, rowCount);
-            for (int i = 0; i < rowCount; i++) {
-                emptyResult[i] = Matrix.newIndependentRow(resultElementType, 0);
-            }
-            return Matrix.newResult(emptyResult, null, columnCount);
+            return Matrix.newBlankResult(resultElementType, rowCount, columnCount);
         }
 
         final boolean[][] rows = a;
@@ -1853,9 +1854,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
                 for (int i = fromRow; i < toRow; i++) {
                     final boolean[] row = rows[i];
                     final R first = mapper.apply(row[fromCol]);
-                    if (first != null && !resultElementType.isInstance(first)) {
-                        throw new ArrayStoreException(first.getClass().getName());
-                    }
+                    ResultRows.checkElementType(resultElementType, first);
 
                     final R[] resultRow = ResultRows.acquire(result, i, cols, fromCol, toCol, resultElementType);
                     resultRow[fromCol] = first;
@@ -1868,25 +1867,13 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             return Matrix.newResult(result, null, cols);
         }
 
-        final boolean[] firstSrcRow = rows[0];
-        final R firstCell = mapper.apply(firstSrcRow[0]);
-        if (firstCell != null && !resultElementType.isInstance(firstCell)) {
-            throw new ArrayStoreException(firstCell.getClass().getName());
-        }
-
-        final R[][] result = ResultRows.newTable(resultElementType, rowCount);
-        final R[] firstResultRow = Matrix.newIndependentRow(resultElementType, cols);
-        firstResultRow[0] = firstCell;
-        for (int j = 1; j < cols; j++) {
-            firstResultRow[j] = mapper.apply(firstSrcRow[j]);
-        }
-        result[0] = firstResultRow;
-
-        for (int i = 1; i < rowCount; i++) {
+        R[][] result = null;
+        for (int i = 0; i < rowCount; i++) {
             final boolean[] row = rows[i];
             final R first = mapper.apply(row[0]);
-            if (first != null && !resultElementType.isInstance(first)) {
-                throw new ArrayStoreException(first.getClass().getName());
+            ResultRows.checkElementType(resultElementType, first);
+            if (result == null) {
+                result = ResultRows.newTable(resultElementType, rowCount);
             }
 
             final R[] resultRow = Matrix.newIndependentRow(resultElementType, cols);
@@ -3854,39 +3841,41 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * @see #unbox(Matrix)
      */
     public Matrix<Boolean> boxed() {
-        // Individual allocations avoid the JVM's multidimensional array overhead on tall matrices.
-        final Boolean[][] c = new Boolean[rowCount][];
-        for (int i = 0; i < rowCount; i++) {
-            c[i] = new Boolean[columnCount];
-        }
+        final Boolean[][] result = new Boolean[rowCount][];
 
-        if (!isEmpty()) {
-            // Boxing a boolean only stores a cached Boolean, so the work estimate is scaled down: under AUTO, splitting a
-            // 91 x 91 matrix made it about 3x slower; it pays off from about 300 x 300.
-            if (Matrices.shouldRunInParallel(this, elementCount / BOXED_CELLS_PER_WORK_UNIT)) {
-                Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final boolean[] aa = a[i];
-                        final Boolean[] cc = c[i];
+        if (!isEmpty() && Matrices.shouldRunInParallel(this, elementCount / BOXED_CELLS_PER_WORK_UNIT)) {
+            for (int i = 0; i < rowCount; i++) {
+                result[i] = new Boolean[columnCount];
+            }
 
-                        for (int j = fromCol; j < toCol; j++) {
-                            cc[j] = aa[j]; // NOSONAR
-                        }
-                    }
-                });
-            } else {
-                for (int i = 0; i < rowCount; i++) {
-                    final boolean[] aa = a[i];
-                    final Boolean[] cc = c[i];
+            Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+                for (int i = fromRow; i < toRow; i++) {
+                    final boolean[] sourceRow = a[i];
+                    final Boolean[] resultRow = result[i];
 
-                    for (int j = 0; j < columnCount; j++) {
-                        cc[j] = aa[j]; // NOSONAR
+                    for (int j = fromCol; j < toCol; j++) {
+                        resultRow[j] = sourceRow[j]; // NOSONAR
                     }
                 }
+            });
+        } else if (columnCount == 1) {
+            for (int i = 0; i < rowCount; i++) {
+                result[i] = new Boolean[] { a[i][0] };
+            }
+        } else {
+            for (int i = 0; i < rowCount; i++) {
+                final boolean[] sourceRow = a[i];
+                final Boolean[] resultRow = new Boolean[columnCount];
+
+                for (int j = 0; j < columnCount; j++) {
+                    resultRow[j] = sourceRow[j]; // NOSONAR
+                }
+
+                result[i] = resultRow;
             }
         }
 
-        return Matrix.newResult(c, Boolean.class, columnCount);
+        return Matrix.newResult(result, null, columnCount);
     }
 
     /**
@@ -4012,21 +4001,15 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             return wrapResult(result, cols);
         }
 
-        final boolean[] firstLeftRow = rows[0];
-        final boolean[] firstRightRow = otherData[0];
-        final boolean firstCell = zipFunction.applyAsBoolean(firstLeftRow[0], firstRightRow[0]);
-        final boolean[][] result = new boolean[rowCount][];
-        final boolean[] firstResultRow = new boolean[cols];
-        firstResultRow[0] = firstCell;
-        for (int j = 1; j < cols; j++) {
-            firstResultRow[j] = zipFunction.applyAsBoolean(firstLeftRow[j], firstRightRow[j]);
-        }
-        result[0] = firstResultRow;
-
-        for (int i = 1; i < rowCount; i++) {
+        boolean[][] result = null;
+        for (int i = 0; i < rowCount; i++) {
             final boolean[] row = rows[i];
             final boolean[] otherRow = otherData[i];
             final boolean first = zipFunction.applyAsBoolean(row[0], otherRow[0]);
+            if (result == null) {
+                result = new boolean[rowCount][];
+            }
+
             final boolean[] resultRow = new boolean[cols];
             resultRow[0] = first;
 
@@ -4117,23 +4100,16 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             return wrapResult(result, cols);
         }
 
-        final boolean[] firstLeftRow = rows[0];
-        final boolean[] firstRightRow = otherData[0];
-        final boolean[] firstThirdRow = thirdData[0];
-        final boolean firstCell = zipFunction.applyAsBoolean(firstLeftRow[0], firstRightRow[0], firstThirdRow[0]);
-        final boolean[][] result = new boolean[rowCount][];
-        final boolean[] firstResultRow = new boolean[cols];
-        firstResultRow[0] = firstCell;
-        for (int j = 1; j < cols; j++) {
-            firstResultRow[j] = zipFunction.applyAsBoolean(firstLeftRow[j], firstRightRow[j], firstThirdRow[j]);
-        }
-        result[0] = firstResultRow;
-
-        for (int i = 1; i < rowCount; i++) {
+        boolean[][] result = null;
+        for (int i = 0; i < rowCount; i++) {
             final boolean[] row = rows[i];
             final boolean[] otherRow = otherData[i];
             final boolean[] thirdRow = thirdData[i];
             final boolean first = zipFunction.applyAsBoolean(row[0], otherRow[0], thirdRow[0]);
+            if (result == null) {
+                result = new boolean[rowCount][];
+            }
+
             final boolean[] resultRow = new boolean[cols];
             resultRow[0] = first;
 
@@ -4946,103 +4922,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
 
         // Keep each inner stream bound to its original row across vertical flips without
         // allocating a 1-element boolean[][] wrapper per row, releasing the row on exhaustion.
-        return IndexedStreamIterator.stream(a, fromRowIndex, toRowIndex, (rows, index) -> singleRowStream(rows[index]));
-    }
-
-    /** Creates a 1D row iterator that validates destination arrays upfront and releases the row on exhaustion. */
-    private static Stream<Boolean> singleRowStream(final boolean[] backingRow) {
-        return Stream.of(new RowBackedObjIterator(backingRow) {
-            private int cursor = 0;
-
-            @Override
-            public boolean hasNext() {
-                return row != null;
-            }
-
-            @Override
-            public Boolean next() throws NoSuchElementException {
-                final boolean[] data = row;
-                if (data == null) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                final boolean value = data[cursor++];
-                if (cursor >= data.length) {
-                    row = null;
-                }
-                return value;
-            }
-
-            @Override
-            protected boolean advanceReportingEnd(final long n) {
-                if (n <= 0 || row == null) {
-                    return n > 0;
-                }
-
-                final int remaining = row.length - cursor;
-                if (n < remaining) {
-                    cursor += (int) n;
-                    return false;
-                }
-
-                cursor = row.length;
-                row = null;
-                return n > remaining;
-            }
-
-            @Override
-            public long count() {
-                final boolean[] data = row;
-                if (data == null) {
-                    return 0;
-                }
-
-                final int remaining = data.length - cursor;
-                cursor = data.length;
-                row = null;
-                return remaining;
-            }
-
-            @SuppressWarnings("unchecked")
-            @Override
-            public <A> A[] toArray(A[] c) throws NullPointerException, ArrayStoreException {
-                final boolean[] data = row;
-                final int len = data == null ? 0 : data.length - cursor;
-                c = prepareBooleanArray(c, len);
-
-                if (len > 0) {
-                    for (int k = 0, idx = cursor; idx < data.length; k++, idx++) {
-                        c[k] = (A) (Boolean) data[idx];
-                    }
-
-                    cursor = data.length;
-                    row = null;
-                }
-
-                if (c.length > len) {
-                    c[len] = null;
-                }
-
-                return c;
-            }
-
-            @Override
-            public List<Boolean> toList() {
-                final boolean[] data = row;
-                if (data == null) {
-                    return new ArrayList<>(0);
-                }
-
-                final List<Boolean> list = new ArrayList<>(data.length - cursor);
-                for (int idx = cursor; idx < data.length; idx++) {
-                    list.add(data[idx]);
-                }
-
-                cursor = data.length;
-                row = null;
-                return list;
-            }
-        });
+        return IndexedStreamIterator.stream(a, fromRowIndex, toRowIndex, (rows, index) -> IndexedStreamIterator.row(rows[index]));
     }
 
     /**
@@ -5422,24 +5302,6 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
         }
 
         // Both skip entry points must release the backing rows at the same position.
-        @Override
-        protected abstract boolean advanceReportingEnd(long n);
-    }
-
-    /** Single-row counterpart to {@link RowsBackedObjIterator} avoiding a 1-element {@code boolean[][]} wrapper. */
-    private abstract static class RowBackedObjIterator extends ObjIteratorEx<Boolean> {
-        /** The backing row, or {@code null} once the iterator no longer needs it. */
-        boolean[] row;
-
-        RowBackedObjIterator(final boolean[] row) {
-            this.row = row.length == 0 ? null : row;
-        }
-
-        @Override
-        public final void advance(final long n) {
-            advanceReportingEnd(n);
-        }
-
         @Override
         protected abstract boolean advanceReportingEnd(long n);
     }

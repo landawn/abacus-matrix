@@ -343,60 +343,60 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
 
             final int columnCount = firstRow.length;
 
-            if (columnCount == 0) {
-                return newBlankResult(1, 0);
-            }
-
-            final double[] row = new double[columnCount];
-
-            if (Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                Matrices.forEachBlockInParallel(1, columnCount, Double.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                    for (int j = fromCol; j < toCol; j++) {
-                        row[j] = firstRow[j]; // NOSONAR
-                    }
-                });
-            } else {
+            if (columnCount == 0 || !Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+                final double[] row = new double[columnCount];
                 for (int j = 0; j < columnCount; j++) {
                     row[j] = firstRow[j]; // NOSONAR
                 }
-            }
 
-            return wrapResult(new double[][] { row }, columnCount);
+                return wrapResult(new double[][] { row }, columnCount);
+            }
         }
 
         final int[][] rows = snapshotRectangularRows(a);
-        final int columnCount = rows[0].length;
-        final int rowCount = rows.length;
+        return fromRows(rows, rows[0].length);
+    }
 
-        if (columnCount == 0) {
-            return newBlankResult(rowCount, 0);
+    /** Converts a validated snapshot or matrix backing rows, retaining the width of zero-row inputs. */
+    static DoubleMatrix fromRows(final int[][] rows, final int columnCount) {
+        final int rowCount = rows.length;
+        if (rowCount == 0 || columnCount == 0) {
+            return newBlankResult(rowCount, columnCount);
         }
 
-        final double[][] c = newRows(rowCount, columnCount);
-
+        final double[][] result;
         if (Matrices.shouldRunInParallelUnchecked((long) rowCount * columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+            result = newRows(rowCount, columnCount);
             Matrices.forEachBlockInParallel(rowCount, columnCount, Double.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
-                    final int[] aa = rows[i];
-                    final double[] cc = c[i];
+                    final int[] sourceRow = rows[i];
+                    final double[] targetRow = result[i];
 
                     for (int j = fromCol; j < toCol; j++) {
-                        cc[j] = aa[j]; // NOSONAR
+                        targetRow[j] = sourceRow[j]; // NOSONAR
                     }
                 }
             });
-        } else {
+        } else if (columnCount == 1) {
+            result = new double[rowCount][];
             for (int i = 0; i < rowCount; i++) {
-                final int[] aa = rows[i];
-                final double[] cc = c[i];
+                result[i] = new double[] { rows[i][0] }; // NOSONAR
+            }
+        } else {
+            result = new double[rowCount][];
+            for (int i = 0; i < rowCount; i++) {
+                final int[] sourceRow = rows[i];
+                final double[] targetRow = new double[columnCount];
 
                 for (int j = 0; j < columnCount; j++) {
-                    cc[j] = aa[j]; // NOSONAR
+                    targetRow[j] = sourceRow[j]; // NOSONAR
                 }
+
+                result[i] = targetRow;
             }
         }
 
-        return wrapResult(c, columnCount);
+        return wrapResult(result, columnCount);
     }
 
     /**
@@ -450,60 +450,60 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
 
             final int columnCount = firstRow.length;
 
-            if (columnCount == 0) {
-                return newBlankResult(1, 0);
-            }
-
-            final double[] row = new double[columnCount];
-
-            if (Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                Matrices.forEachBlockInParallel(1, columnCount, Double.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                    for (int j = fromCol; j < toCol; j++) {
-                        row[j] = firstRow[j]; // NOSONAR
-                    }
-                });
-            } else {
+            if (columnCount == 0 || !Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+                final double[] row = new double[columnCount];
                 for (int j = 0; j < columnCount; j++) {
                     row[j] = firstRow[j]; // NOSONAR
                 }
-            }
 
-            return wrapResult(new double[][] { row }, columnCount);
+                return wrapResult(new double[][] { row }, columnCount);
+            }
         }
 
         final long[][] rows = snapshotRectangularRows(a);
-        final int columnCount = rows[0].length;
-        final int rowCount = rows.length;
+        return fromRows(rows, rows[0].length);
+    }
 
-        if (columnCount == 0) {
-            return newBlankResult(rowCount, 0);
+    /** Converts a validated snapshot or matrix backing rows, retaining the width of zero-row inputs. */
+    static DoubleMatrix fromRows(final long[][] rows, final int columnCount) {
+        final int rowCount = rows.length;
+        if (rowCount == 0 || columnCount == 0) {
+            return newBlankResult(rowCount, columnCount);
         }
 
-        final double[][] c = newRows(rowCount, columnCount);
-
+        final double[][] result;
         if (Matrices.shouldRunInParallelUnchecked((long) rowCount * columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+            result = newRows(rowCount, columnCount);
             Matrices.forEachBlockInParallel(rowCount, columnCount, Double.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
-                    final long[] aa = rows[i];
-                    final double[] cc = c[i];
+                    final long[] sourceRow = rows[i];
+                    final double[] targetRow = result[i];
 
                     for (int j = fromCol; j < toCol; j++) {
-                        cc[j] = aa[j]; // NOSONAR
+                        targetRow[j] = sourceRow[j]; // NOSONAR
                     }
                 }
             });
-        } else {
+        } else if (columnCount == 1) {
+            result = new double[rowCount][];
             for (int i = 0; i < rowCount; i++) {
-                final long[] aa = rows[i];
-                final double[] cc = c[i];
+                result[i] = new double[] { rows[i][0] }; // NOSONAR
+            }
+        } else {
+            result = new double[rowCount][];
+            for (int i = 0; i < rowCount; i++) {
+                final long[] sourceRow = rows[i];
+                final double[] targetRow = new double[columnCount];
 
                 for (int j = 0; j < columnCount; j++) {
-                    cc[j] = aa[j]; // NOSONAR
+                    targetRow[j] = sourceRow[j]; // NOSONAR
                 }
+
+                result[i] = targetRow;
             }
         }
 
-        return wrapResult(c, columnCount);
+        return wrapResult(result, columnCount);
     }
 
     /**
@@ -555,60 +555,60 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
 
             final int columnCount = firstRow.length;
 
-            if (columnCount == 0) {
-                return newBlankResult(1, 0);
-            }
-
-            final double[] row = new double[columnCount];
-
-            if (Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                Matrices.forEachBlockInParallel(1, columnCount, Double.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                    for (int j = fromCol; j < toCol; j++) {
-                        row[j] = firstRow[j]; // NOSONAR
-                    }
-                });
-            } else {
+            if (columnCount == 0 || !Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+                final double[] row = new double[columnCount];
                 for (int j = 0; j < columnCount; j++) {
                     row[j] = firstRow[j]; // NOSONAR
                 }
-            }
 
-            return wrapResult(new double[][] { row }, columnCount);
+                return wrapResult(new double[][] { row }, columnCount);
+            }
         }
 
         final float[][] rows = snapshotRectangularRows(a);
-        final int columnCount = rows[0].length;
-        final int rowCount = rows.length;
+        return fromRows(rows, rows[0].length);
+    }
 
-        if (columnCount == 0) {
-            return newBlankResult(rowCount, 0);
+    /** Converts a validated snapshot or matrix backing rows, retaining the width of zero-row inputs. */
+    static DoubleMatrix fromRows(final float[][] rows, final int columnCount) {
+        final int rowCount = rows.length;
+        if (rowCount == 0 || columnCount == 0) {
+            return newBlankResult(rowCount, columnCount);
         }
 
-        final double[][] c = newRows(rowCount, columnCount);
-
+        final double[][] result;
         if (Matrices.shouldRunInParallelUnchecked((long) rowCount * columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+            result = newRows(rowCount, columnCount);
             Matrices.forEachBlockInParallel(rowCount, columnCount, Double.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
-                    final float[] aa = rows[i];
-                    final double[] cc = c[i];
+                    final float[] sourceRow = rows[i];
+                    final double[] targetRow = result[i];
 
                     for (int j = fromCol; j < toCol; j++) {
-                        cc[j] = aa[j]; // NOSONAR
+                        targetRow[j] = sourceRow[j]; // NOSONAR
                     }
                 }
             });
-        } else {
+        } else if (columnCount == 1) {
+            result = new double[rowCount][];
             for (int i = 0; i < rowCount; i++) {
-                final float[] aa = rows[i];
-                final double[] cc = c[i];
+                result[i] = new double[] { rows[i][0] }; // NOSONAR
+            }
+        } else {
+            result = new double[rowCount][];
+            for (int i = 0; i < rowCount; i++) {
+                final float[] sourceRow = rows[i];
+                final double[] targetRow = new double[columnCount];
 
                 for (int j = 0; j < columnCount; j++) {
-                    cc[j] = aa[j]; // NOSONAR
+                    targetRow[j] = sourceRow[j]; // NOSONAR
                 }
+
+                result[i] = targetRow;
             }
         }
 
-        return wrapResult(c, columnCount);
+        return wrapResult(result, columnCount);
     }
 
     /**
@@ -657,60 +657,60 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
 
             final int columnCount = firstRow.length;
 
-            if (columnCount == 0) {
-                return newBlankResult(1, 0);
-            }
-
-            final double[] row = new double[columnCount];
-
-            if (Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                Matrices.forEachBlockInParallel(1, columnCount, Double.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                    for (int j = fromCol; j < toCol; j++) {
-                        row[j] = firstRow[j]; // NOSONAR
-                    }
-                });
-            } else {
+            if (columnCount == 0 || !Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+                final double[] row = new double[columnCount];
                 for (int j = 0; j < columnCount; j++) {
                     row[j] = firstRow[j]; // NOSONAR
                 }
-            }
 
-            return wrapResult(new double[][] { row }, columnCount);
+                return wrapResult(new double[][] { row }, columnCount);
+            }
         }
 
         final byte[][] rows = snapshotRectangularRows(a);
-        final int columnCount = rows[0].length;
-        final int rowCount = rows.length;
+        return fromRows(rows, rows[0].length);
+    }
 
-        if (columnCount == 0) {
-            return newBlankResult(rowCount, 0);
+    /** Converts a validated snapshot or matrix backing rows, retaining the width of zero-row inputs. */
+    static DoubleMatrix fromRows(final byte[][] rows, final int columnCount) {
+        final int rowCount = rows.length;
+        if (rowCount == 0 || columnCount == 0) {
+            return newBlankResult(rowCount, columnCount);
         }
 
-        final double[][] c = newRows(rowCount, columnCount);
-
+        final double[][] result;
         if (Matrices.shouldRunInParallelUnchecked((long) rowCount * columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+            result = newRows(rowCount, columnCount);
             Matrices.forEachBlockInParallel(rowCount, columnCount, Double.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
-                    final byte[] aa = rows[i];
-                    final double[] cc = c[i];
+                    final byte[] sourceRow = rows[i];
+                    final double[] targetRow = result[i];
 
                     for (int j = fromCol; j < toCol; j++) {
-                        cc[j] = aa[j]; // NOSONAR
+                        targetRow[j] = sourceRow[j]; // NOSONAR
                     }
                 }
             });
-        } else {
+        } else if (columnCount == 1) {
+            result = new double[rowCount][];
             for (int i = 0; i < rowCount; i++) {
-                final byte[] aa = rows[i];
-                final double[] cc = c[i];
+                result[i] = new double[] { rows[i][0] }; // NOSONAR
+            }
+        } else {
+            result = new double[rowCount][];
+            for (int i = 0; i < rowCount; i++) {
+                final byte[] sourceRow = rows[i];
+                final double[] targetRow = new double[columnCount];
 
                 for (int j = 0; j < columnCount; j++) {
-                    cc[j] = aa[j]; // NOSONAR
+                    targetRow[j] = sourceRow[j]; // NOSONAR
                 }
+
+                result[i] = targetRow;
             }
         }
 
-        return wrapResult(c, columnCount);
+        return wrapResult(result, columnCount);
     }
 
     /**
@@ -759,60 +759,60 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
 
             final int columnCount = firstRow.length;
 
-            if (columnCount == 0) {
-                return newBlankResult(1, 0);
-            }
-
-            final double[] row = new double[columnCount];
-
-            if (Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                Matrices.forEachBlockInParallel(1, columnCount, Double.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                    for (int j = fromCol; j < toCol; j++) {
-                        row[j] = firstRow[j]; // NOSONAR
-                    }
-                });
-            } else {
+            if (columnCount == 0 || !Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+                final double[] row = new double[columnCount];
                 for (int j = 0; j < columnCount; j++) {
                     row[j] = firstRow[j]; // NOSONAR
                 }
-            }
 
-            return wrapResult(new double[][] { row }, columnCount);
+                return wrapResult(new double[][] { row }, columnCount);
+            }
         }
 
         final short[][] rows = snapshotRectangularRows(a);
-        final int columnCount = rows[0].length;
-        final int rowCount = rows.length;
+        return fromRows(rows, rows[0].length);
+    }
 
-        if (columnCount == 0) {
-            return newBlankResult(rowCount, 0);
+    /** Converts a validated snapshot or matrix backing rows, retaining the width of zero-row inputs. */
+    static DoubleMatrix fromRows(final short[][] rows, final int columnCount) {
+        final int rowCount = rows.length;
+        if (rowCount == 0 || columnCount == 0) {
+            return newBlankResult(rowCount, columnCount);
         }
 
-        final double[][] c = newRows(rowCount, columnCount);
-
+        final double[][] result;
         if (Matrices.shouldRunInParallelUnchecked((long) rowCount * columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+            result = newRows(rowCount, columnCount);
             Matrices.forEachBlockInParallel(rowCount, columnCount, Double.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
-                    final short[] aa = rows[i];
-                    final double[] cc = c[i];
+                    final short[] sourceRow = rows[i];
+                    final double[] targetRow = result[i];
 
                     for (int j = fromCol; j < toCol; j++) {
-                        cc[j] = aa[j]; // NOSONAR
+                        targetRow[j] = sourceRow[j]; // NOSONAR
                     }
                 }
             });
-        } else {
+        } else if (columnCount == 1) {
+            result = new double[rowCount][];
             for (int i = 0; i < rowCount; i++) {
-                final short[] aa = rows[i];
-                final double[] cc = c[i];
+                result[i] = new double[] { rows[i][0] }; // NOSONAR
+            }
+        } else {
+            result = new double[rowCount][];
+            for (int i = 0; i < rowCount; i++) {
+                final short[] sourceRow = rows[i];
+                final double[] targetRow = new double[columnCount];
 
                 for (int j = 0; j < columnCount; j++) {
-                    cc[j] = aa[j]; // NOSONAR
+                    targetRow[j] = sourceRow[j]; // NOSONAR
                 }
+
+                result[i] = targetRow;
             }
         }
 
-        return wrapResult(c, columnCount);
+        return wrapResult(result, columnCount);
     }
 
     /**
@@ -862,60 +862,60 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
 
             final int columnCount = firstRow.length;
 
-            if (columnCount == 0) {
-                return newBlankResult(1, 0);
-            }
-
-            final double[] row = new double[columnCount];
-
-            if (Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                Matrices.forEachBlockInParallel(1, columnCount, Double.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                    for (int j = fromCol; j < toCol; j++) {
-                        row[j] = firstRow[j]; // NOSONAR
-                    }
-                });
-            } else {
+            if (columnCount == 0 || !Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+                final double[] row = new double[columnCount];
                 for (int j = 0; j < columnCount; j++) {
                     row[j] = firstRow[j]; // NOSONAR
                 }
-            }
 
-            return wrapResult(new double[][] { row }, columnCount);
+                return wrapResult(new double[][] { row }, columnCount);
+            }
         }
 
         final char[][] rows = snapshotRectangularRows(a);
-        final int columnCount = rows[0].length;
-        final int rowCount = rows.length;
+        return fromRows(rows, rows[0].length);
+    }
 
-        if (columnCount == 0) {
-            return newBlankResult(rowCount, 0);
+    /** Converts a validated snapshot or matrix backing rows, retaining the width of zero-row inputs. */
+    static DoubleMatrix fromRows(final char[][] rows, final int columnCount) {
+        final int rowCount = rows.length;
+        if (rowCount == 0 || columnCount == 0) {
+            return newBlankResult(rowCount, columnCount);
         }
 
-        final double[][] c = newRows(rowCount, columnCount);
-
+        final double[][] result;
         if (Matrices.shouldRunInParallelUnchecked((long) rowCount * columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+            result = newRows(rowCount, columnCount);
             Matrices.forEachBlockInParallel(rowCount, columnCount, Double.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
-                    final char[] aa = rows[i];
-                    final double[] cc = c[i];
+                    final char[] sourceRow = rows[i];
+                    final double[] targetRow = result[i];
 
                     for (int j = fromCol; j < toCol; j++) {
-                        cc[j] = aa[j]; // NOSONAR
+                        targetRow[j] = sourceRow[j]; // NOSONAR
                     }
                 }
             });
-        } else {
+        } else if (columnCount == 1) {
+            result = new double[rowCount][];
             for (int i = 0; i < rowCount; i++) {
-                final char[] aa = rows[i];
-                final double[] cc = c[i];
+                result[i] = new double[] { rows[i][0] }; // NOSONAR
+            }
+        } else {
+            result = new double[rowCount][];
+            for (int i = 0; i < rowCount; i++) {
+                final char[] sourceRow = rows[i];
+                final double[] targetRow = new double[columnCount];
 
                 for (int j = 0; j < columnCount; j++) {
-                    cc[j] = aa[j]; // NOSONAR
+                    targetRow[j] = sourceRow[j]; // NOSONAR
                 }
+
+                result[i] = targetRow;
             }
         }
 
-        return wrapResult(c, columnCount);
+        return wrapResult(result, columnCount);
     }
 
     /**
@@ -1247,41 +1247,48 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
 
         final int rowCount = x.rowCount;
         final int columnCount = x.columnCount;
-        final double[][] c = newRows(rowCount, columnCount);
-
-        final Double[][] src = x.a;
+        final Double[][] rows = x.a;
+        final double[][] result;
 
         if (Matrices.shouldRunInParallel(x, x.elementCount / BOXED_CELLS_PER_WORK_UNIT)) {
+            result = newRows(rowCount, columnCount);
             Matrices.forEachBlockInParallel(rowCount, columnCount, Double.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
-                    final Double[] srcRow = src[i];
-                    final double[] dstRow = c[i];
+                    final Double[] sourceRow = rows[i];
+                    final double[] resultRow = result[i];
 
                     for (int j = fromCol; j < toCol; j++) {
-                        final Double value = srcRow[j];
-
+                        final Double value = sourceRow[j];
                         if (value != null) {
-                            dstRow[j] = value;
+                            resultRow[j] = value;
                         }
                     }
                 }
             });
-        } else {
+        } else if (columnCount == 1) {
+            result = new double[rowCount][];
             for (int i = 0; i < rowCount; i++) {
-                final Double[] srcRow = src[i];
-                final double[] dstRow = c[i];
+                final Double value = rows[i][0];
+                result[i] = new double[] { value == null ? 0d : value };
+            }
+        } else {
+            result = new double[rowCount][];
+            for (int i = 0; i < rowCount; i++) {
+                final Double[] sourceRow = rows[i];
+                final double[] resultRow = new double[columnCount];
 
                 for (int j = 0; j < columnCount; j++) {
-                    final Double value = srcRow[j];
-
+                    final Double value = sourceRow[j];
                     if (value != null) {
-                        dstRow[j] = value;
+                        resultRow[j] = value;
                     }
                 }
+
+                result[i] = resultRow;
             }
         }
 
-        return wrapResult(c, columnCount);
+        return wrapResult(result, columnCount);
     }
 
     /**
@@ -2329,21 +2336,15 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
             return wrapResult(result, cols);
         }
 
-        final double[] firstSrcRow = rows[0];
-        final double firstCell = mapper.applyAsDouble(firstSrcRow[0]);
-        final double[][] result = new double[rowCount][];
-        final double[] firstResultRow = new double[cols];
-        firstResultRow[0] = firstCell;
-
-        for (int j = 1; j < cols; j++) {
-            firstResultRow[j] = mapper.applyAsDouble(firstSrcRow[j]);
-        }
-
-        result[0] = firstResultRow;
-
-        for (int i = 1; i < rowCount; i++) {
+        // A callback may fail at the first cell. Allocate the table and each row only after its first value succeeds.
+        double[][] result = null;
+        for (int i = 0; i < rowCount; i++) {
             final double[] row = rows[i];
             final double first = mapper.applyAsDouble(row[0]);
+            if (result == null) {
+                result = new double[rowCount][];
+            }
+
             final double[] resultRow = new double[cols];
             resultRow[0] = first;
 
@@ -2410,21 +2411,14 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
             return IntMatrix.wrapResult(result, cols);
         }
 
-        final double[] firstSrcRow = rows[0];
-        final int firstCell = mapper.applyAsInt(firstSrcRow[0]);
-        final int[][] result = new int[rowCount][];
-        final int[] firstResultRow = new int[cols];
-        firstResultRow[0] = firstCell;
-
-        for (int j = 1; j < cols; j++) {
-            firstResultRow[j] = mapper.applyAsInt(firstSrcRow[j]);
-        }
-
-        result[0] = firstResultRow;
-
-        for (int i = 1; i < rowCount; i++) {
+        int[][] result = null;
+        for (int i = 0; i < rowCount; i++) {
             final double[] row = rows[i];
             final int first = mapper.applyAsInt(row[0]);
+            if (result == null) {
+                result = new int[rowCount][];
+            }
+
             final int[] resultRow = new int[cols];
             resultRow[0] = first;
 
@@ -2491,21 +2485,14 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
             return LongMatrix.wrapResult(result, cols);
         }
 
-        final double[] firstSrcRow = rows[0];
-        final long firstCell = mapper.applyAsLong(firstSrcRow[0]);
-        final long[][] result = new long[rowCount][];
-        final long[] firstResultRow = new long[cols];
-        firstResultRow[0] = firstCell;
-
-        for (int j = 1; j < cols; j++) {
-            firstResultRow[j] = mapper.applyAsLong(firstSrcRow[j]);
-        }
-
-        result[0] = firstResultRow;
-
-        for (int i = 1; i < rowCount; i++) {
+        long[][] result = null;
+        for (int i = 0; i < rowCount; i++) {
             final double[] row = rows[i];
             final long first = mapper.applyAsLong(row[0]);
+            if (result == null) {
+                result = new long[rowCount][];
+            }
+
             final long[] resultRow = new long[cols];
             resultRow[0] = first;
 
@@ -2559,13 +2546,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
         final Class<R> resultElementType = Matrices.normalizeElementType(targetElementType);
 
         if (isEmpty()) {
-            final R[][] emptyResult = ResultRows.newTable(resultElementType, rowCount);
-
-            for (int i = 0; i < rowCount; i++) {
-                emptyResult[i] = Matrix.newIndependentRow(resultElementType, 0);
-            }
-
-            return Matrix.newResult(emptyResult, null, columnCount);
+            return Matrix.newBlankResult(resultElementType, rowCount, columnCount);
         }
 
         final double[][] rows = a;
@@ -2578,9 +2559,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
                     final double[] row = rows[i];
                     final R first = mapper.apply(row[fromCol]);
 
-                    if (first != null && !resultElementType.isInstance(first)) {
-                        throw new ArrayStoreException(first.getClass().getName());
-                    }
+                    ResultRows.checkElementType(resultElementType, first);
 
                     final R[] resultRow = ResultRows.acquire(result, i, cols, fromCol, toCol, resultElementType);
                     resultRow[fromCol] = first;
@@ -2593,29 +2572,13 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
             return Matrix.newResult(result, null, cols);
         }
 
-        final double[] firstSrcRow = rows[0];
-        final R firstCell = mapper.apply(firstSrcRow[0]);
-
-        if (firstCell != null && !resultElementType.isInstance(firstCell)) {
-            throw new ArrayStoreException(firstCell.getClass().getName());
-        }
-
-        final R[][] result = ResultRows.newTable(resultElementType, rowCount);
-        final R[] firstResultRow = Matrix.newIndependentRow(resultElementType, cols);
-        firstResultRow[0] = firstCell;
-
-        for (int j = 1; j < cols; j++) {
-            firstResultRow[j] = mapper.apply(firstSrcRow[j]);
-        }
-
-        result[0] = firstResultRow;
-
-        for (int i = 1; i < rowCount; i++) {
+        R[][] result = null;
+        for (int i = 0; i < rowCount; i++) {
             final double[] row = rows[i];
             final R first = mapper.apply(row[0]);
-
-            if (first != null && !resultElementType.isInstance(first)) {
-                throw new ArrayStoreException(first.getClass().getName());
+            ResultRows.checkElementType(resultElementType, first);
+            if (result == null) {
+                result = ResultRows.newTable(resultElementType, rowCount);
             }
 
             final R[] resultRow = Matrix.newIndependentRow(resultElementType, cols);
@@ -4176,17 +4139,18 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
                 return;
             }
 
-            // Pack the single right-hand column in bounded L1-sized chunks and unroll 4 independent rows per
-            // pass. Each row accumulates in strictly ascending k order without reassociation or zero-skipping,
-            // guaranteeing 100% IEEE-754 bit-identical rounding and NaN/Infinity propagation.
-            final double[] rhs = new double[Math.min(commonCount, MATRIX_VECTOR_PACK_CHUNK)];
+            // Always add in increasing k order, including zero terms that can produce NaN.
+            final int packSize = Matrices.floatingPointVectorPackSize(blockRows, commonCount, MATRIX_VECTOR_PACK_CHUNK);
+            final double[] rhs = packSize == 0 ? null : new double[packSize];
             final int unrollLimit = toRowIndex - 3;
 
             for (int k0 = 0; k0 < commonCount;) {
-                final int chunkLength = Math.min(rhs.length, commonCount - k0);
+                final int end = rhs == null ? commonCount : Matrices.nextChunkEnd(k0, commonCount, rhs.length);
 
-                for (int t = 0; t < chunkLength; t++) {
-                    rhs[t] = right[k0 + t][fromColumnIndex];
+                if (rhs != null) {
+                    for (int k = k0; k < end; k++) {
+                        rhs[k - k0] = right[k][fromColumnIndex];
+                    }
                 }
 
                 int i = fromRowIndex;
@@ -4201,9 +4165,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
                     double sum2 = result[i + 2][fromColumnIndex];
                     double sum3 = result[i + 3][fromColumnIndex];
 
-                    for (int t = 0; t < chunkLength; t++) {
-                        final double b = rhs[t];
-                        final int k = k0 + t;
+                    for (int k = k0; k < end; k++) {
+                        final double b = rhs == null ? right[k][fromColumnIndex] : rhs[k - k0];
                         sum0 += row0[k] * b;
                         sum1 += row1[k] * b;
                         sum2 += row2[k] * b;
@@ -4216,18 +4179,38 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
                     result[i + 3][fromColumnIndex] = sum3;
                 }
 
-                for (; i < toRowIndex; i++) {
-                    final double[] row = left[i];
-                    double sum = result[i][fromColumnIndex];
+                // A final group can contain one to three rows. Share each right-hand
+                // load across them while preserving the order of additions in each row.
+                if (i < toRowIndex) {
+                    final int remaining = toRowIndex - i;
+                    final double[] row0 = left[i];
+                    final double[] row1 = remaining >= 2 ? left[i + 1] : null;
+                    final double[] row2 = remaining == 3 ? left[i + 2] : null;
+                    double sum0 = result[i][fromColumnIndex];
+                    double sum1 = row1 == null ? 0 : result[i + 1][fromColumnIndex];
+                    double sum2 = row2 == null ? 0 : result[i + 2][fromColumnIndex];
 
-                    for (int t = 0; t < chunkLength; t++) {
-                        sum += row[k0 + t] * rhs[t];
+                    for (int k = k0; k < end; k++) {
+                        final double b = rhs == null ? right[k][fromColumnIndex] : rhs[k - k0];
+                        sum0 += row0[k] * b;
+                        if (row1 != null) {
+                            sum1 += row1[k] * b;
+                        }
+                        if (row2 != null) {
+                            sum2 += row2[k] * b;
+                        }
                     }
 
-                    result[i][fromColumnIndex] = sum;
+                    result[i][fromColumnIndex] = sum0;
+                    if (row1 != null) {
+                        result[i + 1][fromColumnIndex] = sum1;
+                    }
+                    if (row2 != null) {
+                        result[i + 2][fromColumnIndex] = sum2;
+                    }
                 }
 
-                k0 += chunkLength;
+                k0 = end;
             }
 
             return;
@@ -4311,37 +4294,41 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * @see #unbox(Matrix)
      */
     public Matrix<Double> boxed() {
-        // Individual allocations avoid the JVM's multidimensional array overhead on tall matrices.
-        final Double[][] c = new Double[rowCount][];
-        for (int i = 0; i < rowCount; i++) {
-            c[i] = new Double[columnCount];
-        }
+        final Double[][] result = new Double[rowCount][];
 
-        if (!isEmpty()) {
-            if (Matrices.shouldRunInParallel(this, elementCount / BOXED_CELLS_PER_WORK_UNIT)) {
-                Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final double[] aa = a[i];
-                        final Double[] cc = c[i];
+        if (!isEmpty() && Matrices.shouldRunInParallel(this, elementCount / BOXED_CELLS_PER_WORK_UNIT)) {
+            for (int i = 0; i < rowCount; i++) {
+                result[i] = new Double[columnCount];
+            }
 
-                        for (int j = fromCol; j < toCol; j++) {
-                            cc[j] = aa[j]; // NOSONAR
-                        }
-                    }
-                });
-            } else {
-                for (int i = 0; i < rowCount; i++) {
-                    final double[] aa = a[i];
-                    final Double[] cc = c[i];
+            Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+                for (int i = fromRow; i < toRow; i++) {
+                    final double[] sourceRow = a[i];
+                    final Double[] resultRow = result[i];
 
-                    for (int j = 0; j < columnCount; j++) {
-                        cc[j] = aa[j]; // NOSONAR
+                    for (int j = fromCol; j < toCol; j++) {
+                        resultRow[j] = sourceRow[j]; // NOSONAR
                     }
                 }
+            });
+        } else if (columnCount == 1) {
+            for (int i = 0; i < rowCount; i++) {
+                result[i] = new Double[] { a[i][0] };
+            }
+        } else {
+            for (int i = 0; i < rowCount; i++) {
+                final double[] sourceRow = a[i];
+                final Double[] resultRow = new Double[columnCount];
+
+                for (int j = 0; j < columnCount; j++) {
+                    resultRow[j] = sourceRow[j]; // NOSONAR
+                }
+
+                result[i] = resultRow;
             }
         }
 
-        return Matrix.newResult(c, Double.class, columnCount);
+        return Matrix.newResult(result, null, columnCount);
     }
 
     /**
@@ -4609,23 +4596,15 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
             return wrapResult(result, cols);
         }
 
-        final double[] firstSrcRow = rows[0];
-        final double[] firstOtherRow = otherData[0];
-        final double firstCell = zipFunction.applyAsDouble(firstSrcRow[0], firstOtherRow[0]);
-        final double[][] result = new double[rowCount][];
-        final double[] firstResultRow = new double[cols];
-        firstResultRow[0] = firstCell;
-
-        for (int j = 1; j < cols; j++) {
-            firstResultRow[j] = zipFunction.applyAsDouble(firstSrcRow[j], firstOtherRow[j]);
-        }
-
-        result[0] = firstResultRow;
-
-        for (int i = 1; i < rowCount; i++) {
+        double[][] result = null;
+        for (int i = 0; i < rowCount; i++) {
             final double[] row = rows[i];
             final double[] otherRow = otherData[i];
             final double first = zipFunction.applyAsDouble(row[0], otherRow[0]);
+            if (result == null) {
+                result = new double[rowCount][];
+            }
+
             final double[] resultRow = new double[cols];
             resultRow[0] = first;
 
@@ -4712,25 +4691,16 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
             return wrapResult(result, cols);
         }
 
-        final double[] firstSrcRow = rows[0];
-        final double[] firstOtherRow = otherData[0];
-        final double[] firstThirdRow = thirdData[0];
-        final double firstCell = zipFunction.applyAsDouble(firstSrcRow[0], firstOtherRow[0], firstThirdRow[0]);
-        final double[][] result = new double[rowCount][];
-        final double[] firstResultRow = new double[cols];
-        firstResultRow[0] = firstCell;
-
-        for (int j = 1; j < cols; j++) {
-            firstResultRow[j] = zipFunction.applyAsDouble(firstSrcRow[j], firstOtherRow[j], firstThirdRow[j]);
-        }
-
-        result[0] = firstResultRow;
-
-        for (int i = 1; i < rowCount; i++) {
+        double[][] result = null;
+        for (int i = 0; i < rowCount; i++) {
             final double[] row = rows[i];
             final double[] otherRow = otherData[i];
             final double[] thirdRow = thirdData[i];
             final double first = zipFunction.applyAsDouble(row[0], otherRow[0], thirdRow[0]);
+            if (result == null) {
+                result = new double[rowCount][];
+            }
+
             final double[] resultRow = new double[cols];
             resultRow[0] = first;
 

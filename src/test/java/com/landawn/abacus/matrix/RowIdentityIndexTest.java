@@ -16,7 +16,7 @@ class RowIdentityIndexTest extends MatrixTestSupport {
 
     @Test
     void indexFindsEveryAddedRowByIdentityOnly() {
-        for (final int n : new int[] { 1, 2, 3, 7, 64, 1000 }) {
+        for (final int n : new int[] { 1, 2, 3, 5, 6, 7, 21, 22, 42, 43, 64, 85, 86, 170, 171, 1000 }) {
             final Object[] rows = new Object[n];
 
             for (int i = 0; i < n; i++) {
@@ -156,7 +156,7 @@ class RowIdentityIndexTest extends MatrixTestSupport {
         for (int trial = 0; trial < 3000; trial++) {
             // Exercise both the direct scan and the identity index, including sparse writes.
             final int rowCount = 1 + random.nextInt(trial % 2 == 0 ? 6 : 64);
-            final int columnCount = 1 + random.nextInt(5);
+            final int columnCount = 1 + random.nextInt(trial % 3 == 0 ? 48 : 5);
             final IntMatrix matrix = IntMatrix.random(rowCount, columnCount, random);
             final int[][] source = new int[1 + random.nextInt(rowCount + 2)][];
 

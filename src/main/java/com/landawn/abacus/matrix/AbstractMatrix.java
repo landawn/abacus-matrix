@@ -342,12 +342,13 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @param resultColumnCount length of that row
      * @param minValue smallest representable result
      * @param maxValue largest representable result
+     * @return whether at least one product is nonzero and the result needs to be populated
      * @throws ArithmeticException if a product is out of range
      */
-    final void checkOuterProduct(final IntUnaryOperator left, final IntUnaryOperator right, final int resultColumnCount, final int minValue, final int maxValue)
-            throws ArithmeticException {
+    final boolean checkOuterProduct(final IntUnaryOperator left, final IntUnaryOperator right, final int resultColumnCount, final int minValue,
+            final int maxValue) throws ArithmeticException {
         if (rowCount == 0 || resultColumnCount == 0) {
-            return;
+            return false;
         }
 
         int minRight = 0;
@@ -360,11 +361,13 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
         }
 
         if (minRight == 0 && maxRight == 0 && minValue <= 0 && maxValue >= 0) {
-            return;
+            return false;
         }
 
+        boolean nonzero = false;
         for (int i = 0; i < rowCount; i++) {
             final long factor = left.applyAsInt(i);
+            nonzero |= factor != 0;
             final long first = factor * minRight;
             final long second = factor * maxRight;
 
@@ -380,6 +383,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                 }
             }
         }
+
+        return nonzero;
     }
 
     /**
@@ -473,23 +478,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                             throw new IllegalArgumentException(formatMsg(MSG_NOT_RECTANGULAR, resolvedColumnCount, i, rowLength));
                         }
 
-                        if (seenRows != null) {
-                            final int firstIndex = seenRows.add(i);
-
-                            if (firstIndex >= 0) {
-                                // One physical row cannot represent two independently addressable logical rows:
-                                // updating either position would necessarily and invisibly update the other.
-                                throw new IllegalArgumentException(formatMsg(MSG_DUPLICATE_ROW, i, firstIndex));
-                            }
-                        } else {
-                            // For small matrices, pairwise identity checks avoid allocating RowIdentityIndex and
-                            // computing System.identityHashCode for every row array.
-                            for (int j = 0; j < i; j++) {
-                                if (validatedRows[j] == row) {
-                                    throw new IllegalArgumentException(formatMsg(MSG_DUPLICATE_ROW, i, j));
-                                }
-                            }
-                        }
+                        checkRowIdentity(validatedRows, i, seenRows);
                     }
                 }
             }
@@ -502,8 +491,17 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
         elementCount = (long) resolvedColumnCount * rowCount;
     }
 
+    /** Each physical row can represent only one independently writable logical row. */
+    static void checkRowIdentity(final Object[] rows, final int index, final RowIdentityIndex seenRows) {
+        // The preceding rows are already distinct. A short scan avoids a table and identity hashes for small inputs.
+        final int firstIndex = seenRows == null ? lastIndexOfRow(rows, rows[index], 0, index) : seenRows.add(index);
+        if (firstIndex >= 0) {
+            throw new IllegalArgumentException(formatMsg(MSG_DUPLICATE_ROW, index, firstIndex));
+        }
+    }
+
     /**
-     * Takes a private outer snapshot for a primitive copying or converting factory. The caller has
+     * Takes a private outer snapshot for a copying or converting factory. The caller has
      * already excluded null and empty inputs. Validate every row before allocating the result data
      * so even a malformed last row is diagnosed before a large conversion starts.
      *
@@ -566,7 +564,157 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             }
         }
 
+        // For narrow rows an extra identity pass costs more than the prefixes it could save.
+        if (rows > 2 && columns >= 16 && destColumnIndex < columns && copyRowPermutation(source, destRowIndex, destColumnIndex, rows, columns)) {
+            return;
+        }
+
         copyRowsForward(snapshotRowsIfBackingRows(source, destRowIndex, destColumnIndex), destRowIndex, destColumnIndex, rows, columns);
+    }
+
+    /**
+     * Copies a permutation of the destination rows in cycles, using one scratch row. A shift
+     * with wraparound would otherwise save almost the whole rectangle before the first write.
+     * Return false without writing if the general, ordered copy is needed.
+     */
+    private boolean copyRowPermutation(final A[] source, final int start, final int column, final int rows, final int columns) {
+        int first = 0;
+        while (first < rows && source[first] == a[start + first]) {
+            first++;
+        }
+
+        if (first == rows) {
+            if (column != 0) {
+                for (int i = start; i < start + rows; i++) {
+                    System.arraycopy(a[i], 0, a[i], column, columns);
+                }
+            }
+            return true;
+        }
+
+        // The first moved row must appear later on both sides. Reject unrelated arrays
+        // and contiguous upward moves without building an index.
+        final A firstRow = source[first];
+        if (length(firstRow) != columnCount || lastIndexOfRow(a, firstRow, start + first + 1, start + rows) < 0
+                || lastIndexOfRow(source, a[start + first], first + 1, rows) < 0) {
+            return false;
+        }
+
+        // A swap can be followed by unrelated full-width rows. Every permutation preserves
+        // the sum of the row identity hashes, so a mismatch rules it out before we allocate
+        // a second index and a cycle table. A match still requires the exact identity checks below.
+        long balance = 0;
+        int moved = 0;
+        for (int i = first; i < rows; i++) {
+            final A row = source[i];
+            final A target = a[start + i];
+            if (row != target) {
+                if (length(row) != columnCount) {
+                    return false; // Null and ragged rows always need the ordered copy.
+                }
+                if (rows > SMALL_ROW_IDENTITY_SCAN_LIMIT) {
+                    balance += (long) System.identityHashCode(row) - System.identityHashCode(target);
+                }
+                moved++;
+            }
+        }
+        if (balance != 0) {
+            return false;
+        }
+
+        // Only moved rows participate in cycles, even when a column offset also shifts
+        // every fixed row. An index for all rows can exhaust the heap for a single swap.
+        if (moved <= rows / 4) {
+            final Object[] from = new Object[moved];
+            final Object[] to = new Object[moved];
+            int count = 0;
+            for (int i = first; i < rows; i++) {
+                final Object row = source[i];
+                if (row != a[start + i]) {
+                    if (count == moved) {
+                        return false; // The caller replaced a row between passes.
+                    }
+                    from[count] = row;
+                    to[count++] = a[start + i];
+                }
+            }
+            if (count != moved || !copyRowCycles(from, to, 0, column, moved, moved)) {
+                return false;
+            }
+
+            if (column != 0) {
+                // The cycles may have overwritten the caller's outer source array. Walk
+                // the saved destinations in order to shift only the remaining rows.
+                int next = 0;
+                for (int i = start; i < start + rows; i++) {
+                    if (next < moved && a[i] == to[next]) {
+                        next++;
+                    } else {
+                        System.arraycopy(a[i], 0, a[i], column, columns);
+                    }
+                }
+            }
+            return true;
+        }
+
+        return copyRowCycles(source, a, start, column, rows, moved);
+    }
+
+    private boolean copyRowCycles(final Object[] source, final Object[] target, final int start, final int column, final int rows, final int moved) {
+        // Fixed rows already have a known position. Indexing them can more than double the
+        // table size when a partial permutation falls just above the compact-copy threshold.
+        final RowIdentityIndex positions = rows <= SMALL_ROW_IDENTITY_SCAN_LIMIT ? null : new RowIdentityIndex(source, moved);
+        if (positions != null) {
+            for (int i = 0; i < rows; i++) {
+                if (source[i] != target[start + i] && positions.add(i) >= 0) {
+                    return false;
+                }
+            }
+        }
+
+        // Read the entire mapping before writing. A covariant destination can itself be
+        // the caller's outer array. A possible ArrayStoreException also requires row order.
+        // Store indices plus one so a source modified during validation cannot produce a
+        // partial mapping with two rows pointing to the same destination.
+        final int[] origin = new int[rows];
+        for (int i = 0; i < rows; i++) {
+            final Object row = target[start + i];
+            int destination = i;
+            if (row != source[i]) {
+                destination = positions == null ? lastIndexOfRow(source, row, 0, rows) : positions.indexOf(row);
+            }
+            if (destination < 0 || origin[destination] != 0
+                    || (!elementType.isPrimitive() && !target[start + destination].getClass().isAssignableFrom(row.getClass()))) {
+                return false;
+            }
+            origin[destination] = i + 1;
+        }
+
+        // Allocate from the matrix type since different cycles may contain different row subtypes.
+        final int columns = columnCount - column;
+        final Object scratch = java.lang.reflect.Array.newInstance(elementType, columns);
+        for (int i = 0; i < rows; i++) {
+            if (origin[i] == 0) {
+                continue;
+            }
+
+            if (origin[i] == i + 1) {
+                if (column != 0) {
+                    System.arraycopy(target[start + i], 0, target[start + i], column, columns);
+                }
+                continue;
+            }
+
+            System.arraycopy(target[start + i], 0, scratch, 0, columns);
+            int current = i;
+            do {
+                final int next = origin[current] - 1;
+                origin[current] = 0;
+                System.arraycopy(next == i ? scratch : target[start + next], 0, target[start + current], column, columns);
+                current = next;
+            } while (current != i);
+        }
+        return true;
     }
 
     /**
@@ -4002,14 +4150,13 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * <p>It stores {@code position + 1} in an open-addressing {@code int[]} table (0 marks an empty slot)
      * instead of an {@code IdentityHashMap<A, Integer>}, which boxes an {@code Integer} and holds a key
      * and a value reference per row: on a {@code 300000 x 2} wrap the map made the scan about 3.5x
-     * slower and several times larger. The table length is a power of two of at least twice the
-     * capacity, so linear probing always reaches an empty slot. Above {@link #MAX_TABLE_CAPACITY}
-     * entries that length would exceed the maximum array length, so such (multi-gigabyte) inputs
-     * switch to a chained layout instead: {@link #MAX_CHAINED_BUCKET_COUNT} bucket heads plus one
-     * {@code int} link per position, which holds any number of entries an array can index.</p>
+     * slower and several times larger. The power-of-two table is at most two thirds full, leaving
+     * space for linear probing. Above {@link #MAX_TABLE_CAPACITY} entries the index switches to
+     * a chained layout with {@link #MAX_CHAINED_BUCKET_COUNT} bucket heads and one {@code int}
+     * link per position. This supports any number of entries an array can index.</p>
      */
     static final class RowIdentityIndex {
-        /** The largest capacity whose table length, at most four slots per entry, stays below {@code 2^31}. */
+        /** Conservative upper bound on open addressing so the rounded table length fits in an int. */
         static final int MAX_TABLE_CAPACITY = 1 << 29;
 
         /** The bucket count of the chained layout: the largest power-of-two {@code int[]} length. */
@@ -4057,12 +4204,14 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             N.checkArgument(capacity >= 1, "capacity must be at least 1, but got: {}", capacity);
             this.rows = rows;
 
-            // Fall back to chaining if a direct 3-arg caller requests open-addressing above MAX_TABLE_CAPACITY,
-            // since highestOneBit(capacity - 1) << 2 would otherwise overflow to Integer.MIN_VALUE.
+            // Apply the same capacity guard to callers that explicitly request open addressing.
             final int effectiveChainedBuckets = chainedBucketCount == 0 && capacity > MAX_TABLE_CAPACITY ? MAX_CHAINED_BUCKET_COUNT : chainedBucketCount;
 
             if (effectiveChainedBuckets == 0) {
-                table = new int[Integer.highestOneBit(Math.max(capacity, 2) - 1) << 2];
+                // Round up 1.5 slots per entry. Rounding up twice the count would waste
+                // half the table just above a power of two (e.g. 300,000 rows).
+                final int minSlots = capacity + Math.ceilDiv(capacity, 2);
+                table = new int[Integer.highestOneBit(minSlots - 1) << 1];
                 next = null;
             } else {
                 N.checkArgument(effectiveChainedBuckets >= 2 && Integer.bitCount(effectiveChainedBuckets) == 1,

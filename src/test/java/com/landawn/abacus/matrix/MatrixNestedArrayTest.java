@@ -12,6 +12,7 @@ import java.util.List;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class MatrixNestedArrayTest extends MatrixTestSupport {
@@ -261,10 +262,346 @@ class MatrixNestedArrayTest extends MatrixTestSupport {
         assertEquals(1024, leaf.hashes);
     }
 
+    @Test
+    void distinctFlatLeavesDoNotEvictSharedBranches() {
+        final Leaf leaf = new Leaf();
+        final Matrix<Object> left = branchesSeparatedByFlatLeaves(leaf);
+        final Matrix<Object> right = branchesSeparatedByFlatLeaves(new Leaf());
+
+        assertEquals(left, right);
+        assertEquals(left.hashCode(), right.hashCode());
+        assertEquals(1, leaf.comparisons);
+        assertEquals(1, leaf.hashes);
+    }
+
+    private static Matrix<Object> branchesSeparatedByFlatLeaves(final Leaf leaf) {
+        Object[] branch = { leaf, new Object[3], new Object[3] };
+        for (int level = 0; level < 11; level++) {
+            // Fill the entire leaf cache between two visits to the same branch.
+            final Object[] parent = new Object[1026];
+            parent[0] = parent[parent.length - 1] = branch;
+            for (int i = 1; i < parent.length - 1; i++) {
+                parent[i] = new Object[] { new byte[63] };
+            }
+            branch = parent;
+        }
+        // Fill the small table slots before forcing the leaf index to grow and evict entries.
+        return matrix(new Object[] { new int[1][64], new int[1][64], new int[1][64], new int[1][64], branch });
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false, false", "true, false", "true, true" })
+    void temporaryCyclesDoNotEvictSharedBranches(final boolean twoAncestors, final boolean sharedCycle) {
+        final Leaf leaf = new Leaf();
+        final Matrix<Object> left = branchesSeparatedByCycles(leaf, twoAncestors, sharedCycle);
+        final Matrix<Object> right = branchesSeparatedByCycles(new Leaf(), twoAncestors, sharedCycle);
+
+        assertEquals(left, right);
+        assertEquals(left.hashCode(), right.hashCode());
+        assertEquals(1, leaf.comparisons);
+        assertEquals(1, leaf.hashes);
+    }
+
+    private static Matrix<Object> branchesSeparatedByCycles(final Leaf leaf, final boolean twoAncestors, final boolean sharedCycle) {
+        final Object[] enclosing = new Object[2];
+        Object[] branch = { leaf, sharedCycle ? enclosing : new Object[3], new Object[6] };
+        for (int level = 0; level < 10; level++) {
+            final Object[] inner = new Object[1024];
+            final Object[] outer = { inner, null };
+            // Each entry depends on this occurrence of inner. All 1,024 expire before
+            // the second visit to branch. Evicting branch doubles the work at each level.
+            for (int i = 0; i < inner.length; i++) {
+                inner[i] = new Object[] { twoAncestors ? outer : inner, inner, null, null, null, null, null, null };
+            }
+            branch = new Object[] { branch, outer, branch };
+        }
+        // A reference to the enclosing array remains valid across all of the short-lived cycles.
+        enclosing[0] = branch;
+        return matrix(new Object[] { enclosing, null });
+    }
+
+    @Test
+    void sharedFlatLeavesAreReusedWithinOneTraversalOnly() {
+        final Leaf leaf = new Leaf();
+        final Object[] leftRow = new Object[1024];
+        final Object[] rightRow = new Object[1024];
+        java.util.Arrays.fill(leftRow, leaf);
+        java.util.Arrays.fill(rightRow, new Leaf());
+        final Matrix<Object> left = repeatedBranch(leftRow);
+        final Matrix<Object> right = repeatedBranch(rightRow);
+
+        assertEquals(left, right);
+        assertEquals(left.hashCode(), right.hashCode());
+        assertEquals(leftRow.length, leaf.comparisons);
+        assertEquals(leftRow.length, leaf.hashes);
+
+        // Arrays are mutable, so no cached value can survive the end of an operation.
+        rightRow[0] = "changed";
+        assertFalse(left.equals(right));
+        assertEquals(62 + java.util.Arrays.deepHashCode((Object[]) right.get(0, 0)), right.hashCode());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void additionalFlatLeavesReuseOnlyMatchingPairs(final boolean spill) {
+        final Leaf first = new Leaf();
+        final Leaf second = new Leaf();
+        final Object[] a = { first, new byte[63] };
+        final Object[] b = { second, new byte[63] };
+        final Object[] x = { new Leaf(), new byte[63] };
+        final Object[] y = { new Leaf(), new byte[63] };
+        final int[][][] prefix = new int[spill ? 4 : 0][1][64];
+        final Matrix<Object> left = matrix(new Object[] { prefix, a, b, new Object[] { a }, new Object[] { b } });
+        final Matrix<Object> right = matrix(new Object[] { prefix, x, y, new Object[] { x }, new Object[] { y } });
+
+        assertEquals(left, right);
+        assertEquals(left.hashCode(), right.hashCode());
+        assertEquals(1, first.comparisons);
+        assertEquals(1, second.comparisons);
+        assertEquals(1, first.hashes);
+        assertEquals(1, second.hashes);
+
+        // The last occurrence now has the same left-hand array but a different right-hand array.
+        final Object[] different = { new Leaf(), new byte[62] };
+        final Matrix<Object> changed = matrix(new Object[] { prefix, x, y, new Object[] { x }, new Object[] { different } });
+        assertFalse(left.equals(changed));
+        assertFalse(changed.equals(left));
+    }
+
+    @Test
+    void singletonLeavesKeepTheirContentsAcrossTheCacheThreshold() {
+        // Grow the flat table index before visiting nulls, scalars and
+        // one-row tables just below and at the 64-slot threshold (including the wrapper).
+        final byte[][] small = new byte[1][62];
+        final byte[][] large = new byte[1][63];
+        final Object[] left = { new int[5][1][64], new int[1][64], new Object[] { null }, new Object[] { 7 }, small, large, small, large };
+        final Object[] right = { new int[5][1][64], new int[1][64], new Object[] { null }, new Object[] { 7 }, new byte[1][62], new byte[1][63],
+                new byte[1][62], new byte[1][63] };
+        final Matrix<Object> a = matrix(left);
+        final Matrix<Object> b = matrix(right);
+
+        assertEquals(a, b);
+        assertEquals(62 + java.util.Arrays.deepHashCode(left), a.hashCode());
+        assertEquals(a.hashCode(), b.hashCode());
+        for (int i = 6; i < right.length; i++) {
+            final byte[] row = ((byte[][]) right[i])[0];
+            row[row.length - 1] = 1;
+            assertFalse(a.equals(b));
+            assertFalse(b.equals(a));
+            assertEquals(62 + java.util.Arrays.deepHashCode(right), b.hashCode());
+            row[row.length - 1] = 0;
+        }
+    }
+
+    @Test
+    void aSharedOneRowPrimitiveTableIsComparedWithEachDistinctCounterpart() {
+        final int[][] table = new int[1][1024];
+        final int[][] a = new int[1][1024];
+        final int[][] b = new int[1][1024];
+        final Matrix<Object> left = matrix(new Object[] { new Object[] { table }, new Object[] { table }, new Object[] { table } });
+        final Matrix<Object> right = matrix(new Object[] { new Object[] { a }, new Object[] { a }, new Object[] { b } });
+
+        assertEquals(left, right);
+        assertEquals(62 + java.util.Arrays.deepHashCode((Object[]) left.get(0, 0)), left.hashCode());
+        assertEquals(left.hashCode(), right.hashCode());
+
+        // The repeated pair can be reused, but the third path reaches a different right-hand table.
+        b[0][1023] = 1;
+        assertFalse(left.equals(right));
+        assertFalse(right.equals(left));
+        assertEquals(62 + java.util.Arrays.deepHashCode((Object[]) right.get(0, 0)), right.hashCode());
+    }
+
+    @Test
+    void aFlatTableMustMatchBothIdentitiesEvenWhenPairsShareABucket() {
+        final int[][][] prefix = new int[4][1][64];
+        final int[][] table = new int[1][64];
+        final Matrix<Object> left = matrix(new Object[] { prefix, table, table, new Object[] { table } });
+
+        // The fifth table creates an eight-bucket index. Among nine possible right-hand
+        // tables at least two share a bucket for this left table, regardless of identity hashes.
+        final int[][][] peers = new int[9][1][64];
+        for (int i = 0; i < peers.length; i++) {
+            for (int j = i + 1; j < peers.length; j++) {
+                final Matrix<Object> right = matrix(new Object[] { prefix, peers[i], peers[j], new Object[] { peers[i] } });
+                assertEquals(left, right);
+                assertEquals(left.hashCode(), right.hashCode());
+
+                peers[j][0][63] = 1;
+                assertFalse(left.equals(right));
+                assertFalse(right.equals(left));
+                peers[j][0][63] = 0;
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "1, true", "2, false", "4, false", "5, false", "8, false", "33, false" })
+    void flatTablesReuseStorageAcrossCells(final int tables, final boolean shared) {
+        final int columns = Math.min(8192, 32_768 / tables);
+        final Matrix<Object> left = Matrix.empty(Object.class).resize(1, columns);
+        final Matrix<Object> right = left.copy();
+        for (int i = 0; i < columns; i++) {
+            final int[][][] a = new int[tables][1][64];
+            final int[][][] b = new int[tables][1][64];
+            a[0][0][0] = b[0][0][0] = i;
+            // Cover a repeated table behind a wrapper and cells with many distinct tables.
+            left.set(0, i, shared ? new Object[] { a[0], new Object[] { a[0] } } : a);
+            right.set(0, i, shared ? new Object[] { b[0], new Object[] { b[0] } } : b);
+        }
+        final int expected = java.util.Arrays.deepHashCode(left.unsafeBackingArray());
+        final Runnable compare = () -> {
+            assertEquals(left, right);
+            assertEquals(expected, left.hashCode());
+        };
+        compare.run();
+        final long[] bytes = allocatedBy(compare);
+        if (bytes != null) {
+            final long caller = bytes[0] - bytes[1];
+            assertTrue(caller < 64 * 1024, () -> "Allocated " + caller + " bytes for flat tables");
+        }
+    }
+
+    @Test
+    void flatTableResultsExpireBetweenCells() {
+        final Leaf leaf = new Leaf();
+        final Object[] a = { leaf, new byte[63] };
+        final Object[] b = { new Leaf(), new byte[63] };
+        final Object[] leftCell = { a, new Object[] { a } };
+        final Object[] rightCell = { b, new Object[] { b } };
+        final Matrix<Object> left = Matrix.wrap(Object.class, new Object[] { leftCell, leftCell });
+        final Matrix<Object> right = Matrix.wrap(Object.class, new Object[] { rightCell, rightCell });
+
+        assertEquals(left, right);
+        assertEquals(left.hashCode(), right.hashCode());
+        assertEquals(2, leaf.comparisons);
+        assertEquals(2, leaf.hashes);
+    }
+
+    @Test
+    void aFrequentlyUsedFlatTableSurvivesEvictionAndExpiresInTheNextCell() {
+        final Leaf leaf = new Leaf();
+        final Object[] table = { leaf, new byte[63] };
+        final Object[] other = { new Leaf(), new byte[63] };
+        final Object[] leftCell = new Object[4097];
+        final Object[] rightCell = new Object[leftCell.length];
+        for (int i = 0; i < leftCell.length; i++) {
+            // Fill and recycle the entire index several times, visiting the same pair throughout.
+            leftCell[i] = i % 32 == 0 ? table : new byte[1][63];
+            rightCell[i] = i % 32 == 0 ? other : new byte[1][63];
+        }
+        final Matrix<Object> left = Matrix.wrap(Object.class, new Object[] { leftCell, new Object[] { table, null } });
+        final Matrix<Object> right = Matrix.wrap(Object.class, new Object[] { rightCell, new Object[] { other, null } });
+
+        assertEquals(left, right);
+        assertEquals(left.hashCode(), right.hashCode());
+        assertEquals(2, leaf.comparisons);
+        assertEquals(2, leaf.hashes);
+
+        // The last reference on the left now has a different right-hand counterpart.
+        rightCell[rightCell.length - 1] = new Object[] { new Leaf(), new byte[62] };
+        assertFalse(left.equals(right));
+        assertFalse(right.equals(left));
+        assertEquals(java.util.Arrays.deepHashCode(right.unsafeBackingArray()), right.hashCode());
+    }
+
+    @Test
+    void cacheLookupsReuseStorageForHitsAndMisses() {
+        final Object[] leftCell = mixedLeaves();
+        final Matrix<Object> left = matrix(leftCell);
+        final Matrix<Object> right = matrix(mixedLeaves());
+        final int expected = 62 + java.util.Arrays.deepHashCode(leftCell);
+        final Runnable compare = () -> {
+            assertEquals(left, right);
+            assertEquals(expected, left.hashCode());
+        };
+        compare.run();
+
+        final long[] bytes = allocatedBy(compare);
+        if (bytes != null) {
+            // Even one temporary pair per shared table visit would exceed this budget.
+            final long caller = bytes[0] - bytes[1];
+            assertTrue(caller < 64 * 1024, () -> "Allocated " + caller + " bytes for array lookups");
+        }
+    }
+
+    private static Object[] mixedLeaves() {
+        final Object[] cell = new Object[16_384];
+        final int[][] table = new int[1][128];
+        for (int i = 0; i < cell.length; i++) {
+            cell[i] = switch (i % 4) {
+                case 0 -> new Object[] { table };
+                case 1 -> new Object[] { null };
+                case 2 -> new Object[] { new byte[1] };
+                default -> new Object[] { i, 0 };
+            };
+        }
+        return cell;
+    }
+
+    @Test
+    void aSharedPrimitiveArrayAndItsNeighborAreScannedOnce() {
+        final Leaf leaf = new Leaf();
+        final Matrix<Object> left = repeatedBranch(new Object[] { new int[1024], leaf });
+        final Matrix<Object> right = repeatedBranch(new Object[] { new int[1024], new Leaf() });
+        assertEquals(left, right);
+        assertEquals(left.hashCode(), right.hashCode());
+        assertEquals(1, leaf.comparisons);
+        assertEquals(1, leaf.hashes);
+    }
+
     private static Matrix<Object> sharedWideLeaf(final Leaf leaf) {
         final Object[] values = new Object[1024];
         java.util.Arrays.fill(values, leaf);
         return repeatedBranch(new Object[] { values, new Object[0] });
+    }
+
+    @Test
+    void sharedBranchesWithTwoActiveAncestorsAvoidExpandingEveryPath() {
+        final Leaf leaf = new Leaf();
+        final Object[] cell = twoAncestors(leaf, 9);
+        final Matrix<Object> left = matrix(cell);
+        final Matrix<Object> right = matrix(twoAncestors(new Leaf(), 9));
+        assertEquals(left, right);
+        assertEquals(left.hashCode(), right.hashCode());
+        // Each level has three paths to its child. Without reuse these nine levels visit the leaf 19,683 times.
+        assertTrue(leaf.comparisons < 10, () -> "Compared the leaf " + leaf.comparisons + " times");
+        assertTrue(leaf.hashes < 10, () -> "Hashed the leaf " + leaf.hashes + " times");
+        assertEquals(62 + uncachedHash(cell, new IdentityHashMap<>()), left.hashCode());
+    }
+
+    private static Object[] twoAncestors(final Leaf leaf, final int levels) {
+        final Object[] outer = new Object[1];
+        final Object[] inner = new Object[1];
+        outer[0] = inner;
+        Object[] branch = { leaf, outer, inner };
+        for (int level = 0; level < levels; level++) {
+            branch = new Object[] { branch, new Object[] { branch }, branch };
+        }
+        inner[0] = branch;
+        return new Object[] { null, outer };
+    }
+
+    @Test
+    void leavingTheInnerAncestorExpiresTheSharedBranch() {
+        final Object[] left = changingAncestor(false);
+        final Object[] right = changingAncestor(true);
+        // The outer dependency stays live, but the second visit on the left closes the
+        // inner cycle at the branch itself. Reusing the first result would hide the difference.
+        assertFalse(matrix(left).equals(matrix(right)));
+        assertFalse(matrix(right).equals(matrix(left)));
+        assertEquals(62 + uncachedHash(left, new IdentityHashMap<>()), matrix(left).hashCode());
+        assertEquals(62 + uncachedHash(right, new IdentityHashMap<>()), matrix(right).hashCode());
+    }
+
+    private static Object[] changingAncestor(final boolean repeatInner) {
+        final Object[] outer = new Object[2];
+        final Object[] inner = new Object[1];
+        final Object[] branch = { outer, inner, new Object[6] };
+        inner[0] = branch;
+        outer[0] = inner;
+        outer[1] = repeatInner ? inner : new Object[] { branch };
+        return new Object[] { null, outer };
     }
 
     @Test

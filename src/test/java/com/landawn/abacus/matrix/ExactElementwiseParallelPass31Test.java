@@ -12,10 +12,10 @@ import org.junit.jupiter.api.Test;
 /**
  * Review pass 31, follow-up: the parallel {@code addExact} and {@code subtractExact} of the five integer matrix types used to
  * allocate the whole result before computing a cell, so a sum whose first cell overflowed ran out of a heap in which the
- * sequential path reported the overflow (a {@code 5200 x 4096} byte sum in a 40 MB heap). They now run on the exact
- * products' windowed scheduler and allocate each result row as its first block starts; these tests pin that an early
- * overflow allocates about a window of rows, at any processor count, and that every split of the rows (multi-row blocks,
- * one-row blocks, rows shared by several column bands) still gives the sequential result.
+ * sequential path reported the overflow (a {@code 5200 x 4096} byte sum in a 40 MB heap). The caller now checks the
+ * first cell before allocating the result table. An overflow in the second cell exercises the windowed scheduler.
+ * These tests check its allocation bound and compare each split of the rows (multi-row blocks, one-row blocks,
+ * rows shared by several column bands) with the sequential result.
  */
 class ExactElementwiseParallelPass31Test extends MatrixTestSupport {
 
@@ -73,9 +73,8 @@ class ExactElementwiseParallelPass31Test extends MatrixTestSupport {
             if (allocated != null) {
                 assertTrue(allocated[0] < budget, label + " under " + mode + " allocated " + allocated[0] + " bytes; at most " + budget + " expected");
 
-                // The sequential path stays within the budget too, so check that the workers ran: fail-fast cell-0
-                // validation catches an overflow at (0, 0) on the worker before allocating row 0, so worker allocations
-                // stay positive (proving parallel dispatch) while staying strictly below the window budget.
+                // Cell (0, 0) is checked before allocating the result table. Overflow at (0, 1) instead
+                // so that the allocation checks below still exercise the parallel workers.
                 if (mode == ParallelMode.FORCE_ON && parallelWorkersAvailable()) {
                     assertTrue(allocated[1] > 0, label + ": expected positive worker allocations confirming parallel execution");
                 }
@@ -89,15 +88,15 @@ class ExactElementwiseParallelPass31Test extends MatrixTestSupport {
         final byte[][] data = new byte[rows][COLUMNS];
         final byte[][] otherData = data.clone();
         otherData[0] = new byte[COLUMNS];
-        otherData[0][0] = 1;
+        otherData[0][1] = 1;
         final ByteMatrix left = ByteMatrix.wrap(data);
         // Shares every row but the first with left, so the test needs one matrix's memory.
         final ByteMatrix right = ByteMatrix.wrap(otherData);
         final long resultBytes = (long) rows * COLUMNS;
 
-        data[0][0] = Byte.MAX_VALUE;
+        data[0][1] = Byte.MAX_VALUE;
         assertEarlyOverflowAllocatesAboutAWindow("byte addExact", Byte.BYTES, resultBytes, "byte overflow: 128", () -> left.addExact(right));
-        data[0][0] = Byte.MIN_VALUE;
+        data[0][1] = Byte.MIN_VALUE;
         assertEarlyOverflowAllocatesAboutAWindow("byte subtractExact", Byte.BYTES, resultBytes, "byte overflow: -129", () -> left.subtractExact(right));
     }
 
@@ -107,14 +106,14 @@ class ExactElementwiseParallelPass31Test extends MatrixTestSupport {
         final short[][] data = new short[rows][COLUMNS];
         final short[][] otherData = data.clone();
         otherData[0] = new short[COLUMNS];
-        otherData[0][0] = 1;
+        otherData[0][1] = 1;
         final ShortMatrix left = ShortMatrix.wrap(data);
         final ShortMatrix right = ShortMatrix.wrap(otherData);
         final long resultBytes = (long) rows * COLUMNS * Short.BYTES;
 
-        data[0][0] = Short.MAX_VALUE;
+        data[0][1] = Short.MAX_VALUE;
         assertEarlyOverflowAllocatesAboutAWindow("short addExact", Short.BYTES, resultBytes, "short overflow: 32768", () -> left.addExact(right));
-        data[0][0] = Short.MIN_VALUE;
+        data[0][1] = Short.MIN_VALUE;
         assertEarlyOverflowAllocatesAboutAWindow("short subtractExact", Short.BYTES, resultBytes, "short overflow: -32769", () -> left.subtractExact(right));
     }
 
@@ -124,14 +123,14 @@ class ExactElementwiseParallelPass31Test extends MatrixTestSupport {
         final char[][] data = new char[rows][COLUMNS];
         final char[][] otherData = data.clone();
         otherData[0] = new char[COLUMNS];
-        otherData[0][0] = 1;
+        otherData[0][1] = 1;
         final CharMatrix left = CharMatrix.wrap(data);
         final CharMatrix right = CharMatrix.wrap(otherData);
         final long resultBytes = (long) rows * COLUMNS * Character.BYTES;
 
-        data[0][0] = Character.MAX_VALUE;
+        data[0][1] = Character.MAX_VALUE;
         assertEarlyOverflowAllocatesAboutAWindow("char addExact", Character.BYTES, resultBytes, "char overflow: 65535 + 1 = 65536", () -> left.addExact(right));
-        data[0][0] = 0;
+        data[0][1] = 0;
         assertEarlyOverflowAllocatesAboutAWindow("char subtractExact", Character.BYTES, resultBytes, "char underflow: 0 - 1 = -1",
                 () -> left.subtractExact(right));
     }
@@ -142,14 +141,14 @@ class ExactElementwiseParallelPass31Test extends MatrixTestSupport {
         final int[][] data = new int[rows][COLUMNS];
         final int[][] otherData = data.clone();
         otherData[0] = new int[COLUMNS];
-        otherData[0][0] = 1;
+        otherData[0][1] = 1;
         final IntMatrix left = IntMatrix.wrap(data);
         final IntMatrix right = IntMatrix.wrap(otherData);
         final long resultBytes = (long) rows * COLUMNS * Integer.BYTES;
 
-        data[0][0] = Integer.MAX_VALUE;
+        data[0][1] = Integer.MAX_VALUE;
         assertEarlyOverflowAllocatesAboutAWindow("int addExact", Integer.BYTES, resultBytes, "integer overflow", () -> left.addExact(right));
-        data[0][0] = Integer.MIN_VALUE;
+        data[0][1] = Integer.MIN_VALUE;
         assertEarlyOverflowAllocatesAboutAWindow("int subtractExact", Integer.BYTES, resultBytes, "integer overflow", () -> left.subtractExact(right));
     }
 
@@ -159,14 +158,14 @@ class ExactElementwiseParallelPass31Test extends MatrixTestSupport {
         final long[][] data = new long[rows][COLUMNS];
         final long[][] otherData = data.clone();
         otherData[0] = new long[COLUMNS];
-        otherData[0][0] = 1;
+        otherData[0][1] = 1;
         final LongMatrix left = LongMatrix.wrap(data);
         final LongMatrix right = LongMatrix.wrap(otherData);
         final long resultBytes = (long) rows * COLUMNS * Long.BYTES;
 
-        data[0][0] = Long.MAX_VALUE;
+        data[0][1] = Long.MAX_VALUE;
         assertEarlyOverflowAllocatesAboutAWindow("long addExact", Long.BYTES, resultBytes, "long overflow", () -> left.addExact(right));
-        data[0][0] = Long.MIN_VALUE;
+        data[0][1] = Long.MIN_VALUE;
         assertEarlyOverflowAllocatesAboutAWindow("long subtractExact", Long.BYTES, resultBytes, "long overflow", () -> left.subtractExact(right));
     }
 

@@ -23,7 +23,7 @@ import com.landawn.abacus.util.stream.ObjIteratorEx;
 import com.landawn.abacus.util.stream.Stream;
 
 /**
- * Lazily creates one non-null value per index in a validated range. The iterator's
+ * Lazily creates one value per index in a validated range. The iterator's
  * {@link #count()} and {@link #advance(long)} run in constant time without invoking the
  * factory. Downstream stream operations may still call {@link #next()} for skipped values.
  * The factory must not capture the matrix or its rows, so clearing the source on exhaustion
@@ -32,9 +32,9 @@ import com.landawn.abacus.util.stream.Stream;
  * @param <R> the source or dimensions used to create each value, omitted for index-only factories
  * @param <S> the value type
  */
-final class IndexedStreamIterator<R, S> extends ObjIteratorEx<S> {
+abstract class IndexedStreamIterator<R, S> extends ObjIteratorEx<S> {
     /**
-     * Creates a non-null value on demand, using only the supplied source and immutable metadata.
+     * Creates a value on demand, using only the supplied source and immutable metadata.
      * A failed array store or factory call leaves the current index available for another attempt.
      */
     @FunctionalInterface
@@ -45,19 +45,62 @@ final class IndexedStreamIterator<R, S> extends ObjIteratorEx<S> {
     private R source;
     private int cursor;
     private final int end;
-    private final Factory<R, S> factory;
 
-    private IndexedStreamIterator(final R source, final int from, final int to, final Factory<R, S> factory) {
+    private IndexedStreamIterator(final R source, final int from, final int to) {
         this.source = source;
         cursor = from;
         end = to;
-        this.factory = factory;
     }
 
     /** Returns a lazy stream over the already validated index range {@code [from, to)}. */
     static <R, S> Stream<S> stream(final R source, final int from, final int to, final Factory<R, S> factory) {
-        return from == to ? Stream.empty() : Stream.of(new IndexedStreamIterator<>(source, from, to, factory));
+        return from == to ? Stream.empty() : Stream.of(new IndexedStreamIterator<R, S>(source, from, to) {
+            @Override
+            S valueAt(final R data, final int index) {
+                return factory.create(data, index);
+            }
+        });
     }
+
+    // Direct row readers need no per-iterator factory field. Only the base class retains the
+    // physical row, so exhausting an inner stream releases it even after a matrix row swap.
+    static Stream<Boolean> row(final boolean[] row) {
+        return row.length == 0 ? Stream.empty() : Stream.of(new IndexedStreamIterator<boolean[], Boolean>(row, 0, row.length) {
+            @Override
+            Boolean valueAt(final boolean[] values, final int index) {
+                return values[index];
+            }
+
+            @Override
+            List<Boolean> readList(final boolean[] values, final int from, final int to) {
+                final List<Boolean> list = new ArrayList<>(to - from);
+                for (int i = from; i < to; i++) {
+                    list.add(values[i]);
+                }
+                return list;
+            }
+        });
+    }
+
+    static <T> Stream<T> row(final T[] row) {
+        return row.length == 0 ? Stream.empty() : Stream.of(new IndexedStreamIterator<T[], T>(row, 0, row.length) {
+            @Override
+            T valueAt(final T[] values, final int index) {
+                return values[index];
+            }
+
+            @Override
+            List<T> readList(final T[] values, final int from, final int to) {
+                final List<T> list = new ArrayList<>(to - from);
+                for (int i = from; i < to; i++) {
+                    list.add(values[i]);
+                }
+                return list;
+            }
+        });
+    }
+
+    abstract S valueAt(R data, int index);
 
     @Override
     public boolean hasNext() {
@@ -70,7 +113,7 @@ final class IndexedStreamIterator<R, S> extends ObjIteratorEx<S> {
             throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
         }
 
-        final S value = factory.create(source, cursor);
+        final S value = valueAt(source, cursor);
         if (++cursor == end) {
             source = null;
         }
@@ -113,16 +156,23 @@ final class IndexedStreamIterator<R, S> extends ObjIteratorEx<S> {
             return new ArrayList<>(0);
         }
 
+        final List<S> list = readList(source, cursor, end);
+        finish();
+        return list;
+    }
+
+    // A factory can fail partway through the read, so only direct row readers can
+    // use a local index and commit the whole range at once.
+    List<S> readList(final R data, final int from, final int to) {
         // A failing factory must be able to report its error even when the range is huge.
-        final S first = factory.create(source, cursor);
-        final List<S> list = new ArrayList<>(end - cursor);
+        final S first = valueAt(data, from);
+        final List<S> list = new ArrayList<>(to - from);
         list.add(first);
         cursor++;
-        for (; cursor < end; cursor++) {
-            list.add(factory.create(source, cursor));
+        for (; cursor < to; cursor++) {
+            list.add(valueAt(data, cursor));
         }
 
-        finish();
         return list;
     }
 
@@ -141,12 +191,9 @@ final class IndexedStreamIterator<R, S> extends ObjIteratorEx<S> {
         int offset = 0;
 
         if (target.length < len) {
-            // Check the actual value before allocating a potentially huge array. A caller
-            // may supply an array of a concrete stream subtype.
-            final S first = factory.create(source, cursor);
-            if (!target.getClass().getComponentType().isInstance(first)) {
-                throw new ArrayStoreException(first.getClass().getName());
-            }
+            // Probe the actual value before allocating. A reference row may start with null.
+            final S first = valueAt(source, cursor);
+            ResultRows.checkElementType(target.getClass().getComponentType(), first);
 
             result = AbstractMatrix.newDestinationArray(target, len);
             result[0] = (A) first;
@@ -156,7 +203,7 @@ final class IndexedStreamIterator<R, S> extends ObjIteratorEx<S> {
 
         // Advance only after a successful store, so a rejected destination can be retried.
         for (int i = offset; i < len; i++, cursor++) {
-            result[i] = (A) factory.create(source, cursor);
+            result[i] = (A) valueAt(source, cursor);
         }
 
         finish();

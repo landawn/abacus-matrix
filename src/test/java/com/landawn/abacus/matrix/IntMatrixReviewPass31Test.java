@@ -18,8 +18,8 @@ import com.landawn.abacus.util.stream.ObjIteratorEx;
 import com.landawn.abacus.util.stream.Stream;
 
 /**
- * Review pass 31 tests for {@link IntMatrix}: the packed matrix-vector path of
- * {@link IntMatrix#matrixMultiplyExact(IntMatrix)} (values, cancellation across packed chunks of partial sums outside the
+ * Review pass 31 tests for {@link IntMatrix}: the direct and packed matrix-vector paths of
+ * {@link IntMatrix#matrixMultiplyExact(IntMatrix)} (values, cancellation across chunks of partial sums outside the
  * int range, overflow reporting, and the bounded column copy, sequential and parallel, including columns of several
  * chunks that rows go through in groups), and the per-row and per-column stream iterators after their dead
  * {@code null}-backing branches were removed.
@@ -98,9 +98,9 @@ class IntMatrixReviewPass31Test extends MatrixTestSupport {
 
     @Test
     public void exactMatrixVectorProductKeepsPartialSumsOutsideIntRangeThatCancelAcrossChunks() {
-        // Rows 0, 2, 3, 5 and 6: the first packed chunk sums to +-65536 * 2.5e9 (far outside int) and the second cancels it
-        // exactly. Rows 1 and 4 alternate, finishing at 50_000. Sequentially the seven rows go through both chunks in groups
-        // of 1, 2 and 4 rows, so every group carries a running sum outside int from one chunk to the next.
+        // Rows 0, 2, 3, 5 and 6 sum to +/-65536 * 2.5e9 in the first half and cancel exactly in the second.
+        // Rows 1 and 4 alternate, finishing at 50_000. Sequentially row 0 reads the column directly and
+        // the groups of 2 and 4 rows carry partial sums outside int from one packed chunk to the next.
         final int rowCount = 7;
         final int innerCount = 2 * CHUNK;
         final int[][] left = new int[rowCount][innerCount];
@@ -132,9 +132,31 @@ class IntMatrixReviewPass31Test extends MatrixTestSupport {
     }
 
     @Test
+    public void exactVectorChecksTheLastSingleRowAfterAPackedGroup() {
+        // With one term beyond the first chunk, sequential groups have 1, 2 and 1 rows.
+        // The last row must read the whole column even though a packed buffer is available.
+        final int[][] left = new int[4][CHUNK + 1];
+        final int[][] right = new int[CHUNK + 1][1];
+        for (int i = 0; i < left.length; i++) {
+            left[i][0] = left[i][CHUNK] = 50_000;
+            left[i][1] = i;
+        }
+        right[0][0] = 50_000;
+        right[1][0] = 1;
+        right[CHUNK][0] = -50_000;
+
+        final IntMatrix a = IntMatrix.wrap(left);
+        final IntMatrix b = IntMatrix.wrap(right);
+        assertArrayEquals(new int[] { 0, 1, 2, 3 }, under(ParallelMode.FORCE_OFF, () -> a.matrixMultiplyExact(b)).columnCopy(0));
+
+        a.set(3, CHUNK, 0);
+        assertThrows(ArithmeticException.class, () -> under(ParallelMode.FORCE_OFF, () -> a.matrixMultiplyExact(b)));
+    }
+
+    @Test
     public void exactMatrixVectorProductPacksTheColumnInBoundedChunks() {
-        // Packing a long column whole held a copy of up to 4 MB, which the general kernel never needed, enough to run a
-        // 2 x 1048576 product out of a tight heap. The product packs one chunk of CHUNK ints (256 KB) at a time instead.
+        // Packing this entire column would require 4 MiB. Sequentially both groups have one
+        // row and need no buffer. In parallel the two rows can share a 256 KiB chunk.
         final int innerCount = 1 << 20;
         final int[][] left = new int[2][innerCount];
         final int[][] right = new int[innerCount][1];
@@ -144,10 +166,6 @@ class IntMatrixReviewPass31Test extends MatrixTestSupport {
         right[1][0] = 1;
         final IntMatrix a = IntMatrix.wrap(left);
         final IntMatrix b = IntMatrix.wrap(right);
-        // About halfway between the chunk and a whole-column copy (4 MB), so that what other threads of the JVM allocate
-        // meanwhile cannot fail it.
-        final long budget = (long) CHUNK * Integer.BYTES + (2 << 20);
-
         for (final ParallelMode mode : MODES) {
             // Warm up so that class loading and compilation are not counted.
             under(mode, () -> a.matrixMultiplyExact(b));
@@ -158,7 +176,9 @@ class IntMatrixReviewPass31Test extends MatrixTestSupport {
             assertArrayEquals(new int[] { 50_000, 2 }, product[0].columnCopy(0), mode.toString());
 
             if (allocated != null) {
-                assertTrue(allocated[0] < budget, mode + ": allocated " + allocated[0] + " bytes; at most " + budget + " expected");
+                // Leave room for worker scheduling in parallel, but detect even one packed chunk for direct reads.
+                final long budget = mode == ParallelMode.FORCE_OFF ? (long) CHUNK * Integer.BYTES / 2 : (long) CHUNK * Integer.BYTES + (2 << 20);
+                assertTrue(allocated[0] < budget, mode + ": allocated " + allocated[0] + " bytes, expected less than " + budget);
             }
         }
     }
@@ -194,7 +214,7 @@ class IntMatrixReviewPass31Test extends MatrixTestSupport {
 
     @Test
     public void exactMatrixVectorProductOfSeveralChunksMatchesWidenedProductAndReportsOverflowInAnyRow() {
-        // Sequentially, the 11 rows go through the four chunks in groups of 1, 2, 4 and 4 rows, each with its own running sums.
+        // Sequentially the first row is direct, then groups of 2, 4 and 4 rows share four packed chunks per group.
         final int rowCount = 11;
         final int innerCount = 3 * CHUNK + 3;
         final IntMatrix[] operands = fitsInLongOperands(new Random(3_131), rowCount, innerCount);

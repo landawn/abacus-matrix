@@ -633,7 +633,7 @@ public class FreshDeepReviewRound2Test extends TestBase {
                     "Expected single backing-array allocation (< " + (oneArrayBytes + (1L << 20)) + " bytes), got " + allocated);
         }
 
-        // rowStreams() 1D RowBackedObjIterator contract.
+        // Each Boolean row stream has an independent cursor for partial reads and retries.
         final BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false, true, false }, { false, true, false, true } });
         final List<Stream<Boolean>> rows = m.rowStreams().toList();
         assertEquals(2, rows.size());

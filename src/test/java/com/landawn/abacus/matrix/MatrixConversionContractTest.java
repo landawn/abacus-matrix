@@ -1,6 +1,8 @@
 package com.landawn.abacus.matrix;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.lang.reflect.Array;
@@ -14,6 +16,44 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 class MatrixConversionContractTest extends MatrixTestSupport {
+
+    @ParameterizedTest
+    @EnumSource(ParallelMode.class)
+    void boxingAndUnboxingPreserveSingleColumnsAndEmptyShapes(final ParallelMode mode) {
+        Matrices.setParallelMode(mode);
+        checkBoxing(Boolean.class, true, false, false, BooleanMatrix::unbox, BooleanMatrix::boxed);
+        checkBoxing(Byte.class, Byte.MIN_VALUE, Byte.MAX_VALUE, (byte) 0, ByteMatrix::unbox, ByteMatrix::boxed);
+        checkBoxing(Character.class, 'A', Character.MAX_VALUE, '\0', CharMatrix::unbox, CharMatrix::boxed);
+        checkBoxing(Short.class, Short.MIN_VALUE, Short.MAX_VALUE, (short) 0, ShortMatrix::unbox, ShortMatrix::boxed);
+        checkBoxing(Integer.class, Integer.MIN_VALUE, Integer.MAX_VALUE, 0, IntMatrix::unbox, IntMatrix::boxed);
+        checkBoxing(Long.class, Long.MIN_VALUE, Long.MAX_VALUE, 0L, LongMatrix::unbox, LongMatrix::boxed);
+        checkBoxing(Float.class, -0.0f, Float.NaN, 0.0f, FloatMatrix::unbox, FloatMatrix::boxed);
+        checkBoxing(Double.class, -0.0d, Double.NaN, 0.0d, DoubleMatrix::unbox, DoubleMatrix::boxed);
+    }
+
+    private static <T, M> void checkBoxing(final Class<T> type, final T first, final T last, final T zero, final Function<Matrix<T>, M> unbox,
+            final Function<M, Matrix<T>> box) {
+        final Matrix<T> input = Matrix.empty(type).resize(3, 1);
+        input.set(0, 0, first);
+        input.set(2, 0, last);
+        final M values = unbox.apply(input);
+        input.set(0, 0, null);
+        final Matrix<T> result = box.apply(values);
+        assertSame(type, result.elementType());
+        assertEquals(first, result.get(0, 0));
+        assertEquals(zero, result.get(1, 0));
+        assertEquals(last, result.get(2, 0));
+        assertNotSame(result.rowView(0), result.rowView(1));
+
+        final Matrix<T> empty = Matrix.empty(type);
+        final Matrix<T> wide = box.apply(unbox.apply(empty.resize(0, Integer.MAX_VALUE)));
+        assertSame(type, wide.elementType());
+        assertShape(wide, 0, Integer.MAX_VALUE);
+        final Matrix<T> tall = box.apply(unbox.apply(empty.resize(3, 0)));
+        assertSame(type, tall.elementType());
+        assertShape(tall, 3, 0);
+        assertNotSame(tall.rowView(0), tall.rowView(1));
+    }
 
     private record Widening<R>(R row, double first, double second, Function<R[], ? extends AbstractMatrix<?, ?, ?, ?, ?>> convert) {
         @SuppressWarnings("unchecked")

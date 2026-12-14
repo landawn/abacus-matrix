@@ -321,63 +321,60 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
 
         if (a.length == 1) {
             final int[] firstRow = a[0];
-
             if (firstRow == null) {
                 throw new IllegalArgumentException("Row 0 cannot be null");
             }
 
-            final int columnCount = firstRow.length;
-
-            if (columnCount == 0) {
-                return newBlankResult(1, 0);
-            }
-
-            final long[] row = new long[columnCount];
-
-            if (Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                Matrices.forEachBlockInParallel(1, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                    for (int j = fromCol; j < toCol; j++) {
-                        row[j] = firstRow[j]; // NOSONAR
-                    }
-                });
-            } else {
-                for (int j = 0; j < columnCount; j++) {
-                    row[j] = firstRow[j]; // NOSONAR
+            // Retaining the sole row locally avoids an outer snapshot in the common sequential case.
+            if (firstRow.length == 0 || !Matrices.shouldRunInParallelUnchecked(firstRow.length / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+                final long[] row = new long[firstRow.length];
+                for (int j = 0; j < row.length; j++) {
+                    row[j] = firstRow[j];
                 }
+                return wrapResult(new long[][] { row }, row.length);
             }
-
-            return wrapResult(new long[][] { row }, columnCount);
         }
 
         final int[][] rows = snapshotRectangularRows(a);
-        final int columnCount = rows[0].length;
-        final int rowCount = rows.length;
+        return fromRows(rows, rows[0].length);
+    }
 
-        if (columnCount == 0) {
-            return newBlankResult(rowCount, 0);
+    /** Widens a rectangular snapshot or a matrix's own row table, preserving the width even for zero rows. */
+    static LongMatrix fromRows(final int[][] rows, final int columnCount) {
+        final int rowCount = rows.length;
+        if (rowCount == 0 || columnCount == 0) {
+            return newBlankResult(rowCount, columnCount);
         }
 
-        final long[][] result = newRows(rowCount, columnCount);
-
+        final long[][] result;
         if (Matrices.shouldRunInParallelUnchecked((long) rowCount * columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+            result = newRows(rowCount, columnCount);
             Matrices.forEachBlockInParallel(rowCount, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final int[] sourceRow = rows[i];
                     final long[] targetRow = result[i];
 
                     for (int j = fromCol; j < toCol; j++) {
-                        targetRow[j] = sourceRow[j]; // NOSONAR
+                        targetRow[j] = sourceRow[j];
                     }
                 }
             });
+        } else if (columnCount == 1) {
+            result = new long[rowCount][];
+            for (int i = 0; i < rowCount; i++) {
+                result[i] = new long[] { rows[i][0] };
+            }
         } else {
+            result = new long[rowCount][];
             for (int i = 0; i < rowCount; i++) {
                 final int[] sourceRow = rows[i];
-                final long[] targetRow = result[i];
+                final long[] targetRow = new long[columnCount];
 
                 for (int j = 0; j < columnCount; j++) {
-                    targetRow[j] = sourceRow[j]; // NOSONAR
+                    targetRow[j] = sourceRow[j];
                 }
+
+                result[i] = targetRow;
             }
         }
 
@@ -417,63 +414,60 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
 
         if (a.length == 1) {
             final char[] firstRow = a[0];
-
             if (firstRow == null) {
                 throw new IllegalArgumentException("Row 0 cannot be null");
             }
 
-            final int columnCount = firstRow.length;
-
-            if (columnCount == 0) {
-                return newBlankResult(1, 0);
-            }
-
-            final long[] row = new long[columnCount];
-
-            if (Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                Matrices.forEachBlockInParallel(1, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                    for (int j = fromCol; j < toCol; j++) {
-                        row[j] = firstRow[j]; // NOSONAR
-                    }
-                });
-            } else {
-                for (int j = 0; j < columnCount; j++) {
-                    row[j] = firstRow[j]; // NOSONAR
+            // Retaining the sole row locally avoids an outer snapshot in the common sequential case.
+            if (firstRow.length == 0 || !Matrices.shouldRunInParallelUnchecked(firstRow.length / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+                final long[] row = new long[firstRow.length];
+                for (int j = 0; j < row.length; j++) {
+                    row[j] = firstRow[j];
                 }
+                return wrapResult(new long[][] { row }, row.length);
             }
-
-            return wrapResult(new long[][] { row }, columnCount);
         }
 
         final char[][] rows = snapshotRectangularRows(a);
-        final int columnCount = rows[0].length;
-        final int rowCount = rows.length;
+        return fromRows(rows, rows[0].length);
+    }
 
-        if (columnCount == 0) {
-            return newBlankResult(rowCount, 0);
+    /** Widens a rectangular snapshot or a matrix's own row table, preserving the width even for zero rows. */
+    static LongMatrix fromRows(final char[][] rows, final int columnCount) {
+        final int rowCount = rows.length;
+        if (rowCount == 0 || columnCount == 0) {
+            return newBlankResult(rowCount, columnCount);
         }
 
-        final long[][] result = newRows(rowCount, columnCount);
-
+        final long[][] result;
         if (Matrices.shouldRunInParallelUnchecked((long) rowCount * columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+            result = newRows(rowCount, columnCount);
             Matrices.forEachBlockInParallel(rowCount, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final char[] sourceRow = rows[i];
                     final long[] targetRow = result[i];
 
                     for (int j = fromCol; j < toCol; j++) {
-                        targetRow[j] = sourceRow[j]; // NOSONAR
+                        targetRow[j] = sourceRow[j];
                     }
                 }
             });
+        } else if (columnCount == 1) {
+            result = new long[rowCount][];
+            for (int i = 0; i < rowCount; i++) {
+                result[i] = new long[] { rows[i][0] };
+            }
         } else {
+            result = new long[rowCount][];
             for (int i = 0; i < rowCount; i++) {
                 final char[] sourceRow = rows[i];
-                final long[] targetRow = result[i];
+                final long[] targetRow = new long[columnCount];
 
                 for (int j = 0; j < columnCount; j++) {
-                    targetRow[j] = sourceRow[j]; // NOSONAR
+                    targetRow[j] = sourceRow[j];
                 }
+
+                result[i] = targetRow;
             }
         }
 
@@ -516,63 +510,60 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
 
         if (a.length == 1) {
             final byte[] firstRow = a[0];
-
             if (firstRow == null) {
                 throw new IllegalArgumentException("Row 0 cannot be null");
             }
 
-            final int columnCount = firstRow.length;
-
-            if (columnCount == 0) {
-                return newBlankResult(1, 0);
-            }
-
-            final long[] row = new long[columnCount];
-
-            if (Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                Matrices.forEachBlockInParallel(1, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                    for (int j = fromCol; j < toCol; j++) {
-                        row[j] = firstRow[j]; // NOSONAR
-                    }
-                });
-            } else {
-                for (int j = 0; j < columnCount; j++) {
-                    row[j] = firstRow[j]; // NOSONAR
+            // Retaining the sole row locally avoids an outer snapshot in the common sequential case.
+            if (firstRow.length == 0 || !Matrices.shouldRunInParallelUnchecked(firstRow.length / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+                final long[] row = new long[firstRow.length];
+                for (int j = 0; j < row.length; j++) {
+                    row[j] = firstRow[j];
                 }
+                return wrapResult(new long[][] { row }, row.length);
             }
-
-            return wrapResult(new long[][] { row }, columnCount);
         }
 
         final byte[][] rows = snapshotRectangularRows(a);
-        final int columnCount = rows[0].length;
-        final int rowCount = rows.length;
+        return fromRows(rows, rows[0].length);
+    }
 
-        if (columnCount == 0) {
-            return newBlankResult(rowCount, 0);
+    /** Widens a rectangular snapshot or a matrix's own row table, preserving the width even for zero rows. */
+    static LongMatrix fromRows(final byte[][] rows, final int columnCount) {
+        final int rowCount = rows.length;
+        if (rowCount == 0 || columnCount == 0) {
+            return newBlankResult(rowCount, columnCount);
         }
 
-        final long[][] result = newRows(rowCount, columnCount);
-
+        final long[][] result;
         if (Matrices.shouldRunInParallelUnchecked((long) rowCount * columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+            result = newRows(rowCount, columnCount);
             Matrices.forEachBlockInParallel(rowCount, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final byte[] sourceRow = rows[i];
                     final long[] targetRow = result[i];
 
                     for (int j = fromCol; j < toCol; j++) {
-                        targetRow[j] = sourceRow[j]; // NOSONAR
+                        targetRow[j] = sourceRow[j];
                     }
                 }
             });
+        } else if (columnCount == 1) {
+            result = new long[rowCount][];
+            for (int i = 0; i < rowCount; i++) {
+                result[i] = new long[] { rows[i][0] };
+            }
         } else {
+            result = new long[rowCount][];
             for (int i = 0; i < rowCount; i++) {
                 final byte[] sourceRow = rows[i];
-                final long[] targetRow = result[i];
+                final long[] targetRow = new long[columnCount];
 
                 for (int j = 0; j < columnCount; j++) {
-                    targetRow[j] = sourceRow[j]; // NOSONAR
+                    targetRow[j] = sourceRow[j];
                 }
+
+                result[i] = targetRow;
             }
         }
 
@@ -614,63 +605,60 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
 
         if (a.length == 1) {
             final short[] firstRow = a[0];
-
             if (firstRow == null) {
                 throw new IllegalArgumentException("Row 0 cannot be null");
             }
 
-            final int columnCount = firstRow.length;
-
-            if (columnCount == 0) {
-                return newBlankResult(1, 0);
-            }
-
-            final long[] row = new long[columnCount];
-
-            if (Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                Matrices.forEachBlockInParallel(1, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                    for (int j = fromCol; j < toCol; j++) {
-                        row[j] = firstRow[j]; // NOSONAR
-                    }
-                });
-            } else {
-                for (int j = 0; j < columnCount; j++) {
-                    row[j] = firstRow[j]; // NOSONAR
+            // Retaining the sole row locally avoids an outer snapshot in the common sequential case.
+            if (firstRow.length == 0 || !Matrices.shouldRunInParallelUnchecked(firstRow.length / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+                final long[] row = new long[firstRow.length];
+                for (int j = 0; j < row.length; j++) {
+                    row[j] = firstRow[j];
                 }
+                return wrapResult(new long[][] { row }, row.length);
             }
-
-            return wrapResult(new long[][] { row }, columnCount);
         }
 
         final short[][] rows = snapshotRectangularRows(a);
-        final int columnCount = rows[0].length;
-        final int rowCount = rows.length;
+        return fromRows(rows, rows[0].length);
+    }
 
-        if (columnCount == 0) {
-            return newBlankResult(rowCount, 0);
+    /** Widens a rectangular snapshot or a matrix's own row table, preserving the width even for zero rows. */
+    static LongMatrix fromRows(final short[][] rows, final int columnCount) {
+        final int rowCount = rows.length;
+        if (rowCount == 0 || columnCount == 0) {
+            return newBlankResult(rowCount, columnCount);
         }
 
-        final long[][] result = newRows(rowCount, columnCount);
-
+        final long[][] result;
         if (Matrices.shouldRunInParallelUnchecked((long) rowCount * columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+            result = newRows(rowCount, columnCount);
             Matrices.forEachBlockInParallel(rowCount, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final short[] sourceRow = rows[i];
                     final long[] targetRow = result[i];
 
                     for (int j = fromCol; j < toCol; j++) {
-                        targetRow[j] = sourceRow[j]; // NOSONAR
+                        targetRow[j] = sourceRow[j];
                     }
                 }
             });
+        } else if (columnCount == 1) {
+            result = new long[rowCount][];
+            for (int i = 0; i < rowCount; i++) {
+                result[i] = new long[] { rows[i][0] };
+            }
         } else {
+            result = new long[rowCount][];
             for (int i = 0; i < rowCount; i++) {
                 final short[] sourceRow = rows[i];
-                final long[] targetRow = result[i];
+                final long[] targetRow = new long[columnCount];
 
                 for (int j = 0; j < columnCount; j++) {
-                    targetRow[j] = sourceRow[j]; // NOSONAR
+                    targetRow[j] = sourceRow[j];
                 }
+
+                result[i] = targetRow;
             }
         }
 
@@ -1103,31 +1091,40 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
 
         final int rowCount = x.rowCount;
         final int columnCount = x.columnCount;
-        final long[][] result = newRows(rowCount, columnCount);
-
-        final Long[][] src = x.a;
+        final Long[][] rows = x.a;
+        final long[][] result;
 
         if (Matrices.shouldRunInParallel(x, x.elementCount / BOXED_CELLS_PER_WORK_UNIT)) {
+            result = newRows(rowCount, columnCount);
             Matrices.forEachBlockInParallel(rowCount, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
-                    final Long[] srcRow = src[i];
-                    final long[] dstRow = result[i];
+                    final Long[] sourceRow = rows[i];
+                    final long[] resultRow = result[i];
 
                     for (int j = fromCol; j < toCol; j++) {
-                        final Long value = srcRow[j];
-                        dstRow[j] = value == null ? 0L : value;
+                        final Long value = sourceRow[j];
+                        resultRow[j] = value == null ? 0L : value;
                     }
                 }
             });
-        } else {
+        } else if (columnCount == 1) {
+            result = new long[rowCount][];
             for (int i = 0; i < rowCount; i++) {
-                final Long[] srcRow = src[i];
-                final long[] dstRow = result[i];
+                final Long value = rows[i][0];
+                result[i] = new long[] { value == null ? 0L : value };
+            }
+        } else {
+            result = new long[rowCount][];
+            for (int i = 0; i < rowCount; i++) {
+                final Long[] sourceRow = rows[i];
+                final long[] resultRow = new long[columnCount];
 
                 for (int j = 0; j < columnCount; j++) {
-                    final Long value = srcRow[j];
-                    dstRow[j] = value == null ? 0L : value;
+                    final Long value = sourceRow[j];
+                    resultRow[j] = value == null ? 0L : value;
                 }
+
+                result[i] = resultRow;
             }
         }
 
@@ -2177,21 +2174,15 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
             return wrapResult(result, cols);
         }
 
-        final long[] firstSrcRow = rows[0];
-        final long firstCell = mapper.applyAsLong(firstSrcRow[0]);
-        final long[][] result = new long[rowCount][];
-        final long[] firstResultRow = new long[cols];
-        firstResultRow[0] = firstCell;
-
-        for (int j = 1; j < cols; j++) {
-            firstResultRow[j] = mapper.applyAsLong(firstSrcRow[j]);
-        }
-
-        result[0] = firstResultRow;
-
-        for (int i = 1; i < rowCount; i++) {
+        // A callback may fail at the first cell. Allocate the table and each row only after its first value succeeds.
+        long[][] result = null;
+        for (int i = 0; i < rowCount; i++) {
             final long[] row = rows[i];
             final long first = mapper.applyAsLong(row[0]);
+            if (result == null) {
+                result = new long[rowCount][];
+            }
+
             final long[] resultRow = new long[cols];
             resultRow[0] = first;
 
@@ -2258,21 +2249,14 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
             return IntMatrix.wrapResult(result, cols);
         }
 
-        final long[] firstSrcRow = rows[0];
-        final int firstCell = mapper.applyAsInt(firstSrcRow[0]);
-        final int[][] result = new int[rowCount][];
-        final int[] firstResultRow = new int[cols];
-        firstResultRow[0] = firstCell;
-
-        for (int j = 1; j < cols; j++) {
-            firstResultRow[j] = mapper.applyAsInt(firstSrcRow[j]);
-        }
-
-        result[0] = firstResultRow;
-
-        for (int i = 1; i < rowCount; i++) {
+        int[][] result = null;
+        for (int i = 0; i < rowCount; i++) {
             final long[] row = rows[i];
             final int first = mapper.applyAsInt(row[0]);
+            if (result == null) {
+                result = new int[rowCount][];
+            }
+
             final int[] resultRow = new int[cols];
             resultRow[0] = first;
 
@@ -2338,21 +2322,14 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
             return DoubleMatrix.wrapResult(result, cols);
         }
 
-        final long[] firstSrcRow = rows[0];
-        final double firstCell = mapper.applyAsDouble(firstSrcRow[0]);
-        final double[][] result = new double[rowCount][];
-        final double[] firstResultRow = new double[cols];
-        firstResultRow[0] = firstCell;
-
-        for (int j = 1; j < cols; j++) {
-            firstResultRow[j] = mapper.applyAsDouble(firstSrcRow[j]);
-        }
-
-        result[0] = firstResultRow;
-
-        for (int i = 1; i < rowCount; i++) {
+        double[][] result = null;
+        for (int i = 0; i < rowCount; i++) {
             final long[] row = rows[i];
             final double first = mapper.applyAsDouble(row[0]);
+            if (result == null) {
+                result = new double[rowCount][];
+            }
+
             final double[] resultRow = new double[cols];
             resultRow[0] = first;
 
@@ -2406,11 +2383,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
         final Class<R> resultElementType = Matrices.normalizeElementType(targetElementType);
 
         if (isEmpty()) {
-            final R[][] emptyResult = ResultRows.newTable(resultElementType, rowCount);
-            for (int i = 0; i < rowCount; i++) {
-                emptyResult[i] = Matrix.newIndependentRow(resultElementType, 0);
-            }
-            return Matrix.newResult(emptyResult, null, columnCount);
+            return Matrix.newBlankResult(resultElementType, rowCount, columnCount);
         }
 
         final long[][] rows = a;
@@ -2423,9 +2396,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
                 for (int i = fromRow; i < toRow; i++) {
                     final long[] row = rows[i];
                     final R first = mapper.apply(row[fromCol]);
-                    if (first != null && !resultElementType.isInstance(first)) {
-                        throw new ArrayStoreException(first.getClass().getName());
-                    }
+                    ResultRows.checkElementType(resultElementType, first);
 
                     final R[] resultRow = ResultRows.acquire(result, i, cols, fromCol, toCol, resultElementType);
                     resultRow[fromCol] = first;
@@ -2438,27 +2409,13 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
             return Matrix.newResult(result, null, cols);
         }
 
-        final long[] firstSrcRow = rows[0];
-        final R firstCell = mapper.apply(firstSrcRow[0]);
-        if (firstCell != null && !resultElementType.isInstance(firstCell)) {
-            throw new ArrayStoreException(firstCell.getClass().getName());
-        }
-
-        final R[][] result = ResultRows.newTable(resultElementType, rowCount);
-        final R[] firstResultRow = Matrix.newIndependentRow(resultElementType, cols);
-        firstResultRow[0] = firstCell;
-
-        for (int j = 1; j < cols; j++) {
-            firstResultRow[j] = mapper.apply(firstSrcRow[j]);
-        }
-
-        result[0] = firstResultRow;
-
-        for (int i = 1; i < rowCount; i++) {
+        R[][] result = null;
+        for (int i = 0; i < rowCount; i++) {
             final long[] row = rows[i];
             final R first = mapper.apply(row[0]);
-            if (first != null && !resultElementType.isInstance(first)) {
-                throw new ArrayStoreException(first.getClass().getName());
+            ResultRows.checkElementType(resultElementType, first);
+            if (result == null) {
+                result = ResultRows.newTable(resultElementType, rowCount);
             }
 
             final R[] resultRow = Matrix.newIndependentRow(resultElementType, cols);
@@ -3461,38 +3418,41 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
         final long[][] c = new long[newRowCount][];
 
         for (int i = 0; i < rowCount; i++) {
-            final long[] aa = a[i];
+            final long[] sourceRow = a[i];
             final int baseRow = i * rowRepeats;
-            final long[] fr;
+            final long[] firstRepeatedRow;
 
             if (columnRepeats == 1) {
-                fr = aa.clone();
+                firstRepeatedRow = sourceRow.clone();
             } else {
-                fr = new long[newColumnCount];
+                firstRepeatedRow = new long[newColumnCount];
+                int offset = 0;
 
                 if (columnRepeats <= 8) {
-                    // Inline short fills to avoid per-element Arrays.fill call overhead.
-                    for (int j = 0, offset = 0; j < columnCount; j++, offset += columnRepeats) {
-                        final long v = aa[j];
+                    // Inline short runs to avoid Arrays.fill call/range-check overhead per element.
+                    for (int j = 0; j < columnCount; j++) {
+                        final long value = sourceRow[j];
 
                         for (int r = 0; r < columnRepeats; r++) {
-                            fr[offset + r] = v;
+                            firstRepeatedRow[offset++] = value;
                         }
                     }
                 } else {
-                    for (int j = 0, offset = 0; j < columnCount; j++, offset += columnRepeats) {
-                        final long v = aa[j];
-                        if (v != 0L) {
-                            java.util.Arrays.fill(fr, offset, offset + columnRepeats, v);
+                    for (int j = 0; j < columnCount; j++) {
+                        final long value = sourceRow[j];
+                        final int nextOffset = offset + columnRepeats;
+                        if (value != 0L) {
+                            java.util.Arrays.fill(firstRepeatedRow, offset, nextOffset, value);
                         }
+                        offset = nextOffset;
                     }
                 }
             }
 
-            c[baseRow] = fr;
+            c[baseRow] = firstRepeatedRow;
 
             for (int k = 1; k < rowRepeats; k++) {
-                c[baseRow + k] = fr.clone();
+                c[baseRow + k] = firstRepeatedRow.clone();
             }
         }
 
@@ -3975,6 +3935,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
         final long[][] right = other.a;
         final int cols = columnCount;
 
+        // A tall result can have a large row table. Check for immediate overflow before allocating it in either mode.
+        final long firstCell = subtract ? Math.subtractExact(left[0][0], right[0][0]) : Math.addExact(left[0][0], right[0][0]);
+
         if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
             // Allocate rows as their first band starts; a shared cancellation flag lets sibling
             // workers stop promptly when any band overflows or throws an error.
@@ -3993,23 +3956,13 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
             return wrapResult(result, cols);
         }
 
-        final long firstCell = subtract ? Math.subtractExact(left[0][0], right[0][0]) : Math.addExact(left[0][0], right[0][0]);
         final long[][] result = new long[rowCount][];
-        final long[] firstRow = new long[cols];
-        firstRow[0] = firstCell;
 
         if (subtract) {
-            final long[] row0 = left[0];
-            final long[] otherRow0 = right[0];
-            for (int j = 1; j < cols; j++) {
-                firstRow[j] = Math.subtractExact(row0[j], otherRow0[j]);
-            }
-            result[0] = firstRow;
-
-            for (int i = 1; i < rowCount; i++) {
+            for (int i = 0; i < rowCount; i++) {
                 final long[] row = left[i];
                 final long[] otherRow = right[i];
-                final long first = Math.subtractExact(row[0], otherRow[0]);
+                final long first = i == 0 ? firstCell : Math.subtractExact(row[0], otherRow[0]);
                 final long[] dstRow = new long[cols];
                 dstRow[0] = first;
                 for (int j = 1; j < cols; j++) {
@@ -4018,17 +3971,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
                 result[i] = dstRow;
             }
         } else {
-            final long[] row0 = left[0];
-            final long[] otherRow0 = right[0];
-            for (int j = 1; j < cols; j++) {
-                firstRow[j] = Math.addExact(row0[j], otherRow0[j]);
-            }
-            result[0] = firstRow;
-
-            for (int i = 1; i < rowCount; i++) {
+            for (int i = 0; i < rowCount; i++) {
                 final long[] row = left[i];
                 final long[] otherRow = right[i];
-                final long first = Math.addExact(row[0], otherRow[0]);
+                final long first = i == 0 ? firstCell : Math.addExact(row[0], otherRow[0]);
                 final long[] dstRow = new long[cols];
                 dstRow[0] = first;
                 for (int j = 1; j < cols; j++) {
@@ -5108,6 +5054,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     static void addOrSubtractExactBlock(final long[][] left, final long[][] right, final boolean subtract, final long[][] result, final int columnCount,
             final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex, final AtomicBoolean failed,
             final BooleanSupplier cancelled) throws ArithmeticException {
+        if (fromColumnIndex == toColumnIndex) {
+            return;
+        }
+
         final int cancelChunk = 16384;
 
         if (subtract) {
@@ -5303,38 +5253,41 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * @see #unbox(Matrix)
      */
     public Matrix<Long> boxed() {
-        // Individual allocations avoid the JVM's multidimensional array overhead on tall matrices.
-        final Long[][] c = new Long[rowCount][];
-        for (int i = 0; i < rowCount; i++) {
-            c[i] = new Long[columnCount];
-        }
+        final Long[][] result = new Long[rowCount][];
 
-        if (!isEmpty()) {
-            if (Matrices.shouldRunInParallel(this, elementCount / BOXED_CELLS_PER_WORK_UNIT)) {
-                // Object[] reference slots are 4 bytes under Compressed OOPs; sizing bands for 4-byte elements prevents false sharing.
-                Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final long[] aa = a[i];
-                        final Long[] cc = c[i];
+        if (!isEmpty() && Matrices.shouldRunInParallel(this, elementCount / BOXED_CELLS_PER_WORK_UNIT)) {
+            for (int i = 0; i < rowCount; i++) {
+                result[i] = new Long[columnCount];
+            }
 
-                        for (int j = fromCol; j < toCol; j++) {
-                            cc[j] = aa[j]; // NOSONAR
-                        }
-                    }
-                });
-            } else {
-                for (int i = 0; i < rowCount; i++) {
-                    final long[] aa = a[i];
-                    final Long[] cc = c[i];
+            Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+                for (int i = fromRow; i < toRow; i++) {
+                    final long[] sourceRow = a[i];
+                    final Long[] resultRow = result[i];
 
-                    for (int j = 0; j < columnCount; j++) {
-                        cc[j] = aa[j]; // NOSONAR
+                    for (int j = fromCol; j < toCol; j++) {
+                        resultRow[j] = sourceRow[j]; // NOSONAR
                     }
                 }
+            });
+        } else if (columnCount == 1) {
+            for (int i = 0; i < rowCount; i++) {
+                result[i] = new Long[] { a[i][0] };
+            }
+        } else {
+            for (int i = 0; i < rowCount; i++) {
+                final long[] sourceRow = a[i];
+                final Long[] resultRow = new Long[columnCount];
+
+                for (int j = 0; j < columnCount; j++) {
+                    resultRow[j] = sourceRow[j]; // NOSONAR
+                }
+
+                result[i] = resultRow;
             }
         }
 
-        return Matrix.newResult(c, Long.class, columnCount);
+        return Matrix.newResult(result, null, columnCount);
     }
 
     /**
@@ -5427,37 +5380,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * @see FloatMatrix#from(long[]...)
      */
     public FloatMatrix toFloatMatrix() {
-        if (rowCount == 0 && columnCount == 0) {
-            return FloatMatrix.empty();
-        }
-
-        final float[][] c = FloatMatrix.newRows(rowCount, columnCount);
-
-        if (!isEmpty()) {
-            if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                Matrices.forEachBlockInParallel(rowCount, columnCount, Float.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final long[] aa = a[i];
-                        final float[] cc = c[i];
-
-                        for (int j = fromCol; j < toCol; j++) {
-                            cc[j] = aa[j]; // NOSONAR
-                        }
-                    }
-                });
-            } else {
-                for (int i = 0; i < rowCount; i++) {
-                    final long[] aa = a[i];
-                    final float[] cc = c[i];
-
-                    for (int j = 0; j < columnCount; j++) {
-                        cc[j] = aa[j]; // NOSONAR
-                    }
-                }
-            }
-        }
-
-        return FloatMatrix.wrapResult(c, columnCount);
+        return FloatMatrix.fromRows(a, columnCount);
     }
 
     /**
@@ -5489,37 +5412,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * @see DoubleMatrix#from(long[]...)
      */
     public DoubleMatrix toDoubleMatrix() {
-        if (rowCount == 0 && columnCount == 0) {
-            return DoubleMatrix.empty();
-        }
-
-        final double[][] c = DoubleMatrix.newRows(rowCount, columnCount);
-
-        if (!isEmpty()) {
-            if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                Matrices.forEachBlockInParallel(rowCount, columnCount, Double.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final long[] aa = a[i];
-                        final double[] cc = c[i];
-
-                        for (int j = fromCol; j < toCol; j++) {
-                            cc[j] = aa[j]; // NOSONAR
-                        }
-                    }
-                });
-            } else {
-                for (int i = 0; i < rowCount; i++) {
-                    final long[] aa = a[i];
-                    final double[] cc = c[i];
-
-                    for (int j = 0; j < columnCount; j++) {
-                        cc[j] = aa[j]; // NOSONAR
-                    }
-                }
-            }
-        }
-
-        return DoubleMatrix.wrapResult(c, columnCount);
+        return DoubleMatrix.fromRows(a, columnCount);
     }
 
     /**
@@ -5593,23 +5486,15 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
             return wrapResult(result, cols);
         }
 
-        final long[] firstSrcRow = rows[0];
-        final long[] firstOtherRow = b[0];
-        final long firstCell = zipFunction.applyAsLong(firstSrcRow[0], firstOtherRow[0]);
-        final long[][] result = new long[rowCount][];
-        final long[] firstResultRow = new long[cols];
-        firstResultRow[0] = firstCell;
-
-        for (int j = 1; j < cols; j++) {
-            firstResultRow[j] = zipFunction.applyAsLong(firstSrcRow[j], firstOtherRow[j]);
-        }
-
-        result[0] = firstResultRow;
-
-        for (int i = 1; i < rowCount; i++) {
+        long[][] result = null;
+        for (int i = 0; i < rowCount; i++) {
             final long[] row = rows[i];
             final long[] otherRow = b[i];
             final long first = zipFunction.applyAsLong(row[0], otherRow[0]);
+            if (result == null) {
+                result = new long[rowCount][];
+            }
+
             final long[] resultRow = new long[cols];
             resultRow[0] = first;
 
@@ -5699,25 +5584,16 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
             return wrapResult(result, cols);
         }
 
-        final long[] firstSrcRow = rows[0];
-        final long[] firstOtherRow = b[0];
-        final long[] firstThirdRow = c[0];
-        final long firstCell = zipFunction.applyAsLong(firstSrcRow[0], firstOtherRow[0], firstThirdRow[0]);
-        final long[][] result = new long[rowCount][];
-        final long[] firstResultRow = new long[cols];
-        firstResultRow[0] = firstCell;
-
-        for (int j = 1; j < cols; j++) {
-            firstResultRow[j] = zipFunction.applyAsLong(firstSrcRow[j], firstOtherRow[j], firstThirdRow[j]);
-        }
-
-        result[0] = firstResultRow;
-
-        for (int i = 1; i < rowCount; i++) {
+        long[][] result = null;
+        for (int i = 0; i < rowCount; i++) {
             final long[] row = rows[i];
             final long[] otherRow = b[i];
             final long[] thirdRow = c[i];
             final long first = zipFunction.applyAsLong(row[0], otherRow[0], thirdRow[0]);
+            if (result == null) {
+                result = new long[rowCount][];
+            }
+
             final long[] resultRow = new long[cols];
             resultRow[0] = first;
 

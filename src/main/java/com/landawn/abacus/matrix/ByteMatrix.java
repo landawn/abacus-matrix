@@ -826,31 +826,40 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
         final int rowCount = x.rowCount;
         final int columnCount = x.columnCount;
-        final byte[][] result = newRows(rowCount, columnCount);
-
-        final Byte[][] src = x.a;
+        final Byte[][] rows = x.a;
+        final byte[][] result;
 
         if (Matrices.shouldRunInParallel(x, x.elementCount / BOXED_CELLS_PER_WORK_UNIT)) {
+            result = newRows(rowCount, columnCount);
             Matrices.forEachBlockInParallel(rowCount, columnCount, Byte.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
-                    final Byte[] srcRow = src[i];
+                    final Byte[] sourceRow = rows[i];
                     final byte[] resultRow = result[i];
 
                     for (int j = fromCol; j < toCol; j++) {
-                        final Byte value = srcRow[j];
-                        resultRow[j] = value == null ? BYTE_0 : value.byteValue();
+                        final Byte value = sourceRow[j];
+                        resultRow[j] = value == null ? BYTE_0 : value;
                     }
                 }
             });
-        } else {
+        } else if (columnCount == 1) {
+            result = new byte[rowCount][];
             for (int i = 0; i < rowCount; i++) {
-                final Byte[] srcRow = src[i];
-                final byte[] resultRow = result[i];
+                final Byte value = rows[i][0];
+                result[i] = new byte[] { value == null ? BYTE_0 : value };
+            }
+        } else {
+            result = new byte[rowCount][];
+            for (int i = 0; i < rowCount; i++) {
+                final Byte[] sourceRow = rows[i];
+                final byte[] resultRow = new byte[columnCount];
 
                 for (int j = 0; j < columnCount; j++) {
-                    final Byte value = srcRow[j];
-                    resultRow[j] = value == null ? BYTE_0 : value.byteValue();
+                    final Byte value = sourceRow[j];
+                    resultRow[j] = value == null ? BYTE_0 : value;
                 }
+
+                result[i] = resultRow;
             }
         }
 
@@ -1904,19 +1913,15 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             return wrapResult(result, cols);
         }
 
-        final byte[] firstSrcRow = rows[0];
-        final byte firstCell = mapper.applyAsByte(firstSrcRow[0]);
-        final byte[][] result = new byte[rowCount][];
-        final byte[] firstResultRow = new byte[cols];
-        firstResultRow[0] = firstCell;
-        for (int j = 1; j < cols; j++) {
-            firstResultRow[j] = mapper.applyAsByte(firstSrcRow[j]);
-        }
-        result[0] = firstResultRow;
-
-        for (int i = 1; i < rowCount; i++) {
+        // A callback may fail at the first cell. Allocate the table and each row only after its first value succeeds.
+        byte[][] result = null;
+        for (int i = 0; i < rowCount; i++) {
             final byte[] row = rows[i];
             final byte first = mapper.applyAsByte(row[0]);
+            if (result == null) {
+                result = new byte[rowCount][];
+            }
+
             final byte[] resultRow = new byte[cols];
             resultRow[0] = first;
 
@@ -1974,11 +1979,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
         final Class<R> resultElementType = Matrices.normalizeElementType(targetElementType);
 
         if (isEmpty()) {
-            final R[][] emptyResult = ResultRows.newTable(resultElementType, rowCount);
-            for (int i = 0; i < rowCount; i++) {
-                emptyResult[i] = Matrix.newIndependentRow(resultElementType, 0);
-            }
-            return Matrix.newResult(emptyResult, null, columnCount);
+            return Matrix.newBlankResult(resultElementType, rowCount, columnCount);
         }
 
         final byte[][] rows = a;
@@ -1990,9 +1991,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                 for (int i = fromRow; i < toRow; i++) {
                     final byte[] row = rows[i];
                     final R first = mapper.apply(row[fromCol]);
-                    if (first != null && !resultElementType.isInstance(first)) {
-                        throw new ArrayStoreException(first.getClass().getName());
-                    }
+                    ResultRows.checkElementType(resultElementType, first);
 
                     final R[] resultRow = ResultRows.acquire(result, i, cols, fromCol, toCol, resultElementType);
                     resultRow[fromCol] = first;
@@ -2005,25 +2004,13 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             return Matrix.newResult(result, null, cols);
         }
 
-        final byte[] firstSrcRow = rows[0];
-        final R firstCell = mapper.apply(firstSrcRow[0]);
-        if (firstCell != null && !resultElementType.isInstance(firstCell)) {
-            throw new ArrayStoreException(firstCell.getClass().getName());
-        }
-
-        final R[][] result = ResultRows.newTable(resultElementType, rowCount);
-        final R[] firstResultRow = Matrix.newIndependentRow(resultElementType, cols);
-        firstResultRow[0] = firstCell;
-        for (int j = 1; j < cols; j++) {
-            firstResultRow[j] = mapper.apply(firstSrcRow[j]);
-        }
-        result[0] = firstResultRow;
-
-        for (int i = 1; i < rowCount; i++) {
+        R[][] result = null;
+        for (int i = 0; i < rowCount; i++) {
             final byte[] row = rows[i];
             final R first = mapper.apply(row[0]);
-            if (first != null && !resultElementType.isInstance(first)) {
-                throw new ArrayStoreException(first.getClass().getName());
+            ResultRows.checkElementType(resultElementType, first);
+            if (result == null) {
+                result = ResultRows.newTable(resultElementType, rowCount);
             }
 
             final R[] resultRow = Matrix.newIndependentRow(resultElementType, cols);
@@ -3018,35 +3005,41 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
         final byte[][] c = new byte[newRowCount][];
 
         for (int i = 0; i < rowCount; i++) {
-            final byte[] aa = a[i];
+            final byte[] sourceRow = a[i];
             final int baseRow = i * rowRepeats;
-            final byte[] fr;
+            final byte[] firstRepeatedRow;
 
             if (columnRepeats == 1) {
-                fr = aa.clone();
+                firstRepeatedRow = sourceRow.clone();
             } else {
-                fr = new byte[newColumnCount];
+                firstRepeatedRow = new byte[newColumnCount];
+                int offset = 0;
 
                 if (columnRepeats <= 8) {
-                    // Small repeat counts avoid Arrays.fill call/range-check overhead per element.
-                    for (int j = 0, offset = 0; j < columnCount; j++) {
-                        final byte val = aa[j];
+                    // Inline short runs to avoid Arrays.fill call/range-check overhead per element.
+                    for (int j = 0; j < columnCount; j++) {
+                        final byte value = sourceRow[j];
 
                         for (int r = 0; r < columnRepeats; r++) {
-                            fr[offset++] = val;
+                            firstRepeatedRow[offset++] = value;
                         }
                     }
                 } else {
-                    for (int j = 0, offset = 0; j < columnCount; j++, offset += columnRepeats) {
-                        java.util.Arrays.fill(fr, offset, offset + columnRepeats, aa[j]);
+                    for (int j = 0; j < columnCount; j++) {
+                        final byte value = sourceRow[j];
+                        final int nextOffset = offset + columnRepeats;
+                        if (value != 0) {
+                            java.util.Arrays.fill(firstRepeatedRow, offset, nextOffset, value);
+                        }
+                        offset = nextOffset;
                     }
                 }
             }
 
-            c[baseRow] = fr;
+            c[baseRow] = firstRepeatedRow;
 
             for (int k = 1; k < rowRepeats; k++) {
-                c[baseRow + k] = fr.clone();
+                c[baseRow + k] = firstRepeatedRow.clone();
             }
         }
 
@@ -3633,6 +3626,9 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
         final byte[][] right = other.a;
         final int cols = columnCount;
 
+        // A tall result can have a large row table. Check for immediate overflow before allocating it in either mode.
+        final byte firstCell = toByteExact(subtract ? left[0][0] - right[0][0] : left[0][0] + right[0][0]);
+
         if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
             final byte[][] result = new byte[rowCount][];
             final AtomicBoolean failed = new AtomicBoolean();
@@ -3648,23 +3644,13 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             return wrapResult(result, cols);
         }
 
-        final byte firstCell = toByteExact(subtract ? left[0][0] - right[0][0] : left[0][0] + right[0][0]);
         final byte[][] result = new byte[rowCount][];
-        final byte[] firstRow = new byte[cols];
-        firstRow[0] = firstCell;
 
         if (subtract) {
-            final byte[] row0 = left[0];
-            final byte[] otherRow0 = right[0];
-            for (int j = 1; j < cols; j++) {
-                firstRow[j] = toByteExact(row0[j] - otherRow0[j]);
-            }
-            result[0] = firstRow;
-
-            for (int i = 1; i < rowCount; i++) {
+            for (int i = 0; i < rowCount; i++) {
                 final byte[] row = left[i];
                 final byte[] otherRow = right[i];
-                final byte first = toByteExact(row[0] - otherRow[0]);
+                final byte first = i == 0 ? firstCell : toByteExact(row[0] - otherRow[0]);
                 final byte[] dstRow = new byte[cols];
                 dstRow[0] = first;
                 for (int j = 1; j < cols; j++) {
@@ -3673,17 +3659,10 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                 result[i] = dstRow;
             }
         } else {
-            final byte[] row0 = left[0];
-            final byte[] otherRow0 = right[0];
-            for (int j = 1; j < cols; j++) {
-                firstRow[j] = toByteExact(row0[j] + otherRow0[j]);
-            }
-            result[0] = firstRow;
-
-            for (int i = 1; i < rowCount; i++) {
+            for (int i = 0; i < rowCount; i++) {
                 final byte[] row = left[i];
                 final byte[] otherRow = right[i];
-                final byte first = toByteExact(row[0] + otherRow[0]);
+                final byte first = i == 0 ? firstCell : toByteExact(row[0] + otherRow[0]);
                 final byte[] dstRow = new byte[cols];
                 dstRow[0] = first;
                 for (int j = 1; j < cols; j++) {
@@ -3746,6 +3725,10 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             return newBlankResult(rowCount, newColumnCount);
         }
 
+        if (rowCount == 1 && newColumnCount == 1) {
+            return wrapResult(new byte[][] { { (byte) dotProduct(a[0], other.a) } }, 1);
+        }
+
         final byte[][] result = newRows(rowCount, newColumnCount);
         final byte[][] leftArray = a;
         final byte[][] otherArray = other.a;
@@ -3766,9 +3749,60 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
         return wrapResult(result, newColumnCount);
     }
 
+    // With only one output cell, packing the right column cannot benefit another row.
+    // Even the longest Java row has fewer than 2^31 terms of magnitude at most 2^30, so the sum fits in long.
+    private static long dotProduct(final byte[] leftRow, final byte[][] rightRows) {
+        long sum = 0L;
+        for (int k = 0; k < leftRow.length;) {
+            while (k < leftRow.length && leftRow[k] == 0) {
+                k++;
+            }
+            if (k == leftRow.length) {
+                break;
+            }
+
+            // Periodic spikes can hit the start, middle and end of every block. Check
+            // full groups for gaps and leave any partial group to the sparse loop.
+            final int limit = leftRow.length - (leftRow.length - k) % Matrices.DOT_PRODUCT_GROUP_SIZE;
+            int end = k;
+            dense:
+            while (end < limit && leftRow[end] != 0) {
+                final int next = Matrices.nextChunkEnd(end, limit, Matrices.DENSE_DOT_PRODUCT_CHUNK);
+                if (leftRow[(end + next) >>> 1] == 0 || leftRow[next - 1] == 0) {
+                    break;
+                }
+                // A nonzero first sample is enough for this group. Otherwise, check five
+                // more positions, both even and odd, before switching to per-term zero checks.
+                for (int i = end; i < next; i += Matrices.DOT_PRODUCT_GROUP_SIZE) {
+                    if (leftRow[i + 2] == 0
+                            && (leftRow[i + 7] | leftRow[i + 12] | leftRow[i + 17] | leftRow[i + 22] | leftRow[i + 27]) == 0) {
+                        break dense;
+                    }
+                }
+                end = next;
+            }
+
+            if (end > k) {
+                for (; k < end; k++) {
+                    sum += (long) leftRow[k] * rightRows[k][0];
+                }
+            } else {
+                // A short cluster may precede a long gap. Resume skipping zeros promptly.
+                final int sparseEnd = Matrices.nextChunkEnd(k, leftRow.length, Matrices.SPARSE_DOT_PRODUCT_CHUNK);
+                for (; k < sparseEnd; k++) {
+                    final long factor = leftRow[k];
+                    if (factor != 0) {
+                        sum += factor * rightRows[k][0];
+                    }
+                }
+            }
+        }
+        return sum;
+    }
+
     /**
      * Multiplies a block of result cells for {@link #matrixMultiply(ByteMatrix)}, using direct stores for
-     * outer products ({@code innerCount == 1}), chunk-packed dot products for matrix-vector blocks, and
+     * outer products ({@code innerCount == 1}), packed chunks for single-column blocks with multiple rows, and
      * {@link #MATRIX_MULTIPLY_BYTE_TILE_J}-column strip-mining for wide blocks so the active slice of
      * {@code resultRow} stays L1-resident (~16 KB) across all {@code k}.
      */
@@ -3917,6 +3951,10 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
         if (isEmpty() || newColumnCount == 0) {
             return LongMatrix.newBlankResult(rowCount, newColumnCount);
+        }
+
+        if (rowCount == 1 && newColumnCount == 1) {
+            return LongMatrix.wrapResult(new long[][] { { dotProduct(a[0], other.a) } }, 1);
         }
 
         final long[][] result = LongMatrix.newRows(rowCount, newColumnCount);
@@ -4103,26 +4141,21 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             return newBlankResult(rowCount, newColumnCount);
         }
 
+        if (rowCount == 1 && newColumnCount == 1) {
+            return wrapResult(new byte[][] { { toByteExact(dotProduct(a[0], other.a)) } }, 1);
+        }
+
         if (columnCount == 1) {
             final byte[] right = other.a[0];
-            checkOuterProduct(i -> a[i][0], j -> right[j], other.columnCount, Byte.MIN_VALUE, Byte.MAX_VALUE);
+            if (!checkOuterProduct(i -> a[i][0], j -> right[j], other.columnCount, Byte.MIN_VALUE, Byte.MAX_VALUE)) {
+                return newBlankResult(rowCount, newColumnCount);
+            }
             return matrixMultiply(other);
         }
 
         final byte[][] leftArray = a;
         final byte[][] otherArray = other.a;
         final int innerCount = columnCount;
-
-        if (rowCount == 1 && newColumnCount == 1) {
-            final byte[] leftRow = leftArray[0];
-            long sum = 0L;
-
-            for (int k = 0; k < innerCount; k++) {
-                sum += ((long) leftRow[k]) * otherArray[k][0];
-            }
-
-            return wrapResult(new byte[][] { { toByteExact(sum) } }, 1);
-        }
 
         final boolean inParallel = Matrices.shouldRunMatrixMultiplyInParallel(this, newColumnCount);
 
@@ -4194,49 +4227,35 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
         return wrapResult(result, newColumnCount);
     }
 
-    /** Sequential exact matrix-vector multiply packing {@code right[*][0]} when it fits in the L1 pack chunk. */
+    /** Checks the first dot product before allocating the result table or packing a reusable right column. */
     private static ByteMatrix multiplyExactVectorSequential(final byte[][] left, final byte[][] right, final int rowCount, final int innerCount)
             throws ArithmeticException {
-        if (innerCount <= MATRIX_VECTOR_PACK_CHUNK) {
+        final byte first = toByteExact(dotProduct(left[0], right));
+        final byte[][] result = new byte[rowCount][];
+        result[0] = new byte[] { first };
+
+        // Packing only saves repeated row lookups when at least two rows still need the column.
+        if (rowCount > 2 && innerCount <= MATRIX_VECTOR_PACK_CHUNK) {
             final byte[] rhs = new byte[innerCount];
             for (int k = 0; k < innerCount; k++) {
                 rhs[k] = right[k][0];
             }
 
-            long firstSum = 0L;
-            final byte[] row0 = left[0];
-            for (int k = 0; k < innerCount; k++) {
-                firstSum += ((long) row0[k]) * rhs[k];
-            }
-            final byte firstByte = toByteExact(firstSum);
-
-            final byte[][] result = new byte[rowCount][];
-            result[0] = new byte[] { firstByte };
-
             for (int i = 1; i < rowCount; i++) {
                 final byte[] leftRow = left[i];
                 long sum = 0L;
                 for (int k = 0; k < innerCount; k++) {
-                    sum += ((long) leftRow[k]) * rhs[k];
+                    sum += (long) leftRow[k] * rhs[k];
                 }
+
                 result[i] = new byte[] { toByteExact(sum) };
             }
-
-            return wrapResult(result, 1);
-        }
-
-        final byte[][] result = new byte[rowCount][];
-        for (int i = 0; i < rowCount; i++) {
-            final byte[] leftRow = left[i];
-            long sum = 0L;
-            for (int k = 0; k < innerCount; k++) {
-                final long aik = leftRow[k];
-                if (aik != 0L) {
-                    sum += aik * right[k][0];
-                }
+        } else {
+            for (int i = 1; i < rowCount; i++) {
+                result[i] = new byte[] { toByteExact(dotProduct(left[i], right)) };
             }
-            result[i] = new byte[] { toByteExact(sum) };
         }
+
         return wrapResult(result, 1);
     }
 
@@ -4384,6 +4403,10 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
     static void addOrSubtractExactBlock(final byte[][] left, final byte[][] right, final boolean subtract, final byte[][] result, final int columnCount,
             final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex, final AtomicBoolean failed,
             final BooleanSupplier cancelled) throws ArithmeticException {
+        if (fromColumnIndex == toColumnIndex) {
+            return;
+        }
+
         final int cancelChunk = 16384;
 
         if (subtract) {
@@ -4494,37 +4517,41 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * @see #unbox(Matrix)
      */
     public Matrix<Byte> boxed() {
-        // Individual allocations avoid the JVM's multidimensional array overhead on tall matrices.
-        final Byte[][] c = new Byte[rowCount][];
-        for (int i = 0; i < rowCount; i++) {
-            c[i] = new Byte[columnCount];
-        }
+        final Byte[][] result = new Byte[rowCount][];
 
-        if (!isEmpty()) {
-            if (Matrices.shouldRunInParallel(this, elementCount / BOXED_CELLS_PER_WORK_UNIT)) {
-                Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final byte[] aa = a[i];
-                        final Byte[] cc = c[i];
+        if (!isEmpty() && Matrices.shouldRunInParallel(this, elementCount / BOXED_CELLS_PER_WORK_UNIT)) {
+            for (int i = 0; i < rowCount; i++) {
+                result[i] = new Byte[columnCount];
+            }
 
-                        for (int j = fromCol; j < toCol; j++) {
-                            cc[j] = aa[j]; // NOSONAR
-                        }
-                    }
-                });
-            } else {
-                for (int i = 0; i < rowCount; i++) {
-                    final byte[] aa = a[i];
-                    final Byte[] cc = c[i];
+            Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+                for (int i = fromRow; i < toRow; i++) {
+                    final byte[] sourceRow = a[i];
+                    final Byte[] resultRow = result[i];
 
-                    for (int j = 0; j < columnCount; j++) {
-                        cc[j] = aa[j]; // NOSONAR
+                    for (int j = fromCol; j < toCol; j++) {
+                        resultRow[j] = sourceRow[j]; // NOSONAR
                     }
                 }
+            });
+        } else if (columnCount == 1) {
+            for (int i = 0; i < rowCount; i++) {
+                result[i] = new Byte[] { a[i][0] };
+            }
+        } else {
+            for (int i = 0; i < rowCount; i++) {
+                final byte[] sourceRow = a[i];
+                final Byte[] resultRow = new Byte[columnCount];
+
+                for (int j = 0; j < columnCount; j++) {
+                    resultRow[j] = sourceRow[j]; // NOSONAR
+                }
+
+                result[i] = resultRow;
             }
         }
 
-        return Matrix.newResult(c, Byte.class, columnCount);
+        return Matrix.newResult(result, null, columnCount);
     }
 
     /**
@@ -4553,37 +4580,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * @see IntMatrix#from(byte[][])
      */
     public IntMatrix toIntMatrix() {
-        if (rowCount == 0 && columnCount == 0) {
-            return IntMatrix.empty();
-        }
-
-        final int[][] c = IntMatrix.newRows(rowCount, columnCount);
-
-        if (!isEmpty()) {
-            if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final byte[] aa = a[i];
-                        final int[] cc = c[i];
-
-                        for (int j = fromCol; j < toCol; j++) {
-                            cc[j] = aa[j]; // NOSONAR
-                        }
-                    }
-                });
-            } else {
-                for (int i = 0; i < rowCount; i++) {
-                    final byte[] aa = a[i];
-                    final int[] cc = c[i];
-
-                    for (int j = 0; j < columnCount; j++) {
-                        cc[j] = aa[j]; // NOSONAR
-                    }
-                }
-            }
-        }
-
-        return IntMatrix.wrapResult(c, columnCount);
+        return IntMatrix.fromRows(a, columnCount);
     }
 
     /**
@@ -4612,37 +4609,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * @see LongMatrix#from(byte[][])
      */
     public LongMatrix toLongMatrix() {
-        if (rowCount == 0 && columnCount == 0) {
-            return LongMatrix.empty();
-        }
-
-        final long[][] c = LongMatrix.newRows(rowCount, columnCount);
-
-        if (!isEmpty()) {
-            if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                Matrices.forEachBlockInParallel(rowCount, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final byte[] aa = a[i];
-                        final long[] cc = c[i];
-
-                        for (int j = fromCol; j < toCol; j++) {
-                            cc[j] = aa[j]; // NOSONAR
-                        }
-                    }
-                });
-            } else {
-                for (int i = 0; i < rowCount; i++) {
-                    final byte[] aa = a[i];
-                    final long[] cc = c[i];
-
-                    for (int j = 0; j < columnCount; j++) {
-                        cc[j] = aa[j]; // NOSONAR
-                    }
-                }
-            }
-        }
-
-        return LongMatrix.wrapResult(c, columnCount);
+        return LongMatrix.fromRows(a, columnCount);
     }
 
     /**
@@ -4671,37 +4638,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * @see FloatMatrix#from(byte[][])
      */
     public FloatMatrix toFloatMatrix() {
-        if (rowCount == 0 && columnCount == 0) {
-            return FloatMatrix.empty();
-        }
-
-        final float[][] c = FloatMatrix.newRows(rowCount, columnCount);
-
-        if (!isEmpty()) {
-            if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                Matrices.forEachBlockInParallel(rowCount, columnCount, Float.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final byte[] aa = a[i];
-                        final float[] cc = c[i];
-
-                        for (int j = fromCol; j < toCol; j++) {
-                            cc[j] = aa[j]; // NOSONAR
-                        }
-                    }
-                });
-            } else {
-                for (int i = 0; i < rowCount; i++) {
-                    final byte[] aa = a[i];
-                    final float[] cc = c[i];
-
-                    for (int j = 0; j < columnCount; j++) {
-                        cc[j] = aa[j]; // NOSONAR
-                    }
-                }
-            }
-        }
-
-        return FloatMatrix.wrapResult(c, columnCount);
+        return FloatMatrix.fromRows(a, columnCount);
     }
 
     /**
@@ -4729,37 +4666,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * @see #toFloatMatrix()
      */
     public DoubleMatrix toDoubleMatrix() {
-        if (rowCount == 0 && columnCount == 0) {
-            return DoubleMatrix.empty();
-        }
-
-        final double[][] c = DoubleMatrix.newRows(rowCount, columnCount);
-
-        if (!isEmpty()) {
-            if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                Matrices.forEachBlockInParallel(rowCount, columnCount, Double.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final byte[] aa = a[i];
-                        final double[] cc = c[i];
-
-                        for (int j = fromCol; j < toCol; j++) {
-                            cc[j] = aa[j]; // NOSONAR
-                        }
-                    }
-                });
-            } else {
-                for (int i = 0; i < rowCount; i++) {
-                    final byte[] aa = a[i];
-                    final double[] cc = c[i];
-
-                    for (int j = 0; j < columnCount; j++) {
-                        cc[j] = aa[j]; // NOSONAR
-                    }
-                }
-            }
-        }
-
-        return DoubleMatrix.wrapResult(c, columnCount);
+        return DoubleMatrix.fromRows(a, columnCount);
     }
 
     /**
@@ -4836,21 +4743,15 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             return wrapResult(result, cols);
         }
 
-        final byte[] firstLeftRow = rows[0];
-        final byte[] firstRightRow = b[0];
-        final byte firstCell = zipFunction.applyAsByte(firstLeftRow[0], firstRightRow[0]);
-        final byte[][] result = new byte[rowCount][];
-        final byte[] firstResultRow = new byte[cols];
-        firstResultRow[0] = firstCell;
-        for (int j = 1; j < cols; j++) {
-            firstResultRow[j] = zipFunction.applyAsByte(firstLeftRow[j], firstRightRow[j]);
-        }
-        result[0] = firstResultRow;
-
-        for (int i = 1; i < rowCount; i++) {
+        byte[][] result = null;
+        for (int i = 0; i < rowCount; i++) {
             final byte[] row = rows[i];
             final byte[] otherRow = b[i];
             final byte first = zipFunction.applyAsByte(row[0], otherRow[0]);
+            if (result == null) {
+                result = new byte[rowCount][];
+            }
+
             final byte[] resultRow = new byte[cols];
             resultRow[0] = first;
 
@@ -4943,23 +4844,16 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             return wrapResult(result, cols);
         }
 
-        final byte[] firstLeftRow = rows[0];
-        final byte[] firstRightRow = b[0];
-        final byte[] firstThirdRow = c[0];
-        final byte firstCell = zipFunction.applyAsByte(firstLeftRow[0], firstRightRow[0], firstThirdRow[0]);
-        final byte[][] result = new byte[rowCount][];
-        final byte[] firstResultRow = new byte[cols];
-        firstResultRow[0] = firstCell;
-        for (int j = 1; j < cols; j++) {
-            firstResultRow[j] = zipFunction.applyAsByte(firstLeftRow[j], firstRightRow[j], firstThirdRow[j]);
-        }
-        result[0] = firstResultRow;
-
-        for (int i = 1; i < rowCount; i++) {
+        byte[][] result = null;
+        for (int i = 0; i < rowCount; i++) {
             final byte[] row = rows[i];
             final byte[] otherRow = b[i];
             final byte[] thirdRow = c[i];
             final byte first = zipFunction.applyAsByte(row[0], otherRow[0], thirdRow[0]);
+            if (result == null) {
+                result = new byte[rowCount][];
+            }
+
             final byte[] resultRow = new byte[cols];
             resultRow[0] = first;
 

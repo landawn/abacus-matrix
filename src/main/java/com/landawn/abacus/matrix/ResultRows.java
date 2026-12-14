@@ -34,6 +34,13 @@ final class ResultRows {
         return type == Object.class ? (T[][]) new Object[rowCount][] : (T[][]) java.lang.reflect.Array.newInstance(type.arrayType(), rowCount);
     }
 
+    /** Reject an incompatible value before allocating a potentially large result array. */
+    static void checkElementType(final Class<?> type, final Object value) {
+        if (value != null && !type.isInstance(value)) {
+            throw new ArrayStoreException(value.getClass().getName());
+        }
+    }
+
     /** Avoid creating a capturing row factory for reference rows on both full-width and split-row paths. */
     static <T> T[] acquire(final T[][] result, final int rowIndex, final int columnCount, final int fromColumnIndex, final int toColumnIndex,
             final Class<T> type) {
@@ -44,37 +51,9 @@ final class ResultRows {
      * Returns the destination reference row for one column band, or {@code null} if another worker
      * has already failed, without allocating a capturing {@link IntFunction} lambda.
      */
-    @SuppressWarnings("unchecked")
     static <T> T[] acquire(final T[][] result, final int rowIndex, final int columnCount, final int fromColumnIndex, final int toColumnIndex,
             final AtomicBoolean failed, final Class<T> type) {
-        if (failed != null && failed.get()) {
-            return null;
-        }
-
-        if (fromColumnIndex == 0 && toColumnIndex == columnCount) {
-            final T[] row = Matrix.newIndependentRow(type, columnCount);
-            result[rowIndex] = row;
-            return row;
-        }
-
-        final Object existing = ROWS.getAcquire((Object[]) result, rowIndex);
-        if (existing != null) {
-            return (T[]) existing;
-        }
-
-        synchronized (result) {
-            if (failed != null && failed.get()) {
-                return null;
-            }
-
-            T[] row = result[rowIndex];
-            if (row == null) {
-                row = Matrix.newIndependentRow(type, columnCount);
-                ROWS.setRelease((Object[]) result, rowIndex, (Object) row);
-            }
-
-            return row;
-        }
+        return acquire(result, rowIndex, columnCount, fromColumnIndex, toColumnIndex, failed, type, Matrix::newIndependentRow);
     }
 
     static <R> R acquire(final R[] result, final int rowIndex, final int columnCount, final int fromColumnIndex, final int toColumnIndex,
@@ -96,15 +75,27 @@ final class ResultRows {
      * @param newRow constructor for a zero-filled row
      * @return the row shared by all bands at this index, or {@code null} on cancellation
      */
-    @SuppressWarnings("unchecked")
     static <R> R acquire(final R[] result, final int rowIndex, final int columnCount, final int fromColumnIndex, final int toColumnIndex,
             final AtomicBoolean failed, final IntFunction<R> newRow) {
+        return acquire(result, rowIndex, columnCount, fromColumnIndex, toColumnIndex, failed, newRow, IntFunction::apply);
+    }
+
+    // Pass the factory or element type as a separate argument. The method references above
+    // can then be shared by all calls without capturing a type token for every row.
+    @FunctionalInterface
+    private interface RowAllocator<F, R> {
+        R allocate(F factory, int columnCount);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <F, R> R acquire(final R[] result, final int rowIndex, final int columnCount, final int fromColumnIndex, final int toColumnIndex,
+            final AtomicBoolean failed, final F factory, final RowAllocator<F, R> allocator) {
         if (failed != null && failed.get()) {
             return null;
         }
 
         if (fromColumnIndex == 0 && toColumnIndex == columnCount) {
-            final R row = newRow.apply(columnCount);
+            final R row = allocator.allocate(factory, columnCount);
             result[rowIndex] = row;
             return row;
         }
@@ -123,7 +114,7 @@ final class ResultRows {
 
             R row = result[rowIndex];
             if (row == null) {
-                row = newRow.apply(columnCount);
+                row = allocator.allocate(factory, columnCount);
                 ROWS.setRelease(result, rowIndex, row);
             }
 
