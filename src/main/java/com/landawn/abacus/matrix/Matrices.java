@@ -3021,7 +3021,19 @@ public final class Matrices {
         forEachZipBlock(first, elementBytes, cellCost, parallel ? MATRIX_MULTIPLY_TARGET_TASK_COUNT : 1, action);
     }
 
-    private static <E extends Exception> void forEachArrayZipBlock(final AbstractMatrix<?, ?, ?, ?, ?> first, final int elementBytes, final int inputs,
+    /**
+     * Limits concurrent zip tasks by the size of their callback arrays. A single task can
+     * still run when one array exceeds the budget.
+     *
+     * @param <E> exception type thrown by the action
+     * @param first first input matrix, which supplies the nonempty shape and input element type
+     * @param elementBytes estimated bytes per output cell for splitting column bands
+     * @param inputs number of input matrices, also the length of the callback array
+     * @param parallel whether the caller requested parallel execution
+     * @param action operation to perform on each block
+     * @throws E if the action fails
+     */
+    static <E extends Exception> void forEachArrayZipBlock(final AbstractMatrix<?, ?, ?, ?, ?> first, final int elementBytes, final int inputs,
             final boolean parallel, final ZipBlockAction<E> action) throws E {
         // A large input count increases both the work estimate and the space each task needs.
         // Budget by input width, even for a narrower output. Allow for uncompressed object references.
@@ -3515,8 +3527,9 @@ public final class Matrices {
      * {@link #zipToInt(Collection, Throwables.ByteNFunction, boolean)} with
      * {@code shareIntermediateArray = false}.</p>
      *
-     * <p>All matrices in the collection must have identical dimensions. Execution is automatically
-     * parallelized according to the current thread's {@link ParallelMode} ({@link #getParallelMode()}).
+     * <p>All matrices in the collection must have identical dimensions. Execution follows the current
+     * thread's {@link #getParallelMode() parallel mode}. The size of the callback array limits the
+     * task count and can reduce it to one even under {@link ParallelMode#FORCE_ON}.
      * For empty matrices ({@code rowCount == 0} or {@code columnCount == 0}), {@code zipFunction} is
      * never invoked; for a single non-empty matrix, {@code zipFunction} is invoked at each cell with
      * a one-element array.</p>
@@ -3576,8 +3589,9 @@ public final class Matrices {
      * store references to the array, as it will be mutated for subsequent positions. Only use this
      * optimization if the function immediately processes and discards the array.</p>
      *
-     * <p>All matrices in the collection must have identical dimensions. Execution is automatically
-     * parallelized according to the current thread's {@link ParallelMode} ({@link #getParallelMode()}).
+     * <p>All matrices in the collection must have identical dimensions. Execution follows the current
+     * thread's {@link #getParallelMode() parallel mode}. The size of the callback array limits the
+     * task count and can reduce it to one even under {@link ParallelMode#FORCE_ON}.
      * For empty matrices ({@code rowCount == 0} or {@code columnCount == 0}), {@code zipFunction} is
      * never invoked; for a single non-empty matrix, {@code zipFunction} is invoked at each cell with
      * a one-element array.</p>
@@ -3718,8 +3732,9 @@ public final class Matrices {
      * {@link #zipToObj(Collection, Throwables.ByteNFunction, boolean, Class)} with
      * {@code shareIntermediateArray = false}.</p>
      *
-     * <p>All matrices in the collection must have identical dimensions. Execution is automatically
-     * parallelized according to the current thread's {@link ParallelMode} ({@link #getParallelMode()}).
+     * <p>All matrices in the collection must have identical dimensions. Execution follows the current
+     * thread's {@link #getParallelMode() parallel mode}. The size of the callback array limits the
+     * task count and can reduce it to one even under {@link ParallelMode#FORCE_ON}.
      * For empty matrices ({@code rowCount == 0} or {@code columnCount == 0}), {@code zipFunction} is
      * never invoked; for a single non-empty matrix, {@code zipFunction} is invoked at each cell with
      * a one-element array.</p>
@@ -3785,8 +3800,9 @@ public final class Matrices {
      * store references to the array, as it will be mutated for subsequent positions. Only use this
      * optimization if the function immediately processes and discards the array.</p>
      *
-     * <p>All matrices in the collection must have identical dimensions. Execution is automatically
-     * parallelized according to the current thread's {@link ParallelMode} ({@link #getParallelMode()}).
+     * <p>All matrices in the collection must have identical dimensions. Execution follows the current
+     * thread's {@link #getParallelMode() parallel mode}. The size of the callback array limits the
+     * task count and can reduce it to one even under {@link ParallelMode#FORCE_ON}.
      * For empty matrices ({@code rowCount == 0} or {@code columnCount == 0}), {@code zipFunction} is
      * never invoked; for a single non-empty matrix, {@code zipFunction} is invoked at each cell with
      * a one-element array.</p>
@@ -4356,8 +4372,9 @@ public final class Matrices {
      * {@link #zipToLong(Collection, Throwables.IntNFunction, boolean)} with
      * {@code shareIntermediateArray = false}.</p>
      *
-     * <p>All matrices in the collection must have identical dimensions. Execution is automatically
-     * parallelized according to the current thread's {@link ParallelMode} ({@link #getParallelMode()}).
+     * <p>All matrices in the collection must have identical dimensions. Execution follows the current
+     * thread's {@link #getParallelMode() parallel mode}. The size of the callback array limits the
+     * task count and can reduce it to one even under {@link ParallelMode#FORCE_ON}.
      * For empty matrices ({@code rowCount == 0} or {@code columnCount == 0}), {@code zipFunction} is
      * never invoked; for a single non-empty matrix, {@code zipFunction} is invoked at each cell with
      * a one-element array.</p>
@@ -4417,8 +4434,9 @@ public final class Matrices {
      * store references to the array, as it will be mutated for subsequent positions. Only use this
      * optimization if the function immediately processes and discards the array.</p>
      *
-     * <p>All matrices in the collection must have identical dimensions. Execution is automatically
-     * parallelized according to the current thread's {@link ParallelMode} ({@link #getParallelMode()}).
+     * <p>All matrices in the collection must have identical dimensions. Execution follows the current
+     * thread's {@link #getParallelMode() parallel mode}. The size of the callback array limits the
+     * task count and can reduce it to one even under {@link ParallelMode#FORCE_ON}.
      * For empty matrices ({@code rowCount == 0} or {@code columnCount == 0}), {@code zipFunction} is
      * never invoked; for a single non-empty matrix, {@code zipFunction} is invoked at each cell with
      * a one-element array.</p>
@@ -4742,8 +4760,9 @@ public final class Matrices {
      * This is a convenience method that calls {@link #zipToDouble(Collection, Throwables.IntNFunction, boolean)}
      * with {@code shareIntermediateArray = false}.</p>
      *
-     * <p>All matrices in the collection must have identical dimensions. Execution is automatically
-     * parallelized according to the current thread's {@link ParallelMode} ({@link #getParallelMode()}).
+     * <p>All matrices in the collection must have identical dimensions. Execution follows the current
+     * thread's {@link #getParallelMode() parallel mode}. The size of the callback array limits the
+     * task count and can reduce it to one even under {@link ParallelMode#FORCE_ON}.
      * For empty matrices ({@code rowCount == 0} or {@code columnCount == 0}), {@code zipFunction} is
      * never invoked; for a single non-empty matrix, {@code zipFunction} is invoked at each cell with
      * a one-element array.</p>
@@ -4801,8 +4820,9 @@ public final class Matrices {
      * store references to the array, as it will be mutated for subsequent positions. Only use this
      * optimization if the function immediately processes and discards the array.</p>
      *
-     * <p>All matrices in the collection must have identical dimensions. Execution is automatically
-     * parallelized according to the current thread's {@link ParallelMode} ({@link #getParallelMode()}).
+     * <p>All matrices in the collection must have identical dimensions. Execution follows the current
+     * thread's {@link #getParallelMode() parallel mode}. The size of the callback array limits the
+     * task count and can reduce it to one even under {@link ParallelMode#FORCE_ON}.
      * For empty matrices ({@code rowCount == 0} or {@code columnCount == 0}), {@code zipFunction} is
      * never invoked; for a single non-empty matrix, {@code zipFunction} is invoked at each cell with
      * a one-element array.</p>
@@ -4941,8 +4961,9 @@ public final class Matrices {
      * {@link #zipToObj(Collection, Throwables.IntNFunction, boolean, Class)} with
      * {@code shareIntermediateArray = false}.</p>
      *
-     * <p>All matrices in the collection must have identical dimensions. Execution is automatically
-     * parallelized according to the current thread's {@link ParallelMode} ({@link #getParallelMode()}).
+     * <p>All matrices in the collection must have identical dimensions. Execution follows the current
+     * thread's {@link #getParallelMode() parallel mode}. The size of the callback array limits the
+     * task count and can reduce it to one even under {@link ParallelMode#FORCE_ON}.
      * For empty matrices ({@code rowCount == 0} or {@code columnCount == 0}), {@code zipFunction} is
      * never invoked; for a single non-empty matrix, {@code zipFunction} is invoked at each cell with
      * a one-element array.</p>
@@ -5006,8 +5027,9 @@ public final class Matrices {
      * store references to the array, as it will be mutated for subsequent positions. Only use this
      * optimization if the function immediately processes and discards the array.</p>
      *
-     * <p>All matrices in the collection must have identical dimensions. Execution is automatically
-     * parallelized according to the current thread's {@link ParallelMode} ({@link #getParallelMode()}).
+     * <p>All matrices in the collection must have identical dimensions. Execution follows the current
+     * thread's {@link #getParallelMode() parallel mode}. The size of the callback array limits the
+     * task count and can reduce it to one even under {@link ParallelMode#FORCE_ON}.
      * For empty matrices ({@code rowCount == 0} or {@code columnCount == 0}), {@code zipFunction} is
      * never invoked; for a single non-empty matrix, {@code zipFunction} is invoked at each cell with
      * a one-element array.</p>
@@ -5576,8 +5598,9 @@ public final class Matrices {
      * This is a convenience method that calls {@link #zipToDouble(Collection, Throwables.LongNFunction, boolean)}
      * with {@code shareIntermediateArray = false}.</p>
      *
-     * <p>All matrices in the collection must have identical dimensions. Execution is automatically
-     * parallelized according to the current thread's {@link ParallelMode} ({@link #getParallelMode()}).
+     * <p>All matrices in the collection must have identical dimensions. Execution follows the current
+     * thread's {@link #getParallelMode() parallel mode}. The size of the callback array limits the
+     * task count and can reduce it to one even under {@link ParallelMode#FORCE_ON}.
      * For empty matrices ({@code rowCount == 0} or {@code columnCount == 0}), {@code zipFunction} is
      * never invoked; for a single non-empty matrix, {@code zipFunction} is invoked at each cell with
      * a one-element array.</p>
@@ -5635,8 +5658,9 @@ public final class Matrices {
      * store references to the array, as it will be mutated for subsequent positions. Only use this
      * optimization if the function immediately processes and discards the array.</p>
      *
-     * <p>All matrices in the collection must have identical dimensions. Execution is automatically
-     * parallelized according to the current thread's {@link ParallelMode} ({@link #getParallelMode()}).
+     * <p>All matrices in the collection must have identical dimensions. Execution follows the current
+     * thread's {@link #getParallelMode() parallel mode}. The size of the callback array limits the
+     * task count and can reduce it to one even under {@link ParallelMode#FORCE_ON}.
      * For empty matrices ({@code rowCount == 0} or {@code columnCount == 0}), {@code zipFunction} is
      * never invoked; for a single non-empty matrix, {@code zipFunction} is invoked at each cell with
      * a one-element array.</p>
@@ -5770,8 +5794,9 @@ public final class Matrices {
      * This is a convenience method that calls {@link #zipToObj(Collection, Throwables.LongNFunction, boolean, Class)}
      * with {@code shareIntermediateArray = false}.</p>
      *
-     * <p>All matrices in the collection must have identical dimensions. Execution is automatically
-     * parallelized according to the current thread's {@link ParallelMode} ({@link #getParallelMode()}).
+     * <p>All matrices in the collection must have identical dimensions. Execution follows the current
+     * thread's {@link #getParallelMode() parallel mode}. The size of the callback array limits the
+     * task count and can reduce it to one even under {@link ParallelMode#FORCE_ON}.
      * For empty matrices ({@code rowCount == 0} or {@code columnCount == 0}), {@code zipFunction} is
      * never invoked; for a single non-empty matrix, {@code zipFunction} is invoked at each cell with
      * a one-element array.</p>
@@ -5838,8 +5863,9 @@ public final class Matrices {
      * store references to the array, as it will be mutated for subsequent positions. Only use this
      * optimization if the function immediately processes and discards the array.</p>
      *
-     * <p>All matrices in the collection must have identical dimensions. Execution is automatically
-     * parallelized according to the current thread's {@link ParallelMode} ({@link #getParallelMode()}).
+     * <p>All matrices in the collection must have identical dimensions. Execution follows the current
+     * thread's {@link #getParallelMode() parallel mode}. The size of the callback array limits the
+     * task count and can reduce it to one even under {@link ParallelMode#FORCE_ON}.
      * For empty matrices ({@code rowCount == 0} or {@code columnCount == 0}), {@code zipFunction} is
      * never invoked; for a single non-empty matrix, {@code zipFunction} is invoked at each cell with
      * a one-element array.</p>
@@ -6222,8 +6248,9 @@ public final class Matrices {
      * This is a convenience method that calls {@link #zipToObj(Collection, Throwables.DoubleNFunction, boolean, Class)}
      * with {@code shareIntermediateArray = false}.</p>
      *
-     * <p>All matrices in the collection must have identical dimensions. Execution is automatically
-     * parallelized according to the current thread's {@link ParallelMode} ({@link #getParallelMode()}).
+     * <p>All matrices in the collection must have identical dimensions. Execution follows the current
+     * thread's {@link #getParallelMode() parallel mode}. The size of the callback array limits the
+     * task count and can reduce it to one even under {@link ParallelMode#FORCE_ON}.
      * For empty matrices ({@code rowCount == 0} or {@code columnCount == 0}), {@code zipFunction} is
      * never invoked; for a single non-empty matrix, {@code zipFunction} is invoked at each cell with
      * a one-element array.</p>
@@ -6287,8 +6314,9 @@ public final class Matrices {
      * store references to the array, as it will be mutated for subsequent positions. Only use this
      * optimization if the function immediately processes and discards the array.</p>
      *
-     * <p>All matrices in the collection must have identical dimensions. Execution is automatically
-     * parallelized according to the current thread's {@link ParallelMode} ({@link #getParallelMode()}).
+     * <p>All matrices in the collection must have identical dimensions. Execution follows the current
+     * thread's {@link #getParallelMode() parallel mode}. The size of the callback array limits the
+     * task count and can reduce it to one even under {@link ParallelMode#FORCE_ON}.
      * For empty matrices ({@code rowCount == 0} or {@code columnCount == 0}), {@code zipFunction} is
      * never invoked; for a single non-empty matrix, {@code zipFunction} is invoked at each cell with
      * a one-element array.</p>
@@ -6895,8 +6923,9 @@ public final class Matrices {
      * {@link #zip(Collection, Throwables.Function, boolean, Class)} with
      * {@code shareIntermediateArray = false}.</p>
      *
-     * <p>All matrices in the collection must have identical dimensions. Execution is automatically
-     * parallelized according to the current thread's {@link ParallelMode} ({@link #getParallelMode()}).
+     * <p>All matrices in the collection must have identical dimensions. Execution follows the current
+     * thread's {@link #getParallelMode() parallel mode}. The size of the callback array limits the
+     * task count and can reduce it to one even under {@link ParallelMode#FORCE_ON}.
      * For empty matrices ({@code rowCount == 0} or {@code columnCount == 0}), {@code zipFunction} is
      * never invoked; for a single non-empty matrix, {@code zipFunction} is invoked at each cell with
      * a one-element array.</p>
@@ -6959,10 +6988,11 @@ public final class Matrices {
      *
      * <p>All matrices in {@code coll} must have identical dimensions. At each cell position {@code (i, j)},
      * {@code zipFunction} receives a newly allocated array of exact runtime component type {@code inputElementType}
-     * (after primitive scalar normalization) populated in collection iteration order. Execution is automatically
-     * parallelized according to the current thread's {@link ParallelMode} ({@link #getParallelMode()}). For empty-shape
-     * matrices ({@code rowCount == 0} or {@code columnCount == 0}), {@code zipFunction} is never invoked; for a
-     * single non-empty matrix, {@code zipFunction} is invoked at each cell with a one-element array.</p>
+     * (after primitive scalar normalization) populated in collection iteration order. Execution follows the current
+     * thread's {@link #getParallelMode() parallel mode}. The size of the callback array limits the
+     * task count and can reduce it to one even under {@link ParallelMode#FORCE_ON}.
+     * Empty matrices ({@code rowCount == 0} or {@code columnCount == 0}) yield no calls to {@code zipFunction}.
+     * For a single non-empty matrix, each call receives a one-element array.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7027,8 +7057,9 @@ public final class Matrices {
      * array as read-only: writing an element of an incompatible type into it would throw an
      * {@code ArrayStoreException}.</p>
      *
-     * <p>All matrices in the collection must have identical dimensions. Execution is automatically
-     * parallelized according to the current thread's {@link ParallelMode} ({@link #getParallelMode()}).
+     * <p>All matrices in the collection must have identical dimensions. Execution follows the current
+     * thread's {@link #getParallelMode() parallel mode}. The size of the callback array limits the
+     * task count and can reduce it to one even under {@link ParallelMode#FORCE_ON}.
      * For empty matrices ({@code rowCount == 0} or {@code columnCount == 0}), {@code zipFunction} is
      * never invoked; for a single non-empty matrix, {@code zipFunction} is invoked at each cell with
      * a one-element array.</p>
@@ -7096,10 +7127,11 @@ public final class Matrices {
      * <p>All matrices in {@code coll} must have identical dimensions. At each cell position {@code (i, j)},
      * {@code zipFunction} receives an array of exact runtime component type {@code inputElementType}
      * (after primitive scalar normalization) populated in collection iteration order:
-     * {@code [m1[i][j], m2[i][j], m3[i][j], ...]}. Execution is automatically parallelized according to
-     * the current thread's {@link ParallelMode} ({@link #getParallelMode()}). For empty-shape matrices
-     * ({@code rowCount == 0} or {@code columnCount == 0}), {@code zipFunction} is never invoked; for a
-     * single non-empty matrix, {@code zipFunction} is invoked at each cell with a one-element array.</p>
+     * {@code [m1[i][j], m2[i][j], m3[i][j], ...]}. Execution follows the current
+     * thread's {@link #getParallelMode() parallel mode}. The size of the callback array limits the
+     * task count and can reduce it to one even under {@link ParallelMode#FORCE_ON}.
+     * Empty matrices ({@code rowCount == 0} or {@code columnCount == 0}) yield no calls to {@code zipFunction}.
+     * For a single non-empty matrix, each call receives a one-element array.</p>
      *
      * <p>The {@code shareIntermediateArray} parameter controls memory optimization:</p>
      * <ul>

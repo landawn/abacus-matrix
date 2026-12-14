@@ -34,8 +34,8 @@ class FloatingPointVectorProductTest extends MatrixTestSupport {
         Matrices.setParallelMode(mode);
         final Random random = new Random(8119);
         // Exercise partial groups, long direct reads, and both sides of the double and float packing limits.
-        final int[][] shapes = { { 1, 2049 }, { 2, 16 }, { 3, 8193 }, { 4, 2048 }, { 4, 8193 }, { 4, 65537 }, { 5, 2049 },
-                { 6, 4096 }, { 6, 4097 }, { 7, 8193 }, { 9, 4097 }, { 11, 8193 }, { 31, 2048 }, { 32, 2048 }, { 33, 1 },
+        final int[][] shapes = { { 1, 2049 }, { 2, 16 }, { 3, 8193 }, { 4, 2048 }, { 4, 8193 }, { 4, 65537 }, { 5, 2049 }, { 6, 4096 }, { 6, 4097 },
+                { 7, 8193 }, { 9, 4097 }, { 11, 8193 }, { 31, 2048 }, { 32, 2048 }, { 33, 1 },
                 // Many groups reuse a scattered right column, even when the whole column fits in one chunk.
                 { 128, 2047 }, { 129, 2048 }, { 130, 2049 }, { 128, 4095 }, { 129, 4096 }, { 130, 4097 } };
 

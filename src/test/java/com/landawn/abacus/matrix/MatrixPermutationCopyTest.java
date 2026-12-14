@@ -2,6 +2,7 @@ package com.landawn.abacus.matrix;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -13,6 +14,7 @@ import java.util.Random;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class MatrixPermutationCopyTest extends MatrixTestSupport {
     @Test
@@ -89,6 +91,79 @@ class MatrixPermutationCopyTest extends MatrixTestSupport {
 
         matrix.copyFrom(0, 1, source);
         assertEquals(expected, matrix);
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "2, 3", "3, 2", "17, 18", "17, 64", "18, 17" })
+    void changedPermutationCountsFallBackBeforeWriting(final int counted, final int actual) {
+        // Supply the first pass's count directly to avoid racing another thread. At 64 rows
+        // the compact path handles up to 16 moves, and 17 moves size a 32-slot index.
+        final IntMatrix matrix = IntMatrix.range(0, 66 * 17).reshape(66, 17);
+        final IntMatrix before = matrix.copy();
+        final int[][] source = Arrays.copyOfRange(matrix.unsafeBackingArray(), 2, 66);
+        Collections.rotate(Arrays.asList(source).subList(0, actual), 1);
+
+        assertFalse(matrix.copyMovedRows(source, 2, 1, source.length, 0, counted));
+        assertEquals(before, matrix);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 3, 32 })
+    void duplicateReplacingAMovedRowRejectsThePermutationBeforeWriting(final int moved) {
+        final IntMatrix matrix = IntMatrix.range(0, 32 * 17).reshape(32, 17);
+        final IntMatrix before = matrix.copy();
+        final int[][] source = matrix.unsafeBackingArray();
+        Collections.rotate(Arrays.asList(source).subList(0, moved), 1);
+        source[moved - 1] = source[1]; // The count is unchanged, but row zero now appears twice.
+
+        assertFalse(matrix.copyMovedRows(source, 0, 1, source.length, 0, moved));
+        assertEquals(before, matrix);
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "2, 63", "63, 2" })
+    void orderedCopyRecountsChangedReadsOnAStableRowTable(final int counted, final int actual) {
+        final IntMatrix matrix = IntMatrix.range(0, 66 * 17).reshape(66, 17);
+        final int[][] source = Arrays.copyOfRange(matrix.unsafeBackingArray(), 2, 66);
+        // After the first write, only the suffix reads different backing rows.
+        source[0] = matrix.rowView(65);
+        for (int i = source.length - actual; i < source.length; i++) {
+            source[i] = matrix.rowView(2 + i - 1);
+        }
+        final IntMatrix expected = matrix.copy();
+        expected.copyFrom(2, 1, source);
+
+        final int[][] prepared = matrix.snapshotRowReads(source, 2, 1, 0, source.length - 1, counted, null);
+        Arrays.fill(source, null);
+        matrix.copyRowsForward(prepared, 2, 1, source.length, 16);
+        assertEquals(expected, matrix);
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void recountKeepsSavedReferencesWhenTheSourceIsADestinationRow() {
+        final Object[][] rows = new Object[20][20];
+        final Object[][] source = rows.clone();
+        rows[0] = source;
+        final Object[] first = { 1 };
+        final Object[] second = { 2 };
+        rows[1][0] = first;
+        rows[2][0] = second;
+        source[0] = rows[1];
+        source[1] = rows[2];
+        source[19] = rows[1];
+        final Matrix<Object> matrix = new Matrix<>(rows);
+
+        // Overwriting row zero destroys the source table. Simulate a replacement after
+        // its references and two possible reads were recorded, before building the index.
+        final Object[][] saved = source.clone();
+        source[2] = rows[3];
+        final Object[][] prepared = matrix.snapshotRowReads(source, 0, 0, 0, 19, 2, saved);
+        matrix.copyRowsForward(prepared, 0, 0, 20, 20);
+        assertSame(first, matrix.get(0, 0));
+        assertSame(second, matrix.get(1, 0));
+        assertSame(second, matrix.get(2, 0));
+        assertSame(first, matrix.get(19, 0));
     }
 
     @Test

@@ -618,10 +618,21 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                 moved++;
             }
         }
-        if (balance != 0) {
-            return false;
-        }
+        return balance == 0 && copyMovedRows(source, start, column, rows, first, moved);
+    }
 
+    /**
+     * Tries the permutation using the first changed position and moved-row count from the scan.
+     *
+     * @param source source rows, which can include this matrix's backing rows
+     * @param start first destination row
+     * @param column first destination column
+     * @param rows number of rows to copy
+     * @param first first source position that differed from its destination
+     * @param moved number of positions that differed during the scan
+     * @return {@code true} if the copy completed, or {@code false} with no writes if an ordered copy is needed
+     */
+    final boolean copyMovedRows(final A[] source, final int start, final int column, final int rows, final int first, final int moved) {
         // Only moved rows participate in cycles, even when a column offset also shifts
         // every fixed row. An index for all rows can exhaust the heap for a single swap.
         if (moved <= rows / 4) {
@@ -645,6 +656,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             if (column != 0) {
                 // The cycles may have overwritten the caller's outer source array. Walk
                 // the saved destinations in order to shift only the remaining rows.
+                final int columns = columnCount - column;
                 int next = 0;
                 for (int i = start; i < start + rows; i++) {
                     if (next < moved && a[i] == to[next]) {
@@ -665,10 +677,19 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
         // table size when a partial permutation falls just above the compact-copy threshold.
         final RowIdentityIndex positions = rows <= SMALL_ROW_IDENTITY_SCAN_LIMIT ? null : new RowIdentityIndex(source, moved);
         if (positions != null) {
+            // The caller can replace rows between the count and this pass. Reject a stale
+            // count before exceeding the index capacity or writing any destination row.
+            int count = 0;
             for (int i = 0; i < rows; i++) {
-                if (source[i] != target[start + i] && positions.add(i) >= 0) {
-                    return false;
+                if (source[i] != target[start + i]) {
+                    if (count == moved || positions.add(i) >= 0) {
+                        return false;
+                    }
+                    count++;
                 }
+            }
+            if (count != moved) {
+                return false;
             }
         }
 
@@ -838,6 +859,26 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             return snapshot == null ? source : snapshot;
         }
 
+        return snapshotRowReads(source, destRowIndex, destColumnIndex, firstWrite, lastCandidate, candidates, snapshot);
+    }
+
+    /**
+     * Saves the prefixes at risk between the first write and the last possible aliased read.
+     *
+     * @param source source rows for the ordered copy
+     * @param destRowIndex first destination row
+     * @param destColumnIndex first destination column
+     * @param firstWrite first source position that could change a destination row
+     * @param lastCandidate last source position that could read an overwritten row
+     * @param candidates number of such positions after the first write, including repeated reads
+     * @param outerSnapshot saved references if the source itself is a destination row, otherwise {@code null}
+     * @return the source or a snapshot that protects unread values during a forward copy
+     */
+    final A[] snapshotRowReads(final A[] source, final int destRowIndex, final int destColumnIndex, final int firstWrite, final int lastCandidate,
+            final int candidates, final A[] outerSnapshot) {
+        final int copiedRows = Math.min(rowCount - destRowIndex, source.length);
+        final int copiedColumns = columnCount - destColumnIndex;
+
         // A short source row can overwrite a live row, but cannot itself be one. Index only
         // possible reads, so even a long run of short writes before a late alias costs no space.
         // Reverse insertion leaves the last use of each source row in the identity table.
@@ -846,14 +887,27 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
         boolean repeatedReads = reads == null && candidates > 1;
 
         if (reads != null) {
+            int count = 0;
             for (int i = lastCandidate; i >= scanStart; i--) {
                 final A row = source[i];
-                if (row != a[destRowIndex + i] && length(row) == columnCount && reads.add(i) >= 0) {
-                    repeatedReads = true;
+                if (row != a[destRowIndex + i] && length(row) == columnCount) {
+                    if (++count > candidates) {
+                        break;
+                    }
+                    if (reads.add(i) >= 0) {
+                        repeatedReads = true;
+                    }
                 }
+            }
+            if (count != candidates) {
+                // A changed source invalidates the read index. Recount once on a private
+                // row table so the retry cannot outgrow its index, even if replacements continue.
+                final A[] stable = outerSnapshot == null ? java.util.Arrays.copyOf(source, copiedRows) : outerSnapshot;
+                return snapshotRowsIfBackingRows(stable, destRowIndex, destColumnIndex);
             }
         }
 
+        A[] snapshot = outerSnapshot;
         for (int i = firstWrite; i < lastCandidate; i++) {
             final A row = source[i];
             final int destination = destRowIndex + i;
@@ -4249,8 +4303,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
 
             final int mask = table.length - 1;
 
-            // copyFrom sizes the index in a separate pass over caller-owned rows. If those
-            // rows change concurrently, a full table must still terminate a failed probe.
+            // A failed probe must terminate even if a caller underestimated the number of entries.
             final int start = slotOf(row);
             int slot = start;
 

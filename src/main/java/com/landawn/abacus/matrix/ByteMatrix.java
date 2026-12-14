@@ -3750,7 +3750,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
     }
 
     // With only one output cell, packing the right column cannot benefit another row.
-    // Even the longest Java row has fewer than 2^31 terms of magnitude at most 2^30, so the sum fits in long.
+    // Each byte product has magnitude at most 2^14. Fewer than 2^31 terms keep the sum below 2^45 in magnitude.
     private static long dotProduct(final byte[] leftRow, final byte[][] rightRows) {
         long sum = 0L;
         for (int k = 0; k < leftRow.length;) {
@@ -3765,8 +3765,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             // full groups for gaps and leave any partial group to the sparse loop.
             final int limit = leftRow.length - (leftRow.length - k) % Matrices.DOT_PRODUCT_GROUP_SIZE;
             int end = k;
-            dense:
-            while (end < limit && leftRow[end] != 0) {
+            dense: while (end < limit && leftRow[end] != 0) {
                 final int next = Matrices.nextChunkEnd(end, limit, Matrices.DENSE_DOT_PRODUCT_CHUNK);
                 if (leftRow[(end + next) >>> 1] == 0 || leftRow[next - 1] == 0) {
                     break;
@@ -3774,8 +3773,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                 // A nonzero first sample is enough for this group. Otherwise, check five
                 // more positions, both even and odd, before switching to per-term zero checks.
                 for (int i = end; i < next; i += Matrices.DOT_PRODUCT_GROUP_SIZE) {
-                    if (leftRow[i + 2] == 0
-                            && (leftRow[i + 7] | leftRow[i + 12] | leftRow[i + 17] | leftRow[i + 22] | leftRow[i + 27]) == 0) {
+                    if (leftRow[i + 2] == 0 && (leftRow[i + 7] | leftRow[i + 12] | leftRow[i + 17] | leftRow[i + 22] | leftRow[i + 27]) == 0) {
                         break dense;
                     }
                 }
@@ -4363,6 +4361,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * Computes rows {@code [fromRowIndex, toRowIndex)} and columns {@code [fromColumnIndex, toColumnIndex)}
      * of {@link #addExact(ByteMatrix)} or {@link #subtractExact(ByteMatrix)}. Each row belongs to a single
      * block or is shared by disjoint bands. The operation is selected outside the inner loop.
+     * An empty column range reads no cells and allocates no result rows.
      *
      * @param left the left-hand rows
      * @param right the right-hand rows
@@ -4386,6 +4385,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * Computes rows {@code [fromRowIndex, toRowIndex)} and columns {@code [fromColumnIndex, toColumnIndex)}
      * of {@link #addExact(ByteMatrix)} or {@link #subtractExact(ByteMatrix)}, polling {@code cancelled}
      * before each row and between chunks.
+     * An empty column range reads no cells and allocates no result rows.
      *
      * @param left the left-hand rows
      * @param right the right-hand rows
@@ -4403,6 +4403,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
     static void addOrSubtractExactBlock(final byte[][] left, final byte[][] right, final boolean subtract, final byte[][] result, final int columnCount,
             final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex, final AtomicBoolean failed,
             final BooleanSupplier cancelled) throws ArithmeticException {
+        // The first cell is read before the column loop. An empty band can start at columnCount.
         if (fromColumnIndex == toColumnIndex) {
             return;
         }

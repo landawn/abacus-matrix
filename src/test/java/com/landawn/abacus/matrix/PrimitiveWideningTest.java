@@ -42,8 +42,7 @@ class PrimitiveWideningTest extends MatrixTestSupport {
         check(chars, FloatMatrix.from(chars, chars), charMatrix.toFloatMatrix());
         check(chars, DoubleMatrix.from(chars, chars), charMatrix.toDoubleMatrix());
 
-        final int[] ints = singleColumn ? new int[] { Integer.MAX_VALUE }
-                : new int[] { Integer.MIN_VALUE, (1 << 24) - 1, (1 << 24) + 1, Integer.MAX_VALUE };
+        final int[] ints = singleColumn ? new int[] { Integer.MAX_VALUE } : new int[] { Integer.MIN_VALUE, (1 << 24) - 1, (1 << 24) + 1, Integer.MAX_VALUE };
         final IntMatrix intMatrix = IntMatrix.copyOf(ints, ints);
         check(ints, LongMatrix.from(ints, ints), intMatrix.toLongMatrix());
         check(ints, FloatMatrix.from(ints, ints), intMatrix.toFloatMatrix());
@@ -118,8 +117,8 @@ class PrimitiveWideningTest extends MatrixTestSupport {
         assertEquals(ByteMatrix.wrap(bytes).toDoubleMatrix(), DoubleMatrix.from(bytes));
 
         final CharMatrix noRows = CharMatrix.empty().resize(0, Integer.MAX_VALUE);
-        final List<AbstractMatrix<?, ?, ?, ?, ?>> conversions = List.of(noRows.toIntMatrix(),
-                noRows.toLongMatrix(), noRows.toFloatMatrix(), noRows.toDoubleMatrix());
+        final List<AbstractMatrix<?, ?, ?, ?, ?>> conversions = List.of(noRows.toIntMatrix(), noRows.toLongMatrix(), noRows.toFloatMatrix(),
+                noRows.toDoubleMatrix());
         for (final AbstractMatrix<?, ?, ?, ?, ?> result : conversions) {
             assertEquals(0, result.rowCount());
             assertEquals(Integer.MAX_VALUE, result.columnCount());

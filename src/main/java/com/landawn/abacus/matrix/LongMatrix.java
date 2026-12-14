@@ -5014,6 +5014,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * Computes rows {@code [fromRowIndex, toRowIndex)} and columns {@code [fromColumnIndex, toColumnIndex)}
      * of {@link #addExact(LongMatrix)} or {@link #subtractExact(LongMatrix)}. Each row belongs to a single
      * block or is shared by disjoint bands. The operation is selected outside the inner loop.
+     * An empty column range reads no cells and allocates no result rows.
      *
      * @param left the left-hand rows
      * @param right the right-hand rows
@@ -5037,6 +5038,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * Computes rows {@code [fromRowIndex, toRowIndex)} and columns {@code [fromColumnIndex, toColumnIndex)}
      * of {@link #addExact(LongMatrix)} or {@link #subtractExact(LongMatrix)}, polling {@code cancelled}
      * before each row and between chunks.
+     * An empty column range reads no cells and allocates no result rows.
      *
      * @param left the left-hand rows
      * @param right the right-hand rows
@@ -5054,6 +5056,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     static void addOrSubtractExactBlock(final long[][] left, final long[][] right, final boolean subtract, final long[][] result, final int columnCount,
             final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex, final AtomicBoolean failed,
             final BooleanSupplier cancelled) throws ArithmeticException {
+        // The first cell is read before the column loop. An empty band can start at columnCount.
         if (fromColumnIndex == toColumnIndex) {
             return;
         }
