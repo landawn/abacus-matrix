@@ -36,8 +36,9 @@ package com.landawn.abacus.matrix;
  * it requests a parallel stream for downstream operations. Calls to the source mapper remain serialized.</p>
  *
  * <p>The mode is local to the current thread. A callback running on a worker thread uses that
- * worker's own setting for nested matrix operations. With the default {@link #FORCE_OFF}, those
- * nested operations execute sequentially even if the outer operation runs in parallel.</p>
+ * worker's own setting for nested matrix operations. A callback running on the caller uses
+ * the caller's setting. To give every invocation the same policy for nested operations,
+ * apply the desired mode inside the callback.</p>
  *
  * <p>On pooled or otherwise reused threads, prefer
  * {@link Matrices#runWithParallelMode(ParallelMode, com.landawn.abacus.util.Throwables.Runnable)} or
@@ -64,7 +65,9 @@ public enum ParallelMode {
      * be processed in parallel when otherwise eligible. It is most useful when the per-element work is
      * expensive enough that the fixed overhead of parallel dispatch is worthwhile at small element counts.
      * Work can still run entirely on the calling thread, for example when there is only one block
-     * or the JVM has only one available processor. Callers should never rely on a thread switch.</p>
+     * or the JVM has only one available processor. A positive scheduling decision from
+     * {@link Matrices#shouldRunInParallel(long)} makes no guarantee of a thread switch or of
+     * any callback at all for an empty region.</p>
      */
     FORCE_ON,
 

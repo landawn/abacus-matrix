@@ -77,28 +77,63 @@ class CollectionZipScratchTest extends MatrixTestSupport {
     }
 
     @Test
+    void arrayZipCreatesASharedTableOnlyWhenTwoTasksFit() {
+        // Exactly two long[] buffers fit at the boundary. One more input forces a single task.
+        final LongMatrix first = LongMatrix.newBlankResult(3, 4);
+        final AtomicInteger tables = new AtomicInteger();
+        final double[][] shared = new double[3][];
+        final double[][] local = new double[3][];
+        for (final int inputs : new int[] { INPUTS, INPUTS + 1 }) {
+            final double[][] result = Matrices.zipArrayBlocks(first, Double.BYTES, inputs, rows -> {
+                assertEquals(first.rowCount(), rows);
+                tables.incrementAndGet();
+                return shared;
+            }, (table, r0, r1, c0, c1, traversal, batch) -> {
+                if (inputs == INPUTS) {
+                    assertSame(shared, table);
+                    return table;
+                }
+                assertNull(table);
+                assertEquals(0, r0);
+                assertEquals(first.rowCount(), r1);
+                assertEquals(0, c0);
+                assertEquals(first.columnCount(), c1);
+                return local;
+            });
+            assertSame(inputs == INPUTS ? shared : local, result);
+            assertEquals(1, tables.get());
+        }
+    }
+
+    @Test
     void cancellationBatchingUsesTheReducedTaskLimit() {
         // At 32,768 long inputs the budget permits 32 tasks. Sixteen cells are exactly
         // at the polling threshold. A seventeenth exceeds it only with the reduced limit.
         final int inputs = 1 << 15;
         final AtomicInteger cells = new AtomicInteger();
-        Matrices.forEachArrayZipBlock(LongMatrix.range(0, 16), Double.BYTES, inputs, true, (r0, r1, c0, c1, traversal, batchCells) -> {
+        final double[][] shared = new double[1][];
+        final var result = Matrices.zipArrayBlocks(LongMatrix.range(0, 16), Double.BYTES, inputs, rows -> shared, (table, r0, r1, c0, c1, traversal, batch) -> {
+            assertSame(shared, table);
             assertNull(traversal);
-            assertEquals(0, batchCells);
+            assertEquals(0, batch);
             cells.addAndGet((r1 - r0) * (c1 - c0));
+            return table;
         });
+        assertSame(shared, result);
         assertEquals(16, cells.get());
 
         final var failed = new AtomicReference<Matrices.ParallelIndexTraversal>();
         final IllegalStateException failure = new IllegalStateException("stop");
         assertSame(failure, assertThrows(IllegalStateException.class,
-                () -> Matrices.forEachArrayZipBlock(LongMatrix.range(0, 17), Double.BYTES, inputs, true, (r0, r1, c0, c1, traversal, batchCells) -> {
+                () -> Matrices.zipArrayBlocks(LongMatrix.range(0, 17), Double.BYTES, inputs, rows -> shared, (table, r0, r1, c0, c1, traversal, batch) -> {
+                    assertSame(shared, table);
                     assertNotNull(traversal);
-                    assertEquals(1, batchCells);
+                    assertEquals(1, batch);
                     if (failed.compareAndSet(null, traversal)) {
                         throw failure;
                     }
                     assertSame(failed.get(), traversal);
+                    return table;
                 })));
 
         // Check the next batch explicitly so the test is independent of worker scheduling.

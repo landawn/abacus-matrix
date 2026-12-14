@@ -265,7 +265,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * while {@code wrap(...)} would reject it.</p>
      *
      * @param a the two-dimensional long array to copy, or empty for an empty matrix; must not be {@code null}
-     * @return a new {@code LongMatrix} backed by a deep copy of {@code a}, or the shared empty matrix if {@code a} has no rows ({@code a.length == 0})
+     * @return a matrix with independent copies of the rows, or {@link #empty()} if {@code a} has no rows
      * @throws IllegalArgumentException if {@code a} is {@code null}, if any row of {@code a} is {@code null}, or if the rows have
      *         different lengths (i.e. the array is not rectangular)
      * @see #wrap(long[]...)
@@ -984,13 +984,13 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Creates a square matrix from the specified main diagonal and anti-diagonal elements.
-     * All other elements are set to zero. At least one array must be non-{@code null}; if both arrays
-     * contain elements, they must have the same length.
-     * The resulting matrix has dimensions {@code n x n}, where {@code n} is the length of the
-     * non-empty diagonal array. If neither input contains any elements, the shared empty matrix is returned.
-     * When both diagonals are provided and they overlap (at the center element of odd-sized matrices),
-     * the main diagonal value takes precedence.
+     * Creates a square matrix by copying each diagonal from top to bottom. The main diagonal
+     * starts at the upper left and the anti-diagonal starts at the upper right. All other cells
+     * contain zero.
+     *
+     * <p>At least one array must be non-{@code null}. A {@code null} or empty array leaves
+     * that diagonal unspecified. If both arrays contain elements, they must have equal length
+     * and the main diagonal takes precedence at the center of an odd-sized matrix.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1004,48 +1004,40 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.ofDiagonals(new long[] {1L, 2L}, new long[] {3L, 4L, 5L}); // throws IllegalArgumentException (length mismatch)
      * }</pre>
      *
-     * @param mainDiagonal the array of main-diagonal elements; may be {@code null} if {@code antiDiagonal} is non-{@code null};
-     *        may be empty
-     * @param antiDiagonal the array of anti-diagonal elements; may be {@code null} if {@code mainDiagonal} is non-{@code null};
-     *        may be empty
-     * @return a square matrix with the specified diagonals, or an empty matrix when both supplied diagonals are empty or one is {@code null} and the other is empty
-     * @throws IllegalArgumentException if both {@code mainDiagonal} and {@code antiDiagonal} are {@code null}, or if both arrays are non-empty and have different lengths
+     * @param mainDiagonal the main diagonal values, or {@code null} to omit them
+     * @param antiDiagonal the anti-diagonal values, or {@code null} to omit them
+     * @return a square matrix whose side length is the number of values in either nonempty array,
+     *         or {@link #empty()} if neither array contains values
+     * @throws IllegalArgumentException if both arrays are {@code null} or two nonempty arrays have different lengths
      * @see #ofMainDiagonal(long[])
      * @see #ofAntiDiagonal(long[])
      */
     public static LongMatrix ofDiagonals(final long[] mainDiagonal, final long[] antiDiagonal) throws IllegalArgumentException {
         N.checkArgument(mainDiagonal != null || antiDiagonal != null, "Both '{}' and '{}' cannot be null", cs.mainDiagonal, cs.antiDiagonal);
 
-        final boolean hasMain = N.notEmpty(mainDiagonal);
-        final boolean hasAnti = N.notEmpty(antiDiagonal);
+        final int mainLength = N.len(mainDiagonal);
+        final int antiLength = N.len(antiDiagonal);
+        N.checkArgument(mainLength == 0 || antiLength == 0 || mainLength == antiLength,
+                "The lengths of 'mainDiagonal' and 'antiDiagonal' must be the same: mainDiagonal length={}, antiDiagonal length={}", mainLength, antiLength);
 
-        N.checkArgument(!hasMain || !hasAnti || mainDiagonal.length == antiDiagonal.length,
-                "The lengths of 'mainDiagonal' and 'antiDiagonal' must be the same: mainDiagonal length={}, antiDiagonal length={}", N.len(mainDiagonal),
-                N.len(antiDiagonal));
-
-        final int len = hasMain ? mainDiagonal.length : (hasAnti ? antiDiagonal.length : 0);
-
+        final int len = Math.max(mainLength, antiLength);
         if (len == 0) {
             return EMPTY_LONG_MATRIX;
         }
 
-        final long[][] result = newRows(len, len);
+        final long[][] result = new long[len][];
+        for (int i = 0; i < len; i++) {
+            final long[] row = new long[len];
 
-        if (hasMain && hasAnti) {
-            // Write anti-diagonal first so mainDiagonal wins at the center cell when len is odd.
-            for (int i = 0, j = len - 1; i < len; i++, j--) {
-                final long[] row = result[i];
-                row[j] = antiDiagonal[i];
+            // Write the main diagonal last so it wins at the shared center of an odd-sized matrix.
+            if (antiLength != 0) {
+                row[len - 1 - i] = antiDiagonal[i];
+            }
+            if (mainLength != 0) {
                 row[i] = mainDiagonal[i];
             }
-        } else if (hasMain) {
-            for (int i = 0; i < len; i++) {
-                result[i][i] = mainDiagonal[i]; // NOSONAR
-            }
-        } else {
-            for (int i = 0, j = len - 1; i < len; i++, j--) {
-                result[i][j] = antiDiagonal[i];
-            }
+
+            result[i] = row;
         }
 
         return wrapResult(result, len);
@@ -1863,7 +1855,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * Updates all elements in the matrix in-place by applying the specified operator.
      * This modifies the matrix directly.
      *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
+     * <p>The supplied function must be thread-safe when the operation runs in parallel.
      * When this operation is not parallelized, elements are processed in row-major order; when it is
      * parallelized, the encounter order is unspecified.</p>
      *
@@ -1923,7 +1915,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      *
      * <p>The mapper receives the row and column indices for each element and returns the new value
      * for that position. This is useful for initializing matrices based on position patterns or
-     * mathematical formulas. The operation may be performed in parallel for large matrices. If parallelized, the supplied function must be thread-safe.
+     * mathematical formulas. The mapper must be thread-safe when the operation runs in parallel.
      * When this operation is not parallelized, positions are visited in row-major order; when it is
      * parallelized, the encounter order is unspecified.</p>
      *
@@ -1988,7 +1980,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * All elements that satisfy the predicate are replaced with the specified new value.
      * This modifies the matrix directly.
      *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
+     * <p>The supplied function must be thread-safe when the operation runs in parallel.
      * When this operation is not parallelized, elements are visited in row-major order; when it is
      * parallelized, the encounter order is unspecified.</p>
      *
@@ -2121,7 +2113,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * Creates a new LongMatrix by applying a transformation function to each element.
      * The original matrix is not modified; a new matrix with transformed values is returned.
      *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
+     * <p>The supplied function must be thread-safe when the operation runs in parallel.
      * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
      * Unlike {@link #updateAll(Throwables.LongUnaryOperator)}, this method leaves the source matrix unchanged.</p>
      *
@@ -2198,7 +2190,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
 
     /**
      * Creates a new IntMatrix by applying a function that converts long values to int.
-     * This operation may be executed in parallel for better performance on large matrices. If parallelized, the supplied function must be thread-safe.
+     * The supplied function must be thread-safe when the operation runs in parallel.
      * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2272,7 +2264,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
 
     /**
      * Creates a new DoubleMatrix by applying a function that converts long values to double.
-     * This operation may be executed in parallel for better performance on large matrices. If parallelized, the supplied function must be thread-safe.
+     * The supplied function must be thread-safe when the operation runs in parallel.
      * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2345,7 +2337,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
 
     /**
      * Creates a new Matrix by applying a function that converts long values to objects of type R.
-     * This operation may be executed in parallel for better performance on large matrices. If parallelized, the supplied function must be thread-safe.
+     * The supplied function must be thread-safe when the operation runs in parallel.
      * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
      *
      * <p><b>Usage Examples:</b></p>
@@ -4084,11 +4076,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * <p><b>Note:</b> This is the linear-algebra matrix product, not element-wise multiplication.
      * For element-wise multiplication use {@link #zipWith(LongMatrix, Throwables.LongBinaryOperator)}.</p>
      *
-     * <p><b>Overflow:</b> both the per-step products {@code a[i][k] * other[k][j]} and the
-     * accumulating sums use standard Java {@code long} arithmetic, which silently wraps modulo
-     * 2<sup>64</sup>.
-     * To be told about an overflow rather than silently wrapping, use
-     * {@link #matrixMultiplyExact(LongMatrix)}.</p>
+     * <p><b>Overflow:</b> each result holds the low 64 bits of the mathematical dot product,
+     * so values wrap modulo 2<sup>64</sup>. Use {@link #matrixMultiplyExact(LongMatrix)} to
+     * reject a finished dot product outside the {@code long} range.</p>
      *
      * <p>With {@link ParallelMode#AUTO}, outer products (one column on the left) estimate work
      * from nonzero left factors because zero factors skip an entire output row.</p>
@@ -4158,7 +4148,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
             return wrapResult(new long[][] { { cell } }, 1);
         }
 
-        if (newColumnCount == 1 && rowCount > 1 && columnCount > 1) {
+        if (newColumnCount == 1 && columnCount > 1) {
             // Pack the single right-hand column so every row runs a contiguous dot product in a register instead of
             // chasing otherArray[k][0] row references on every inner step. The column is packed one bounded chunk at a
             // time: a full copy of a 1,600,000 x 1 vector ran a 2-row product out of an 80 MB heap.
@@ -4376,17 +4366,15 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * Multiplies this matrix by {@code other} and returns the exact {@code long} product.
      * The original matrices are not modified.
      *
-     * <p>Overflow is determined solely by the exact mathematical dot product of each finished result cell,
-     * not by intermediate products or partial sums. When operand magnitudes may exceed {@code long} during
-     * summation, each dot product is accumulated in exact 160-bit signed two's-complement arithmetic
-     * ({@link Math#multiplyHigh(long, long)} with unsigned 64-bit carry propagation) and checked against
-     * the {@code long} range only after all {@code columnCount} terms have been summed. For example, the
-     * product of {@code [[Long.MAX_VALUE, 1L, -1L]]} and {@code [[1L], [1L], [1L]]} returns
-     * {@code [[Long.MAX_VALUE]]} rather than throwing on the intermediate sum {@code Long.MAX_VALUE + 1}.</p>
+     * <p>Only the completed dot products must fit in a {@code long}. Individual products and
+     * partial sums may exceed that range and later cancel. For example, multiplying
+     * {@code [[Long.MAX_VALUE, 1L, -1L]]} by {@code [[1L], [1L], [1L]]} gives
+     * {@code [[Long.MAX_VALUE]]}, although the first two terms sum to 2<sup>63</sup>.</p>
      *
-     * <p>When the operands' magnitudes rule out any overflow ({@code columnCount * max|this| * max|other|}
-     * fits in {@code long}), the product is delegated to the fast unchecked multiplication kernel, which yields
-     * identical exact values.</p>
+     * <p>The checked accumulator uses 160-bit signed arithmetic, combining
+     * {@link Math#multiplyHigh(long, long)} with unsigned carry propagation. When the operand
+     * magnitudes guarantee that all results fit, the method can use the faster
+     * {@link #matrixMultiply(LongMatrix)} directly.</p>
      *
      * <p>The operation may be performed in parallel for large matrices.</p>
      *
@@ -4504,6 +4492,11 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
             }
 
             return wrapResult(result, 1);
+        }
+
+        if (rowCount > Matrices.MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH) {
+            // Avoid allocating a large table of row references for a product that overflows in its first cell.
+            multiplyExactVectorCell(a[0], otherArray, columnCount);
         }
 
         final boolean inParallel = Matrices.shouldRunMatrixMultiplyInParallel(this, resultColumnCount);
@@ -4727,11 +4720,11 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Computes one exact dot-product cell for a single-column right-hand operand using a scalar
+     * Computes the exact dot product against the first right-hand column using a scalar
      * 160-bit signed two's-complement accumulator {@code (lo, hi, carry)} in local registers.
      *
      * @param leftRow the left-hand row
-     * @param rightRows the single-column right-hand rows
+     * @param rightRows the right-hand rows, each with at least one column
      * @param innerCount the shared inner dimension
      * @return the exact dot product
      * @throws ArithmeticException if the finished mathematical dot product does not fit in a {@code long}
@@ -4849,7 +4842,6 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
         final long[][] result = new long[rowCount][];
         final long[] hi = new long[resultColumnCount];
         final int[] carry = new int[resultColumnCount];
-        boolean scratchDirty = false;
 
         for (int i = 0; i < rowCount; i++) {
             final long[] leftRow = leftRows[i];
@@ -4860,15 +4852,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
                 continue;
             }
 
-            if (scratchDirty) {
-                java.util.Arrays.fill(hi, 0L);
-                java.util.Arrays.fill(carry, 0);
-            }
-
             // Once the sign extension checks pass, the low word is already the exact result.
             final long[] lo = new long[resultColumnCount];
             accumulateExactRow(leftRow, rightRows, lo, hi, carry, firstNonZero, innerCount, resultColumnCount);
-            scratchDirty = true;
 
             for (int j = 0; j < resultColumnCount; j++) {
                 final long signExt = lo[j] >> 63;
@@ -4955,9 +4941,6 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
         // Stop between chunks once another worker has failed, before computing or allocating more of this band.
         for (int from = fromColumnIndex, width; from < toColumnIndex && !failed.get(); from += width) {
             width = Math.min(lo.length, toColumnIndex - from);
-            java.util.Arrays.fill(lo, 0, width, 0L);
-            java.util.Arrays.fill(hi, 0, width, 0L);
-            java.util.Arrays.fill(carry, 0, width, 0);
             accumulateExactRowBand(leftRow, rightRows, lo, hi, carry, scratch.rightSlice(from), firstNonZero, from, width);
 
             for (int b = 0; b < width; b++) {
@@ -5112,6 +5095,19 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
         }
     }
 
+    // Seed every accumulator from the first nonzero factor, including products with a zero right value.
+    // The full 128-bit product fits exactly. Its high word supplies the sign extension into bits 128..159.
+    private static void initializeExactSums(final long factor, final long[] right, final long[] lo, final long[] hi, final int[] carry, final int fromColumn,
+            final int width) {
+        for (int j = 0; j < width; j++) {
+            final long value = right[fromColumn + j];
+            final long high = Math.multiplyHigh(factor, value);
+            lo[j] = factor * value;
+            hi[j] = high;
+            carry[j] = (int) (high >> 63);
+        }
+    }
+
     /**
      * Accumulates one left-hand row's exact mathematical dot products across all {@code resultColumnCount}
      * columns into the 160-bit signed two's-complement accumulators {@code (lo, hi, carry)}.
@@ -5123,16 +5119,18 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      *
      * @param leftRow the left-hand row
      * @param rightRows the right-hand matrix rows
-     * @param lo low 64 bits of each 160-bit accumulator (zero on entry)
-     * @param hi middle 64 bits of each 160-bit accumulator (zero on entry)
-     * @param carry signed top 32 bits of each 160-bit accumulator (zero on entry)
+     * @param lo low 64 bits of each 160-bit accumulator, overwritten
+     * @param hi middle 64 bits of each 160-bit accumulator, overwritten
+     * @param carry signed top 32 bits of each 160-bit accumulator, overwritten
      * @param firstNonZero the first nonzero index in {@code leftRow}
      * @param innerCount the shared inner dimension
      * @param resultColumnCount the number of result columns
      */
     private static void accumulateExactRow(final long[] leftRow, final long[][] rightRows, final long[] lo, final long[] hi, final int[] carry,
             final int firstNonZero, final int innerCount, final int resultColumnCount) {
-        for (int k = firstNonZero; k < innerCount; k++) {
+        initializeExactSums(leftRow[firstNonZero], rightRows[firstNonZero], lo, hi, carry, 0, resultColumnCount);
+
+        for (int k = firstNonZero + 1; k < innerCount; k++) {
             final long aik = leftRow[k];
 
             if (aik == 0L) {
@@ -5174,15 +5172,15 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
 
     /**
      * Accumulates one left-hand row's exact mathematical dot products for column band
-     * {@code [fromColumnIndex, fromColumnIndex + bandWidth)} into 160-bit accumulators {@code (lo, hi, carry)}. Unless the
-     * band starts at column {@code 0}, each right-hand row's slice is first copied into {@code rightSlice}, so the loop
-     * indexes every array from {@code 0}: indexing the right-hand rows at an offset instead ran about 1.4x slower.
+     * {@code [fromColumnIndex, fromColumnIndex + bandWidth)} into 160-bit accumulators {@code (lo, hi, carry)}.
+     * For columns starting after zero, the kernel copies the remaining right-hand slices into {@code rightSlice}
+     * after the first product. Using zero-based array indexes keeps the carry loop fast.
      *
      * @param leftRow the left-hand row
      * @param rightRows the right-hand matrix rows
-     * @param lo low 64 bits of each band accumulator (zero on entry)
-     * @param hi middle 64 bits of each band accumulator (zero on entry)
-     * @param carry signed top 32 bits of each band accumulator (zero on entry)
+     * @param lo low 64 bits of each band accumulator, overwritten
+     * @param hi middle 64 bits of each band accumulator, overwritten
+     * @param carry signed top 32 bits of each band accumulator, overwritten
      * @param rightSlice a buffer of at least {@code bandWidth} elements for one right-hand row's slice, unless
      *        {@code fromColumnIndex} is {@code 0}
      * @param firstNonZero the first nonzero index in the left row
@@ -5191,7 +5189,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      */
     private static void accumulateExactRowBand(final long[] leftRow, final long[][] rightRows, final long[] lo, final long[] hi, final int[] carry,
             final long[] rightSlice, final int firstNonZero, final int fromColumnIndex, final int bandWidth) {
-        for (int k = firstNonZero; k < leftRow.length; k++) {
+        initializeExactSums(leftRow[firstNonZero], rightRows[firstNonZero], lo, hi, carry, fromColumnIndex, bandWidth);
+
+        for (int k = firstNonZero + 1; k < leftRow.length; k++) {
             final long aik = leftRow[k];
 
             if (aik == 0L) {
@@ -5322,37 +5322,43 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * @see #mapToInt(Throwables.LongToIntFunction)
      */
     public IntMatrix toIntMatrix() {
-        if (rowCount == 0 && columnCount == 0) {
-            return IntMatrix.empty();
+        if (isEmpty()) {
+            return IntMatrix.newBlankResult(rowCount, columnCount);
         }
 
-        final int[][] c = IntMatrix.newRows(rowCount, columnCount);
+        final int[][] result;
+        if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+            result = IntMatrix.newRows(rowCount, columnCount);
+            Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+                for (int i = fromRow; i < toRow; i++) {
+                    final long[] sourceRow = a[i];
+                    final int[] targetRow = result[i];
 
-        if (!isEmpty()) {
-            if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final long[] aa = a[i];
-                        final int[] cc = c[i];
-
-                        for (int j = fromCol; j < toCol; j++) {
-                            cc[j] = (int) aa[j];
-                        }
-                    }
-                });
-            } else {
-                for (int i = 0; i < rowCount; i++) {
-                    final long[] aa = a[i];
-                    final int[] cc = c[i];
-
-                    for (int j = 0; j < columnCount; j++) {
-                        cc[j] = (int) aa[j];
+                    for (int j = fromCol; j < toCol; j++) {
+                        targetRow[j] = (int) sourceRow[j];
                     }
                 }
+            });
+        } else if (columnCount == 1) {
+            result = new int[rowCount][];
+            for (int i = 0; i < rowCount; i++) {
+                result[i] = new int[] { (int) a[i][0] };
+            }
+        } else {
+            result = new int[rowCount][];
+            for (int i = 0; i < rowCount; i++) {
+                final long[] sourceRow = a[i];
+                final int[] targetRow = new int[columnCount];
+
+                for (int j = 0; j < columnCount; j++) {
+                    targetRow[j] = (int) sourceRow[j];
+                }
+
+                result[i] = targetRow;
             }
         }
 
-        return IntMatrix.wrapResult(c, columnCount);
+        return IntMatrix.wrapResult(result, columnCount);
     }
 
     /**

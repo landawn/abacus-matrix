@@ -29,15 +29,37 @@
  * <p>All concrete types support element access, row and column access, copying, resizing, reshaping,
  * transposition, rotation, repetition, stacking, mapping, zipping, and row-major and column-major
  * traversal. Every primitive specialization supports boxing via {@code boxed()} and unboxing via static
- * {@code unbox(Matrix)}. The non-boolean primitive types also support element-wise addition and
- * subtraction, matrix multiplication, and numeric conversion. Narrower integral types
- * ({@code ByteMatrix}, {@code CharMatrix}, {@code ShortMatrix}, and {@code IntMatrix}) also provide
- * widened and overflow-checked ({@code *Exact}) arithmetic, {@code LongMatrix} provides
- * {@code *Exact} arithmetic, and {@code FloatMatrix} provides double-precision widened arithmetic
- * ({@code addWidened}, {@code subtractWidened}, and {@code matrixMultiplyWidened}).
- * {@link com.landawn.abacus.matrix.BooleanMatrix} provides boolean operations and reductions instead, and
+ * {@code unbox(Matrix)}. {@link com.landawn.abacus.matrix.BooleanMatrix} provides boolean operations and reductions and
  * converts to an {@link com.landawn.abacus.matrix.IntMatrix} of {@code 0} and {@code 1} values through
  * {@code toIntMatrix()}.</p>
+ *
+ * <h2>Choosing an arithmetic operation</h2>
+ *
+ * <p>For numeric and character matrices, {@code add} and {@code subtract} combine cells at the
+ * same coordinates. {@code matrixMultiply} takes the dot product of each left row and right column.
+ * To multiply corresponding cells, use {@code zipWith}. Ordinary arithmetic returns the operand
+ * type, so integral results can wrap. For example, adding one to {@code Byte.MAX_VALUE} yields
+ * {@code Byte.MIN_VALUE} with {@code add}, yields {@code 128} with {@code addWidened}, and
+ * throws {@link ArithmeticException} with {@code addExact}.</p>
+ *
+ * <table>
+ * <caption>Arithmetic alternatives by operand type</caption>
+ * <thead><tr><th>Operands</th><th>{@code addWidened} and {@code subtractWidened}</th>
+ * <th>{@code matrixMultiplyWidened}</th><th>{@code addExact}, {@code subtractExact}, {@code matrixMultiplyExact}</th></tr></thead>
+ * <tbody>
+ * <tr><td>{@code ByteMatrix}, {@code CharMatrix}, {@code ShortMatrix}</td><td>{@code IntMatrix}</td><td>{@code LongMatrix}</td><td>Operand type</td></tr>
+ * <tr><td>{@code IntMatrix}</td><td>{@code LongMatrix}</td><td>{@code LongMatrix}</td><td>{@code IntMatrix}</td></tr>
+ * <tr><td>{@code LongMatrix}</td><td>Unavailable</td><td>Unavailable</td><td>{@code LongMatrix}</td></tr>
+ * <tr><td>{@code FloatMatrix}</td><td>{@code DoubleMatrix}</td><td>{@code DoubleMatrix}</td><td>Unavailable</td></tr>
+ * <tr><td>{@code DoubleMatrix}</td><td>Unavailable</td><td>Unavailable</td><td>Unavailable</td></tr>
+ * </tbody>
+ * </table>
+ *
+ * <p>Exact products check each completed dot product. Intermediate terms may exceed the result
+ * type's range and cancel. A widened {@code int} product can still overflow a {@code long} during
+ * summation. Use {@link com.landawn.abacus.matrix.IntMatrix#matrixMultiplyWidenedExact(IntMatrix)}
+ * for a checked {@code long} result. Floating-point products accumulate terms in ascending inner-index
+ * order even during parallel execution, including zero terms that can produce {@code NaN}.</p>
  *
  * <h2>Shape and indexing</h2>
  *
@@ -71,9 +93,10 @@
  * <p>Because a bare {@code T[][]} loses this information, a zero-row array obtained from
  * {@link com.landawn.abacus.matrix.Matrices#newMatrixArray(int, int, Class)} or from
  * {@link com.landawn.abacus.matrix.AbstractMatrix#unsafeBackingArray()} must be paired with the column
- * count by the caller; the {@code wrap(...)} and {@code copyOf(...)} factories, which take no explicit
- * column count, therefore report {@code 0 x 0} for a zero-row input. A {@code 0 x N} reference matrix is
- * created with {@link com.landawn.abacus.matrix.Matrix#empty(Class, int)}.</p>
+ * count by the caller. The {@code wrap(...)} and {@code copyOf(...)} factories therefore report
+ * {@code 0 x 0} for a zero-row input. Use {@link com.landawn.abacus.matrix.Matrix#empty(Class, int)}
+ * for a {@code 0 x N} reference matrix or, for example, {@code IntMatrix.empty().resize(0, n)}
+ * for a primitive matrix.</p>
  *
  * <h2>Storage ownership and mutation</h2>
  *
@@ -107,8 +130,10 @@
  * <p>Bulk writes accept live rows as inputs. For example, {@code m.setColumn(0, m.rowView(1))} on a
  * square matrix with at least two rows uses the original row values. {@code copyFrom} also handles
  * overlapping source and destination rows, including repeated references to a source row. A
- * contiguous move can copy in the safe direction. For a more complex overlap, the operation
- * saves the source values that later writes could overwrite. These guarantees assume that the
+ * contiguous move can copy in the safe direction. Row permutations can be copied in bounded
+ * chunks. For other overlaps the operation saves source values needed after a write.
+ * A reference row with a narrower runtime type can reject a value with {@code ArrayStoreException}.
+ * Earlier writes in row-major order remain visible. These guarantees assume that the
  * caller leaves both the matrix and source arrays unchanged during the copy.</p>
  *
  * <p>Methods whose names end in {@code View}, such as {@link com.landawn.abacus.matrix.AbstractMatrix#rowView(int)},

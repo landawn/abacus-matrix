@@ -135,7 +135,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * char[][] data = {{'a', 'b'}, {'c', 'd'}};
      * CharMatrix matrix = new CharMatrix(data);
      * matrix.get(0, 0);                  // returns 'a'
-     * data[0][0] = 'x';                  // backing array is shared
+     * data[0][0] = 'x';                  // the first row is shared
      * matrix.get(0, 0);                  // returns 'x' (mutation is visible)
      *
      * new CharMatrix((char[][]) null);                  // throws IllegalArgumentException
@@ -390,14 +390,15 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             return newBlankResult(rowCount, columnCount);
         }
 
-        final char[][] a = newRows(rowCount, columnCount);
+        final char[][] a = new char[rowCount][];
         final ThreadLocalRandom rng = ThreadLocalRandom.current();
         long bits = 0L;
         int available = 0;
 
         // Unpack four uniform 16-bit chars per 64-bit draw and carry leftover 16-bit chunks across row boundaries
         // so narrow matrices (e.g. N x 1 or N x 3) do not discard 1-3 random chars at the end of every row.
-        for (final char[] row : a) {
+        for (int i = 0; i < rowCount; i++) {
+            final char[] row = new char[columnCount];
             int j = 0;
 
             while (available > 0 && j < columnCount) {
@@ -426,6 +427,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
                     available--;
                 } while (j < columnCount);
             }
+
+            a[i] = row;
         }
 
         return wrapResult(a, columnCount);
@@ -472,21 +475,15 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             return newBlankResult(rowCount, columnCount);
         }
 
-        // Draw cell (0, 0) before allocating the outer table and first row so a failing generator
-        // does not trigger large throwaway allocations.
-        final char firstCell = (char) randomGenerator.nextInt(BOUND);
+        // Draw cell (0, 0) before allocating the outer table and each row's first cell before
+        // allocating that row, so a failing generator avoids wasting heap while preserving row-major order.
+        final char firstValue = (char) randomGenerator.nextInt(BOUND);
         final char[][] a = new char[rowCount][];
-        final char[] firstRow = new char[columnCount];
-        firstRow[0] = firstCell;
-        for (int j = 1; j < columnCount; j++) {
-            firstRow[j] = (char) randomGenerator.nextInt(BOUND);
-        }
-        a[0] = firstRow;
 
-        for (int i = 1; i < rowCount; i++) {
-            final char first = (char) randomGenerator.nextInt(BOUND);
+        for (int i = 0; i < rowCount; i++) {
+            final char firstCell = i == 0 ? firstValue : (char) randomGenerator.nextInt(BOUND);
             final char[] row = new char[columnCount];
-            row[0] = first;
+            row[0] = firstCell;
 
             for (int j = 1; j < columnCount; j++) {
                 row[j] = (char) randomGenerator.nextInt(BOUND);
@@ -682,12 +679,13 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Creates a square matrix from the specified main diagonal and anti-diagonal elements.
-     * All other elements are set to zero (the null character U+0000). At least one array must be non-{@code null};
-     * if both arrays contain elements, they must have the same length.
-     * The resulting matrix has dimensions n×n where n is the length of the non-empty diagonal array.
-     * When both diagonals are provided and they overlap (at the center element of odd-sized matrices),
-     * the main diagonal value takes precedence.
+     * Creates a square matrix by copying each diagonal from top to bottom. The main diagonal
+     * starts at the upper left and the anti-diagonal starts at the upper right. All other cells
+     * contain {@code '\0'}.
+     *
+     * <p>At least one array must be non-{@code null}. A {@code null} or empty array leaves
+     * that diagonal unspecified. If both arrays contain elements, they must have equal length
+     * and the main diagonal takes precedence at the center of an odd-sized matrix.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -705,48 +703,40 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.ofDiagonals(new char[] {'a', 'b'}, new char[] {'x', 'y', 'z'}); // throws IllegalArgumentException (length mismatch)
      * }</pre>
      *
-     * @param mainDiagonal the array of main diagonal elements; may be {@code null} if {@code antiDiagonal} is non-{@code null};
-     *        may be empty
-     * @param antiDiagonal the array of anti-diagonal elements; may be {@code null} if {@code mainDiagonal} is non-{@code null};
-     *        may be empty
-     * @return a square matrix with the specified diagonals, or the shared {@link #empty()} instance when both supplied diagonals
-     *         are empty or one is {@code null} and the other is empty
-     * @throws IllegalArgumentException if both {@code mainDiagonal} and {@code antiDiagonal} are {@code null}, or if both arrays are non-empty and have different lengths
+     * @param mainDiagonal the main diagonal values, or {@code null} to omit them
+     * @param antiDiagonal the anti-diagonal values, or {@code null} to omit them
+     * @return a square matrix whose side length is the number of values in either nonempty array,
+     *         or {@link #empty()} if neither array contains values
+     * @throws IllegalArgumentException if both arrays are {@code null} or two nonempty arrays have different lengths
      * @see #ofMainDiagonal(char[])
      * @see #ofAntiDiagonal(char[])
      */
     public static CharMatrix ofDiagonals(final char[] mainDiagonal, final char[] antiDiagonal) throws IllegalArgumentException {
         N.checkArgument(mainDiagonal != null || antiDiagonal != null, "Both '{}' and '{}' cannot be null", cs.mainDiagonal, cs.antiDiagonal);
 
-        final boolean hasMain = N.notEmpty(mainDiagonal);
-        final boolean hasAnti = N.notEmpty(antiDiagonal);
+        final int mainLength = N.len(mainDiagonal);
+        final int antiLength = N.len(antiDiagonal);
+        N.checkArgument(mainLength == 0 || antiLength == 0 || mainLength == antiLength,
+                "The lengths of 'mainDiagonal' and 'antiDiagonal' must be the same: mainDiagonal length={}, antiDiagonal length={}", mainLength, antiLength);
 
-        N.checkArgument(!hasMain || !hasAnti || mainDiagonal.length == antiDiagonal.length,
-                "The lengths of 'mainDiagonal' and 'antiDiagonal' must be the same: mainDiagonal length={}, antiDiagonal length={}", N.len(mainDiagonal),
-                N.len(antiDiagonal));
-
-        if (!hasMain && !hasAnti) {
+        final int len = Math.max(mainLength, antiLength);
+        if (len == 0) {
             return EMPTY_CHAR_MATRIX;
         }
 
-        final int len = hasMain ? mainDiagonal.length : antiDiagonal.length;
-        final char[][] result = newRows(len, len);
+        final char[][] result = new char[len][];
+        for (int i = 0; i < len; i++) {
+            final char[] row = new char[len];
 
-        if (hasMain && hasAnti) {
-            for (int i = 0; i < len; i++) {
-                final char[] row = result[i];
-                // Write anti-diagonal first so mainDiagonal wins at the center cell when len is odd.
+            // Write the main diagonal last so it wins at the shared center of an odd-sized matrix.
+            if (antiLength != 0) {
                 row[len - 1 - i] = antiDiagonal[i];
+            }
+            if (mainLength != 0) {
                 row[i] = mainDiagonal[i];
             }
-        } else if (hasAnti) {
-            for (int i = 0; i < len; i++) {
-                result[i][len - 1 - i] = antiDiagonal[i];
-            }
-        } else {
-            for (int i = 0; i < len; i++) {
-                result[i][i] = mainDiagonal[i]; // NOSONAR
-            }
+
+            result[i] = row;
         }
 
         return wrapResult(result, len);
@@ -3699,9 +3689,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * <p><b>Note:</b> This is the linear-algebra matrix product, not element-wise multiplication.
      * For element-wise multiplication use {@link #zipWith(CharMatrix, Throwables.CharBinaryOperator)}.</p>
      *
-     * <p>Each multiply-add is evaluated as an {@code int} and cast back to {@code char}.
-     * The low 16 bits give the result modulo 65536, even when the product itself overflows
-     * an {@code int}, as in {@code 46341 * 46341}. A dot product of {@code char} vectors always
+     * <p>Each result cell holds the low 16 bits of its dot product (the result modulo
+     * 65536). This also holds when an individual product such as {@code 46341 * 46341}
+     * exceeds the range of {@code int}. A dot product of two {@code char} vectors always
      * fits in a {@code long}. Use {@link #matrixMultiplyWidened(CharMatrix)} to retain that
      * exact value or {@link #matrixMultiplyExact(CharMatrix)} to reject a result above 65535.</p>
      *
@@ -4147,6 +4137,15 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         final int innerCount = columnCount;
 
         final boolean inParallel = Matrices.shouldRunMatrixMultiplyInParallel(this, resultColumnCount);
+        if (!inParallel && resultColumnCount == 1) {
+            return multiplyExactVectorSequential(leftArray, otherArray, rowCount, innerCount);
+        }
+
+        // A tall result's row table can dwarf the bounded scratch space. Check the first
+        // dot product before allocating that table so an immediate overflow stays cheap.
+        if (rowCount > Matrices.MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH) {
+            toCharExact(dotProduct(leftArray[0], otherArray));
+        }
 
         if (inParallel || resultColumnCount > Matrices.MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH) {
             // Each worker reuses a bounded accumulator and delays result allocation until a chunk fits.
@@ -4168,14 +4167,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             return wrapResult(result, resultColumnCount);
         }
 
-        if (resultColumnCount == 1) {
-            return multiplyExactVectorSequential(leftArray, otherArray, rowCount, innerCount);
-        }
-
-        // Allocate rows lazily and reuse one long[] accumulator row so early overflow uses O(rowCount + resultColumnCount) memory.
         final char[][] result = new char[rowCount][];
-        final long[] accRow = new long[resultColumnCount];
-        boolean accDirty = false;
+        long[] accRow = null;
 
         for (int i = 0; i < rowCount; i++) {
             final char[] leftRow = leftArray[i];
@@ -4190,14 +4183,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
                 continue;
             }
 
-            if (accDirty) {
-                java.util.Arrays.fill(accRow, 0L);
+            if (accRow == null) {
+                accRow = new long[resultColumnCount];
             }
 
-            // Keep the inner multiply-add loop in a dedicated static helper so HotSpot C2 compiles it cleanly
-            // without OSR/inlining interference from the outer row-allocation loop.
-            accumulateExactRow(leftRow, otherArray, accRow, innerCount, resultColumnCount, firstNonZero);
-            accDirty = true;
+            accumulateExactRow(leftRow, otherArray, accRow, firstNonZero, 0, resultColumnCount);
 
             for (int j = 0; j < resultColumnCount; j++) {
                 toCharExact(accRow[j]);
@@ -4215,10 +4205,18 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         return wrapResult(result, resultColumnCount);
     }
 
-    /** Accumulates one non-zero left row into {@code accRow} starting at {@code firstNonZero}. */
-    private static void accumulateExactRow(final char[] leftRow, final char[][] rightRows, final long[] accRow, final int innerCount,
-            final int resultColumnCount, final int firstNonZero) {
-        for (int k = firstNonZero; k < innerCount; k++) {
+    /** Replaces the first {@code width} scratch values with the exact dot products for this column band. */
+    private static void accumulateExactRow(final char[] leftRow, final char[][] rightRows, final long[] accRow, final int firstNonZero, final int fromColumn,
+            final int width) {
+        // Seed every used slot from the first nonzero term. Reusing scratch then needs no clearing,
+        // including when the previous row or band used a different prefix of the array.
+        final long firstFactor = leftRow[firstNonZero];
+        final char[] firstRight = rightRows[firstNonZero];
+        for (int j = 0; j < width; j++) {
+            accRow[j] = firstFactor * firstRight[fromColumn + j];
+        }
+
+        for (int k = firstNonZero + 1; k < leftRow.length; k++) {
             final long aik = leftRow[k];
 
             if (aik == 0L) {
@@ -4227,8 +4225,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
 
             final char[] otherRow = rightRows[k];
 
-            for (int j = 0; j < resultColumnCount; j++) {
-                accRow[j] += aik * otherRow[j];
+            for (int j = 0; j < width; j++) {
+                accRow[j] += aik * otherRow[fromColumn + j];
             }
         }
     }
@@ -4313,22 +4311,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         // Stop between chunks once another worker has failed, before computing or allocating more of this band.
         for (int from = fromColumnIndex, width; from < toColumnIndex && !failed.get(); from += width) {
             width = Math.min(accChunk.length, toColumnIndex - from);
-            java.util.Arrays.fill(accChunk, 0, width, 0L);
-
-            // The left values before firstNonZero are zero and add nothing.
-            for (int k = firstNonZero; k < innerCount; k++) {
-                final long aik = leftRow[k];
-
-                if (aik == 0L) {
-                    continue;
-                }
-
-                final char[] otherRow = rightRows[k];
-
-                for (int b = 0; b < width; b++) {
-                    accChunk[b] += aik * otherRow[from + b];
-                }
-            }
+            accumulateExactRow(leftRow, rightRows, accChunk, firstNonZero, from, width);
 
             for (int b = 0; b < width; b++) {
                 final long sum = accChunk[b];

@@ -118,7 +118,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix matrix = new BooleanMatrix(data);
      * matrix.rowCount();               // returns 2
      * matrix.columnCount();            // returns 3
-     * data[0][0] = false;              // also mutates the matrix (no defensive copy)
+     * data[0][0] = false;              // also mutates the matrix through the shared first row
      * matrix.get(0, 0);                // returns false
      *
      * new BooleanMatrix(null);                                    // throws IllegalArgumentException
@@ -377,14 +377,15 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             return newBlankResult(rowCount, columnCount);
         }
 
-        final boolean[][] a = newRows(rowCount, columnCount);
+        final boolean[][] a = new boolean[rowCount][];
 
         // Unpack 64 independent random bits per nextLong() call instead of invoking nextBoolean() per cell.
         final ThreadLocalRandom rng = ThreadLocalRandom.current();
         long bits = 0L;
         int remainingBits = 0;
 
-        for (final boolean[] row : a) {
+        for (int i = 0; i < rowCount; i++) {
+            final boolean[] row = new boolean[columnCount];
             int j = 0;
 
             while (remainingBits > 0 && j < columnCount) {
@@ -414,6 +415,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
                     remainingBits--;
                 }
             }
+
+            a[i] = row;
         }
 
         return wrapResult(a, columnCount);
@@ -455,21 +458,15 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             return newBlankResult(rowCount, columnCount);
         }
 
-        // Draw cell (0, 0) before allocating the outer table and first row so a failing generator
-        // does not trigger large throwaway allocations.
-        final boolean firstCell = randomGenerator.nextBoolean();
+        // Draw cell (0, 0) before allocating the outer table and each row's first cell before
+        // allocating that row, so a failing generator avoids wasting heap while preserving row-major order.
+        final boolean firstValue = randomGenerator.nextBoolean();
         final boolean[][] a = new boolean[rowCount][];
-        final boolean[] firstRow = new boolean[columnCount];
-        firstRow[0] = firstCell;
-        for (int j = 1; j < columnCount; j++) {
-            firstRow[j] = randomGenerator.nextBoolean();
-        }
-        a[0] = firstRow;
 
-        for (int i = 1; i < rowCount; i++) {
-            final boolean first = randomGenerator.nextBoolean();
+        for (int i = 0; i < rowCount; i++) {
+            final boolean firstCell = i == 0 ? firstValue : randomGenerator.nextBoolean();
             final boolean[] row = new boolean[columnCount];
-            row[0] = first;
+            row[0] = firstCell;
 
             for (int j = 1; j < columnCount; j++) {
                 row[j] = randomGenerator.nextBoolean();
@@ -550,13 +547,13 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Creates a square matrix from the specified main diagonal and anti-diagonal elements.
-     * All other elements are set to {@code false}. At least one array must be non-{@code null}; if both
-     * arrays contain elements, they must have the same length. An empty array is treated the same as
-     * {@code null} (absent), so passing one non-empty diagonal and one empty array uses only the
-     * non-empty diagonal. The resulting matrix has dimensions {@code n × n} where {@code n} is the length
-     * of the non-empty diagonal array. When both diagonals are provided and they overlap (at the
-     * center element of an odd-sized matrix), the main diagonal value takes precedence.
+     * Creates a square matrix by copying each diagonal from top to bottom. The main diagonal
+     * starts at the upper left and the anti-diagonal starts at the upper right. All other cells
+     * contain {@code false}.
+     *
+     * <p>At least one array must be non-{@code null}. A {@code null} or empty array leaves
+     * that diagonal unspecified. If both arrays contain elements, they must have equal length
+     * and the main diagonal takes precedence at the center of an odd-sized matrix.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -573,48 +570,40 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.ofDiagonals(new boolean[] {true}, new boolean[] {true, false}); // throws IllegalArgumentException (length mismatch)
      * }</pre>
      *
-     * @param mainDiagonal the array of main diagonal elements; may be {@code null} if {@code antiDiagonal} is non-{@code null};
-     *        may be empty (treated equivalently to {@code null})
-     * @param antiDiagonal the array of anti-diagonal elements; may be {@code null} if {@code mainDiagonal} is non-{@code null};
-     *        may be empty (treated equivalently to {@code null})
-     * @return a square matrix with the specified diagonals, or the shared {@link #empty()} matrix when both supplied diagonals
-     *         are empty or one is {@code null} and the other is empty
-     * @throws IllegalArgumentException if both {@code mainDiagonal} and {@code antiDiagonal} are {@code null}, or if both arrays are non-empty and have different lengths
+     * @param mainDiagonal the main diagonal values, or {@code null} to omit them
+     * @param antiDiagonal the anti-diagonal values, or {@code null} to omit them
+     * @return a square matrix whose side length is the number of values in either nonempty array,
+     *         or {@link #empty()} if neither array contains values
+     * @throws IllegalArgumentException if both arrays are {@code null} or two nonempty arrays have different lengths
      * @see #ofMainDiagonal(boolean[])
      * @see #ofAntiDiagonal(boolean[])
      */
     public static BooleanMatrix ofDiagonals(final boolean[] mainDiagonal, final boolean[] antiDiagonal) throws IllegalArgumentException {
         N.checkArgument(mainDiagonal != null || antiDiagonal != null, "Both '{}' and '{}' cannot be null", cs.mainDiagonal, cs.antiDiagonal);
 
-        final boolean hasMain = N.notEmpty(mainDiagonal);
-        final boolean hasAnti = N.notEmpty(antiDiagonal);
+        final int mainLength = N.len(mainDiagonal);
+        final int antiLength = N.len(antiDiagonal);
+        N.checkArgument(mainLength == 0 || antiLength == 0 || mainLength == antiLength,
+                "The lengths of 'mainDiagonal' and 'antiDiagonal' must be the same: mainDiagonal length={}, antiDiagonal length={}", mainLength, antiLength);
 
-        N.checkArgument(!hasMain || !hasAnti || mainDiagonal.length == antiDiagonal.length,
-                "The lengths of 'mainDiagonal' and 'antiDiagonal' must be the same: mainDiagonal length={}, antiDiagonal length={}", N.len(mainDiagonal),
-                N.len(antiDiagonal));
-
-        if (!hasMain && !hasAnti) {
+        final int len = Math.max(mainLength, antiLength);
+        if (len == 0) {
             return EMPTY_BOOLEAN_MATRIX;
         }
 
-        final int len = hasMain ? mainDiagonal.length : antiDiagonal.length;
-        final boolean[][] result = newRows(len, len);
+        final boolean[][] result = new boolean[len][];
+        for (int i = 0; i < len; i++) {
+            final boolean[] row = new boolean[len];
 
-        if (hasMain && hasAnti) {
-            for (int i = 0, j = len - 1; i < len; i++, j--) {
-                final boolean[] row = result[i];
-                // Write anti-diagonal first so main-diagonal wins at the center cell when len is odd.
-                row[j] = antiDiagonal[i];
+            // Write the main diagonal last so it wins at the shared center of an odd-sized matrix.
+            if (antiLength != 0) {
+                row[len - 1 - i] = antiDiagonal[i];
+            }
+            if (mainLength != 0) {
                 row[i] = mainDiagonal[i];
             }
-        } else if (hasAnti) {
-            for (int i = 0, j = len - 1; i < len; i++, j--) {
-                result[i][j] = antiDiagonal[i];
-            }
-        } else {
-            for (int i = 0; i < len; i++) {
-                result[i][i] = mainDiagonal[i]; // NOSONAR
-            }
+
+            result[i] = row;
         }
 
         return wrapResult(result, len);
@@ -3189,12 +3178,13 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
         }
 
         final boolean[][] otherData = other.a;
-        final boolean[][] result = newRows(rowCount, columnCount);
+        final boolean[][] result;
 
         // Non-short-circuit '&': both operands are plain array reads with no side effects, and unlike
         // '&&' it compiles without a data-dependent branch, so the loop vectorizes (up to ~70x faster on
         // mixed data). 'or' uses '|' for the same reason.
         if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+            result = newRows(rowCount, columnCount);
             Matrices.forEachBlockInParallel(rowCount, columnCount, Byte.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final boolean[] row = a[i];
@@ -3207,14 +3197,17 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
                 }
             });
         } else {
+            result = new boolean[rowCount][];
             for (int i = 0; i < rowCount; i++) {
                 final boolean[] row = a[i];
                 final boolean[] otherRow = otherData[i];
-                final boolean[] resultRow = result[i];
+                final boolean[] resultRow = new boolean[columnCount];
 
                 for (int j = 0; j < columnCount; j++) {
                     resultRow[j] = row[j] & otherRow[j];
                 }
+
+                result[i] = resultRow;
             }
         }
 
@@ -3260,9 +3253,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
         }
 
         final boolean[][] otherData = other.a;
-        final boolean[][] result = newRows(rowCount, columnCount);
+        final boolean[][] result;
 
         if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+            result = newRows(rowCount, columnCount);
             Matrices.forEachBlockInParallel(rowCount, columnCount, Byte.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final boolean[] row = a[i];
@@ -3275,14 +3269,17 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
                 }
             });
         } else {
+            result = new boolean[rowCount][];
             for (int i = 0; i < rowCount; i++) {
                 final boolean[] row = a[i];
                 final boolean[] otherRow = otherData[i];
-                final boolean[] resultRow = result[i];
+                final boolean[] resultRow = new boolean[columnCount];
 
                 for (int j = 0; j < columnCount; j++) {
                     resultRow[j] = row[j] | otherRow[j];
                 }
+
+                result[i] = resultRow;
             }
         }
 
@@ -3324,9 +3321,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
         }
 
         final boolean[][] otherData = other.a;
-        final boolean[][] result = newRows(rowCount, columnCount);
+        final boolean[][] result;
 
         if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+            result = newRows(rowCount, columnCount);
             Matrices.forEachBlockInParallel(rowCount, columnCount, Byte.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final boolean[] row = a[i];
@@ -3339,14 +3337,17 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
                 }
             });
         } else {
+            result = new boolean[rowCount][];
             for (int i = 0; i < rowCount; i++) {
                 final boolean[] row = a[i];
                 final boolean[] otherRow = otherData[i];
-                final boolean[] resultRow = result[i];
+                final boolean[] resultRow = new boolean[columnCount];
 
                 for (int j = 0; j < columnCount; j++) {
                     resultRow[j] = row[j] ^ otherRow[j];
                 }
+
+                result[i] = resultRow;
             }
         }
 
@@ -3381,9 +3382,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             return newBlankResult(rowCount, columnCount);
         }
 
-        final boolean[][] result = newRows(rowCount, columnCount);
+        final boolean[][] result;
 
         if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+            result = newRows(rowCount, columnCount);
             Matrices.forEachBlockInParallel(rowCount, columnCount, Byte.BYTES, (fromRow, toRow, fromCol, toCol) -> {
                 for (int i = fromRow; i < toRow; i++) {
                     final boolean[] row = a[i];
@@ -3395,13 +3397,16 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
                 }
             });
         } else {
+            result = new boolean[rowCount][];
             for (int i = 0; i < rowCount; i++) {
                 final boolean[] row = a[i];
-                final boolean[] resultRow = result[i];
+                final boolean[] resultRow = new boolean[columnCount];
 
                 for (int j = 0; j < columnCount; j++) {
                     resultRow[j] = !row[j];
                 }
+
+                result[i] = resultRow;
             }
         }
 
@@ -3899,33 +3904,39 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * @see #boxed()
      */
     public IntMatrix toIntMatrix() {
-        if (rowCount == 0 && columnCount == 0) {
-            return IntMatrix.empty();
+        if (isEmpty()) {
+            return IntMatrix.newBlankResult(rowCount, columnCount);
         }
 
-        final int[][] result = IntMatrix.newRows(rowCount, columnCount);
+        final int[][] result;
+        if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+            result = IntMatrix.newRows(rowCount, columnCount);
+            Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+                for (int i = fromRow; i < toRow; i++) {
+                    final boolean[] sourceRow = a[i];
+                    final int[] targetRow = result[i];
 
-        if (!isEmpty()) {
-            if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final boolean[] row = a[i];
-                        final int[] resultRow = result[i];
-
-                        for (int j = fromCol; j < toCol; j++) {
-                            resultRow[j] = row[j] ? 1 : 0;
-                        }
-                    }
-                });
-            } else {
-                for (int i = 0; i < rowCount; i++) {
-                    final boolean[] row = a[i];
-                    final int[] resultRow = result[i];
-
-                    for (int j = 0; j < columnCount; j++) {
-                        resultRow[j] = row[j] ? 1 : 0;
+                    for (int j = fromCol; j < toCol; j++) {
+                        targetRow[j] = sourceRow[j] ? 1 : 0;
                     }
                 }
+            });
+        } else if (columnCount == 1) {
+            result = new int[rowCount][];
+            for (int i = 0; i < rowCount; i++) {
+                result[i] = new int[] { a[i][0] ? 1 : 0 };
+            }
+        } else {
+            result = new int[rowCount][];
+            for (int i = 0; i < rowCount; i++) {
+                final boolean[] sourceRow = a[i];
+                final int[] targetRow = new int[columnCount];
+
+                for (int j = 0; j < columnCount; j++) {
+                    targetRow[j] = sourceRow[j] ? 1 : 0;
+                }
+
+                result[i] = targetRow;
             }
         }
 

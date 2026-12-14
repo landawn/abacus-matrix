@@ -20,9 +20,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.IdentityHashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 
@@ -75,7 +73,10 @@ import com.landawn.abacus.util.stream.Stream;
  *
  * <p>{@link #equals(Object)} and {@link #hashCode()} use the contents of array-valued
  * cells. Corresponding cycles must refer back to the same nesting level within each cell.
- * Sharing a subarray between cells has no effect on equality.</p>
+ * Sharing a subarray between cells has no effect on equality. The matrix and its
+ * nested values must remain stable during comparison or hashing. Mutating a cell or
+ * a referenced object can change the hash code, so avoid such changes while using
+ * the matrix as a key in a hash table.</p>
  *
  * <p>{@link #map(Throwables.Function, Class)} selects the result element type even for an
  * empty matrix. Use a primitive mapping method such as {@link #mapToInt(Throwables.ToIntFunction)}
@@ -111,7 +112,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * Minimum row length for a bulk copy into a row-major array or list, or a transposed dataset column.
      * For shorter rows an element loop avoids per-row type checks and temporary collections.
      */
-    private static final int MIN_ROW_ARRAYCOPY_LENGTH = 16;
+    static final int MIN_ROW_ARRAYCOPY_LENGTH = 16;
 
     /**
      * Maximum row length for bulk additions in {@link #flatten()}, the row-major iterator's
@@ -127,7 +128,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     /** Limit the scratch storage retained after rendering a particularly large or deep array cell. */
     private static final int MAX_REUSABLE_CELL_CHARS = 1 << 16;
 
-    /** Bound each cache of completed arrays in a single cell. The flat index grows by powers of two. */
+    /** Bound each cache of completed arrays in a single cell. The indexes grow by powers of two. */
     private static final int ARRAY_CACHE_LIMIT = 1024;
 
     /** The outer array's runtime component type, used for type-compatible result allocation. */
@@ -859,8 +860,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * Creates a square matrix with values on both diagonals.
      * The main diagonal runs from upper-left to lower-right, and the anti-diagonal
      * runs from upper-right to lower-left. If diagonals intersect (odd dimension),
-     * the main diagonal value takes precedence. At least one diagonal must be non-{@code null},
-     * and two non-empty diagonals must have the same length.
+     * the main diagonal value takes precedence even when it is {@code null}. At least
+     * one diagonal must be non-{@code null}. Two non-empty diagonals must have the same
+     * length. If only one is non-empty, it alone supplies the values.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -907,10 +909,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * Creates a square matrix with values on one or both diagonals and exact, uniform runtime
      * element storage. The main diagonal runs from upper-left to lower-right, and the anti-diagonal
      * runs from upper-right to lower-left. All off-diagonal cells are {@code null}. If the diagonals
-     * intersect (odd dimension), the main-diagonal value takes precedence at the center cell. At
-     * least one diagonal must be non-{@code null}, and two non-empty diagonals must have the same
-     * length; supplying empty diagonals (or one {@code null} and one empty diagonal) produces a typed
-     * {@code 0 x 0} matrix.
+     * intersect (odd dimension), the main-diagonal value takes precedence even when it is
+     * {@code null}. At least one diagonal must be non-{@code null}. Two non-empty diagonals
+     * must have the same length. If only one is non-empty, it alone supplies the values.
+     * If neither contains any entries, the result is a typed {@code 0 x 0} matrix.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2476,7 +2478,8 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
 
     /**
      * Creates an int matrix by applying an int-valued function to each element.
-     * This is one of the most commonly used primitive type conversions.
+     * The mapper also receives {@code null} cells. For example, {@code s -> s == null ? 0 : s.length()}
+     * maps missing strings to zero.
      * The operation may be performed in parallel for large matrices. If parallelized, the supplied function must be thread-safe.
      * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
      *
@@ -3934,7 +3937,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /** Skip the temporary collection and array for narrow rows and bound their size for wide rows. */
-    private static <T> List<T> copyRowToList(final T[] row) {
+    static <T> List<T> copyRowToList(final T[] row) {
         if (row.length >= MIN_ROW_ARRAYCOPY_LENGTH && row.length <= MAX_BULK_ADD_ROW_LENGTH) {
             return new ArrayList<>(java.util.Arrays.asList(row));
         }
@@ -5213,6 +5216,68 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             }
 
             /**
+             * Copies into a backing row without snapshotting the selected columns.
+             * Only a covariant row from a legacy matrix can reject a value.
+             */
+            private void copyToAliasedRow(final Object[] target, final int len) {
+                final T[][] source = rows;
+                final Class<?> type = target.getClass().getComponentType();
+                int endRow = 0;
+                int endColumn = toColumnIndex;
+                int count = len;
+                Object rejected = null;
+
+                if (!type.isAssignableFrom(elementType)) {
+                    // Find the first rejection in encounter order before reordering stores. Only
+                    // its predecessors may be written, and the rejected cell must remain unread.
+                    int row = i;
+                    int column = j;
+                    for (int k = 0; k < len; k++) {
+                        final T value = source[row][column];
+                        if (value != null && !type.isInstance(value)) {
+                            rejected = value;
+                            endRow = row;
+                            endColumn = column;
+                            count = k;
+                            break;
+                        }
+                        if (++row == rowsLen) {
+                            row = 0;
+                            column++;
+                        }
+                    }
+                }
+
+                // In column-major order the destination index minus the source column never
+                // decreases. Copy the suffix that moves right backwards, then the remaining
+                // prefix forwards. No store can overwrite a column that is still needed.
+                int row = endRow == 0 ? rowsLen - 1 : endRow - 1;
+                int column = endRow == 0 ? endColumn - 1 : endColumn;
+                while (count - 1 > column) {
+                    target[--count] = source[row][column];
+                    if (--row < 0) {
+                        row = rowsLen - 1;
+                        column--;
+                    }
+                }
+                row = i;
+                column = j;
+                for (int k = 0; k < count; k++) {
+                    target[k] = source[row][column];
+                    if (++row == rowsLen) {
+                        row = 0;
+                        column++;
+                    }
+                }
+
+                i = endRow;
+                j = endColumn;
+                if (rejected != null) {
+                    throw new ArrayStoreException(rejected.getClass().getName());
+                }
+            }
+
+            /**
              * {@inheritDoc}
              *
              * <p>If the destination is a live backing row, preserve unread source cells during
@@ -5251,20 +5316,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
 
                     for (int r = aliasScanStart; r < rowsLen; r++) {
                         if (localRows[r] == c) {
-                            // Only this row can change. Save its selected columns, not the entire
-                            // result. Advancing after each store keeps a rejected value unconsumed.
-                            final int firstColumn = j;
-                            final T[] saved = java.util.Arrays.copyOfRange(localRows[r], firstColumn, toColumnIndex);
-
-                            for (int k = 0; k < len; k++) {
-                                c[k] = (A) (i == r ? saved[j - firstColumn] : localRows[i][j]);
-
-                                if (++i >= rowsLen) {
-                                    i = 0;
-                                    j++;
-                                }
-                            }
-
+                            copyToAliasedRow(c, len);
                             rows = null;
 
                             if (c.length > len) {
@@ -5425,18 +5477,8 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             return emptyInnerStreams(toRowIndex - fromRowIndex, Stream::empty);
         }
 
-        return IndexedStreamIterator.stream(a, fromRowIndex, toRowIndex, (rows, index) -> rowStream(rows[index]));
-    }
-
-    /** Retain only the selected physical row, even if matrix rows are swapped before consumption. */
-    @SuppressWarnings("unchecked")
-    private static <T> Stream<T> rowStream(final T[] row) {
-        if (row.length < MIN_ROW_ARRAYCOPY_LENGTH) {
-            return IndexedStreamIterator.row(row);
-        }
-
-        // Longer rows benefit from the row-major iterator's bulk copies into compatible arrays.
-        return rowMajorStream((T[][]) new Object[][] { row }, 0, 1, row.length);
+        // Keep only the selected physical row. The direct reader also handles wide bulk copies.
+        return IndexedStreamIterator.stream(a, fromRowIndex, toRowIndex, (rows, index) -> IndexedStreamIterator.row(rows[index]));
     }
 
     /**
@@ -5953,9 +5995,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * back to an enclosing array within a cell contributes the zero-based nesting depth
      * of that array. Nested arrays are traversed without recursion, even for long cycles.
      * Shared subarrays contribute at every position, even when their hashes are reused.
-     * A branch that refers back to enclosing arrays can reuse a result only while
-     * all those references resolve to the same ancestors. Each cell has separate cache
-     * limits for flat arrays and for branches depending on zero, one or several active ancestors.
+     * A shared branch can reuse a hash only while its references to enclosing arrays
+     * resolve to the same ancestors. Cached hashes expire at the end of each cell, so
+     * a later call reflects changes to nested arrays.
      * A matrix with zero rows and a positive column count incorporates
      * its column count because the outer array cannot encode the width.
      *
@@ -5991,7 +6033,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
         final boolean flat = !canHoldArrayElement(elementType);
         IdentityHashMap<Object[], ArrayFrame> path = null;
         ArrayFrame root = null;
-        FlatLeaves leaves = null;
+        ArrayCache cache = null;
         int result = 1;
 
         for (final T[] row : a) {
@@ -6006,9 +6048,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                         if (root == null) {
                             root = new ArrayFrame(null);
                             path = new IdentityHashMap<>(4);
-                            leaves = new FlatLeaves();
+                            cache = new ArrayCache();
                         }
-                        rowHash = 31 * rowHash + arrayHashCode(array, root, path, leaves);
+                        rowHash = 31 * rowHash + arrayHashCode(array, root, path, cache);
                     } else {
                         rowHash = 31 * rowHash + N.deepHashCode(value);
                     }
@@ -6133,8 +6175,16 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             }
             // Every cached child meets the branch threshold. Count that work even
             // when all the children of a short shared parent are cache hits.
-            slots = MIN_CACHE_SLOTS;
+            countChildSlots(MIN_CACHE_SLOTS);
             return true;
+        }
+
+        void countChildSlots(final byte childSlots) {
+            // Descendants only have to reach the branch threshold. Preserve the work
+            // already counted for a wide parent or a large primitive array beside a child.
+            if (slots < MIN_CACHE_SLOTS) {
+                slots = (byte) Math.min(MIN_CACHE_SLOTS, slots + childSlots);
+            }
         }
 
         void countLeafSlots(final Object value) {
@@ -6145,9 +6195,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
         }
 
         boolean cacheableBranch() {
+            // One reference child can sit beside a costly primitive array or many scalars.
+            // Use the higher threshold for that case so thin wrapper chains stay uncached.
+            final int threshold = childCount == 1 ? MIN_LEAF_CACHE_SLOTS : MIN_CACHE_SLOTS;
             // Once one of several targets is inside this branch, moving only part of the
             // cycle would require separate hash weights for each target. Revisit it instead.
-            return childCount > 1 && !fixedDepth && slots >= MIN_CACHE_SLOTS && (cycleTarget == deepestTarget || deepestTarget.depth < depth)
+            return childCount > 0 && !fixedDepth && slots >= threshold && (cycleTarget == deepestTarget || deepestTarget.depth < depth)
                     && (backEdges == null || backEdges.size() < MAX_BACK_EDGES);
         }
 
@@ -6182,12 +6235,8 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             ancestorWeight = 31 * ancestorWeight + externalWeight;
         }
 
-        void complete(final FlatLeaves leaves) {
+        void complete(final ArrayCache cache) {
             scope = null; // Descendant results tied to this occurrence expire before the frame is reused.
-            if (childCount == 0 && !fixedDepth && slots >= MIN_LEAF_CACHE_SLOTS) {
-                // A large primitive table can be shared through many different singleton wrappers.
-                leaves.add(this);
-            }
             if (cycleTarget == this) {
                 // Normalize before caching. Moving the cycle shifts its back references too.
                 depthWeight += ancestorWeight;
@@ -6198,8 +6247,13 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                     parent.dependOn(deepestTarget);
                 }
             }
-            // Only the threshold matters. Saturate before a shared graph can overflow the counter.
-            parent.slots = (byte) Math.min(MIN_CACHE_SLOTS, parent.slots + slots);
+            if (childCount == 0 && !fixedDepth && slots >= MIN_LEAF_CACHE_SLOTS) {
+                // A large primitive table can be shared through many different singleton wrappers.
+                cache.leaves.add(this);
+            } else if (cacheableBranch()) {
+                cache.addBranch(this);
+            }
+            parent.countChildSlots(slots);
             parent.childComplete = true;
         }
     }
@@ -6210,13 +6264,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
         static final ArrayScope INDEPENDENT = new ArrayScope(null, null, null);
     }
 
-    // Cache flat leaves separately from branches. Their results have no depth terms.
-    // Reuse both slots and the optional index across cells, but never their contents.
-    private static final class FlatLeaves {
+    // Reuse slots and their optional index across cells of one comparison or hash operation,
+    // but never reuse a result across cells. Match both identities even when one side shares
+    // a subarray and the other side contains separate copies.
+    private static final class RecentArrays {
         private static final int LINEAR_LIMIT = 4;
 
-        private FlatLeaf[] slots = new FlatLeaf[LINEAR_LIMIT];
-        private FlatLeaf[] buckets;
+        private CachedArray[] slots = new CachedArray[LINEAR_LIMIT];
+        private CachedArray[] buckets;
         private int size;
         private int hand;
 
@@ -6232,17 +6287,17 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             hand = 0;
         }
 
-        FlatLeaf get(final Object[] left, final Object[] right) {
+        CachedArray get(final Object[] left, final Object[] right) {
             if (size <= LINEAR_LIMIT) {
                 for (int i = 0; i < size; i++) {
-                    final FlatLeaf slot = slots[i];
+                    final CachedArray slot = slots[i];
                     if (slot.left == left && slot.right == right) {
                         slot.reused = true;
                         return slot;
                     }
                 }
             } else {
-                for (FlatLeaf slot = buckets[bucket(left, right)]; slot != null; slot = slot.next) {
+                for (CachedArray slot = buckets[bucket(left, right)]; slot != null; slot = slot.next) {
                     if (slot.left == left && slot.right == right) {
                         slot.reused = true;
                         return slot;
@@ -6253,19 +6308,20 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
         }
 
         void add(final ArrayFrame frame) {
-            final FlatLeaf slot;
+            final CachedArray slot;
             if (size < ARRAY_CACHE_LIMIT) {
                 if (size == slots.length) {
                     slots = java.util.Arrays.copyOf(slots, 2 * size);
-                    buckets = new FlatLeaf[slots.length];
+                    buckets = new CachedArray[slots.length];
                     for (int i = 0; i < size; i++) {
                         link(slots[i]);
                     }
                 }
                 if (slots[size] == null) {
-                    slots[size] = new FlatLeaf();
+                    slots[size] = new CachedArray();
                 }
-                slot = slots[size++];
+                slot = slots[size];
+                slot.index = size++;
             } else {
                 // Clock replacement protects a frequently visited table during a long scan.
                 // Clear the reference bit on the first pass and evict only an unused slot.
@@ -6275,31 +6331,40 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                 }
                 slot = slots[hand];
                 hand = (hand + 1) % ARRAY_CACHE_LIMIT;
-                if (slot.previous == null) {
-                    buckets[slot.bucket] = slot.next;
-                } else {
-                    slot.previous.next = slot.next;
-                }
-                if (slot.next != null) {
-                    slot.next.previous = slot.previous;
-                }
+                unlink(slot);
             }
             slot.left = frame.left;
             slot.right = frame.right;
-            slot.hash = frame.hash;
+            slot.hashAtZero = frame.hash - frame.depth * frame.depthWeight;
+            slot.depthWeight = frame.depthWeight;
+            slot.ancestorWeight = frame.ancestorWeight;
+            slot.scope = frame.cacheScope();
             slot.reused = false;
             if (buckets != null) {
                 link(slot);
             }
         }
 
+        void remove(final CachedArray slot) {
+            if (buckets != null) {
+                unlink(slot);
+            }
+            // Keep active entries packed for small linear searches, even if an
+            // expired entry is removed from the middle of a collision chain.
+            final CachedArray last = slots[--size];
+            last.index = slot.index;
+            slots[last.index] = last;
+            slot.index = size;
+            slots[size] = slot;
+        }
+
         private int bucket(final Object[] left, final Object[] right) {
             // When the two cells share a table, the pair hash is a multiple of 32.
-            final int hash = ArrayPair.hash(left, right);
+            final int hash = 31 * System.identityHashCode(left) + System.identityHashCode(right);
             return (hash ^ (hash >>> 16)) & (buckets.length - 1);
         }
 
-        private void link(final FlatLeaf slot) {
+        private void link(final CachedArray slot) {
             slot.bucket = bucket(slot.left, slot.right);
             slot.previous = null;
             slot.next = buckets[slot.bucket];
@@ -6308,56 +6373,95 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             }
             buckets[slot.bucket] = slot;
         }
+
+        private void unlink(final CachedArray slot) {
+            if (slot.previous == null) {
+                buckets[slot.bucket] = slot.next;
+            } else {
+                slot.previous.next = slot.next;
+            }
+            if (slot.next != null) {
+                slot.next.previous = slot.previous;
+            }
+        }
     }
 
-    private static final class FlatLeaf {
+    private static final class CachedArray {
         Object[] left;
         Object[] right;
-        int hash;
+        // Moving a branch shifts internal cycles. Active ancestors retain their absolute depths.
+        int hashAtZero;
+        int depthWeight;
+        int ancestorWeight;
+        ArrayScope scope;
+        int index;
         int bucket;
         boolean reused;
-        FlatLeaf previous;
-        FlatLeaf next;
+        CachedArray previous;
+        CachedArray next;
+
+        int hashAtDepth(final int depth) {
+            return hashAtZero + depth * depthWeight;
+        }
     }
 
-    // Short-lived cycles can fill an entire cache between visits to a shared branch,
-    // doubling the work at every level. Even a branch tied to one ancestor can outlive
-    // thousands of cycles tied to that ancestor and a more deeply nested array.
-    private static final class ArrayCache<K, V> {
+    // Keep flat tables and branches with different lifetimes separate. Short-lived cycles
+    // can otherwise evict the same shared branch between visits, doubling the work at every level.
+    private static final class ArrayCache {
         private static final int INDEPENDENT = 0;
         private static final int ONE_ANCESTOR = 1;
         private static final int SEVERAL_ANCESTORS = 2;
+        private static final int SCOPE_COUNT = 3;
 
-        @SuppressWarnings("unchecked")
-        private final RecentArrays<K, V>[] groups = (RecentArrays<K, V>[]) new RecentArrays<?, ?>[3];
+        private final RecentArrays leaves = new RecentArrays();
+        private RecentArrays[] branches;
 
-        void put(final ArrayFrame frame, final K key, final V value) {
-            final int group;
-            if (frame.cycleTarget == null || frame.cycleTarget == frame) {
-                group = INDEPENDENT;
-            } else {
-                group = frame.cycleTarget == frame.deepestTarget ? ONE_ANCESTOR : SEVERAL_ANCESTORS;
-            }
-
-            // Entering a cycle through another member can change its dependencies.
-            // Keep only the latest traversal so an expired entry cannot hide it.
-            for (int i = 0; i < groups.length; i++) {
-                if (i != group && groups[i] != null) {
-                    groups[i].remove(key);
+        void clear() {
+            leaves.clear();
+            if (branches != null) {
+                for (final RecentArrays group : branches) {
+                    if (group != null) {
+                        group.clear();
+                    }
                 }
             }
-            if (groups[group] == null) {
-                groups[group] = new RecentArrays<>();
-            }
-            groups[group].put(key, value);
         }
 
-        V get(final K key) {
-            for (final RecentArrays<K, V> group : groups) {
+        void addBranch(final ArrayFrame frame) {
+            final int scope;
+            if (frame.cycleTarget == null || frame.cycleTarget == frame) {
+                scope = INDEPENDENT;
+            } else {
+                scope = frame.cycleTarget == frame.deepestTarget ? ONE_ANCESTOR : SEVERAL_ANCESTORS;
+            }
+
+            // Within each scope, keep costly single-child arrays from evicting a shared branch.
+            // Revisiting both sides of an evicted branch can double the traversal at every level.
+            final int group = frame.childCount == 1 ? SCOPE_COUNT + scope : scope;
+            if (branches == null) {
+                branches = new RecentArrays[2 * SCOPE_COUNT];
+            }
+            if (branches[group] == null) {
+                branches[group] = new RecentArrays();
+            }
+            branches[group].add(frame);
+        }
+
+        CachedArray findBranch(final ArrayFrame parent, final Object[] left, final Object[] right) {
+            if (branches == null || left.length < 2) {
+                return null;
+            }
+            for (final RecentArrays group : branches) {
                 if (group != null) {
-                    final V result = group.get(key);
-                    if (result != null) {
-                        return result;
+                    final CachedArray entry = group.get(left, right);
+                    if (entry != null) {
+                        if (parent.tryReuse(entry.scope)) {
+                            return entry;
+                        }
+                        // Entering a cycle through another member can change its dependencies.
+                        // Remove the old entry before the new traversal can store it in another group.
+                        group.remove(entry);
+                        return null;
                     }
                 }
             }
@@ -6365,31 +6469,8 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
         }
     }
 
-    // A wide tree can have millions of eligible arrays without sharing any of them.
-    private static final class RecentArrays<K, V> extends LinkedHashMap<K, V> {
-        private static final long serialVersionUID = 1L;
-
-        RecentArrays() {
-            super(16, 0.75f, true);
-        }
-
-        @Override
-        protected boolean removeEldestEntry(final Map.Entry<K, V> eldest) {
-            return size() > ARRAY_CACHE_LIMIT;
-        }
-    }
-
-    // Moving a branch shifts internal cycles. References to an active ancestor retain
-    // their absolute depth until the traversal finishes that ancestor.
-    private record ArrayHash(int atDepthZero, int depthWeight, int ancestorWeight, ArrayScope scope) {
-        int atDepth(final int depth) {
-            return atDepthZero + depth * depthWeight;
-        }
-    }
-
-    private static int arrayHashCode(final Object[] array, final ArrayFrame root, final IdentityHashMap<Object[], ArrayFrame> path, final FlatLeaves leaves) {
-        leaves.clear();
-        ArrayCache<Object[], ArrayHash> completed = null;
+    private static int arrayHashCode(final Object[] array, final ArrayFrame root, final IdentityHashMap<Object[], ArrayFrame> path, final ArrayCache cache) {
+        cache.clear();
         ArrayFrame frame = root;
         frame.reset(array, null);
         path.put(array, frame);
@@ -6401,14 +6482,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                     return frame.hash;
                 }
 
-                frame.complete(leaves);
-                if (frame.cacheableBranch()) {
-                    if (completed == null) {
-                        completed = new ArrayCache<>();
-                    }
-                    completed.put(frame, frame.left,
-                            new ArrayHash(frame.hash - frame.depth * frame.depthWeight, frame.depthWeight, frame.ancestorWeight, frame.cacheScope()));
-                }
+                frame.complete(cache);
                 frame = frame.parent;
                 frame.addHash(frame.child.hash, frame.child.depthWeight, frame.child.ancestorWeight);
                 continue;
@@ -6421,20 +6495,18 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                     frame.addHash(frame.child.hash, frame.child.depthWeight, frame.child.ancestorWeight);
                     continue;
                 }
-                final FlatLeaf leaf = leaves.get(child, null);
+                final CachedArray leaf = cache.leaves.get(child, null);
                 if (leaf != null) {
-                    frame.slots = ArrayFrame.MIN_CACHE_SLOTS;
-                    frame.addHash(leaf.hash, 0, 0);
+                    frame.countChildSlots(ArrayFrame.MIN_CACHE_SLOTS);
+                    frame.addHash(leaf.hashAtZero, 0, 0);
                     continue;
                 }
                 final ArrayFrame ancestor = path.get(child);
                 if (ancestor == null) {
-                    if (completed != null && child.length > 1) {
-                        final ArrayHash hash = completed.get(child);
-                        if (hash != null && frame.tryReuse(hash.scope())) {
-                            frame.addHash(hash.atDepth(frame.depth + 1), hash.depthWeight(), hash.ancestorWeight());
-                            continue;
-                        }
+                    final CachedArray branch = cache.findBranch(frame, child, null);
+                    if (branch != null) {
+                        frame.addHash(branch.hashAtDepth(frame.depth + 1), branch.depthWeight, branch.ancestorWeight);
+                        continue;
                     }
                     frame = frame.descend(child, null);
                     path.put(child, frame);
@@ -6461,8 +6533,8 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * Sharing a subarray or storing independent copies gives the same result as long as
      * the copies preserve which enclosing arrays the cycles refer to.
      * Comparisons that depend on enclosing arrays can be reused only while all the
-     * corresponding pairs of ancestors remain on the traversal path. Each cell has separate cache
-     * limits for flat arrays and for branches depending on zero, one or several active ancestors.
+     * corresponding pairs of ancestors remain on the traversal path. The next cell and
+     * each subsequent call start with a fresh set of comparisons.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6506,7 +6578,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             }
 
             ArrayFrame root = null;
-            FlatLeaves leaves = null;
+            ArrayCache cache = null;
             IdentityHashMap<Object[], ArrayFrame> leftPath = null;
             IdentityHashMap<Object[], ArrayFrame> rightPath = null;
 
@@ -6527,11 +6599,11 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                     if (x instanceof Object[] xs && y instanceof Object[] ys) {
                         if (root == null) {
                             root = new ArrayFrame(null);
-                            leaves = new FlatLeaves();
+                            cache = new ArrayCache();
                             leftPath = new IdentityHashMap<>(4);
                             rightPath = new IdentityHashMap<>(4);
                         }
-                        if (!arrayEquals(xs, ys, root, leftPath, rightPath, leaves)) {
+                        if (!arrayEquals(xs, ys, root, leftPath, rightPath, cache)) {
                             return false;
                         }
                     } else if (!Objects.deepEquals(x, y)) {
@@ -6546,41 +6618,17 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
         return false;
     }
 
-    // Match both arrays by identity. A shared array on one side may correspond to
-    // distinct arrays on the other side at different points in the traversal.
-    private static final class ArrayPair {
-        Object[] left;
-        Object[] right;
-
-        ArrayPair(final Object[] left, final Object[] right) {
-            this.left = left;
-            this.right = right;
-        }
-
-        static int hash(final Object[] left, final Object[] right) {
-            return 31 * System.identityHashCode(left) + System.identityHashCode(right);
-        }
-
-        @Override
-        public int hashCode() {
-            return hash(left, right);
-        }
-
-        @Override
-        public boolean equals(final Object obj) {
-            return obj instanceof ArrayPair pair && left == pair.left && right == pair.right;
-        }
+    // A back edge depends on the identity of both sources, even for arrays with equal contents.
+    private record ArrayPair(Object[] left, Object[] right) {
     }
 
     private static boolean arrayEquals(final Object[] left, final Object[] right, final ArrayFrame root, final IdentityHashMap<Object[], ArrayFrame> leftPath,
-            final IdentityHashMap<Object[], ArrayFrame> rightPath, final FlatLeaves leaves) {
+            final IdentityHashMap<Object[], ArrayFrame> rightPath, final ArrayCache cache) {
         if (left.length != right.length) {
             return false;
         }
 
-        leaves.clear();
-        ArrayCache<ArrayPair, ArrayScope> completed = null;
-        ArrayPair probe = null;
+        cache.clear();
         ArrayFrame frame = root;
         frame.reset(left, right);
         leftPath.put(left, frame);
@@ -6593,15 +6641,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                 if (frame.parent == null) {
                     return true;
                 }
-                frame.complete(leaves);
-                if (frame.cacheableBranch()) {
-                    if (completed == null) {
-                        completed = new ArrayCache<>();
-                        // The mutable lookup key is never inserted in the map.
-                        probe = new ArrayPair(null, null);
-                    }
-                    completed.put(frame, new ArrayPair(frame.left, frame.right), frame.cacheScope());
-                }
+                frame.complete(cache);
                 frame = frame.parent;
                 continue;
             }
@@ -6614,8 +6654,8 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                 if (frame.childComplete && xs == frame.child.left && ys == frame.child.right) {
                     continue;
                 }
-                if (leaves.get(xs, ys) != null) {
-                    frame.slots = ArrayFrame.MIN_CACHE_SLOTS;
+                if (cache.leaves.get(xs, ys) != null) {
+                    frame.countChildSlots(ArrayFrame.MIN_CACHE_SLOTS);
                     continue;
                 }
                 final ArrayFrame ancestor = leftPath.get(xs);
@@ -6624,13 +6664,8 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                 }
 
                 if (ancestor == null) {
-                    if (completed != null && xs.length > 1) {
-                        probe.left = xs;
-                        probe.right = ys;
-                        final ArrayScope cached = completed.get(probe);
-                        if (cached != null && frame.tryReuse(cached)) {
-                            continue;
-                        }
+                    if (cache.findBranch(frame, xs, ys) != null) {
+                        continue;
                     }
                     frame = frame.descend(xs, ys);
                     leftPath.put(xs, frame);

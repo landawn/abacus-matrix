@@ -31,6 +31,7 @@ import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.InternalUtil;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.Numbers;
 import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.Sheet.Point;
 import com.landawn.abacus.util.Throwables;
@@ -47,14 +48,19 @@ import com.landawn.abacus.util.stream.Stream;
  * {@link #unsafeBackingArray()} copies the outer array and shares the rows. Methods with
  * the {@code Copy} suffix, such as {@link #rowCopy(int)}, {@link #columnCopy(int)} and
  * {@link #mainDiagonalCopy()}, return independent arrays. {@link #flatten()} and {@link #copy()}
- * also allocate independent storage.
- * For a {@link Matrix} these copies still share the referenced objects.</p>
+ * also provide independent cell storage. For a {@link Matrix} these copies still share the
+ * referenced objects. A primitive {@code 0 x 0} result may reuse the type's empty instance.</p>
  *
  * <p>{@link #reshape(int, int)} preserves the cell count and row-major order.
  * {@link #reshapeAndPad(int, int)} can add cells. {@link #resize(int, int)} preserves
  * the overlapping rows and columns at their original coordinates. A matrix with zero
  * rows or columns is empty, and its other dimension still matters. For example,
  * transposing a {@code 0 x N} matrix produces an {@code N x 0} matrix.</p>
+ *
+ * <p>Both dimensions are {@code int} values. Their product, {@link #elementCount()}, is a
+ * {@code long}. A matrix can therefore hold more cells than a single Java array or list can
+ * represent. Use {@link #rowStreams()} or {@link #forEachIndices(Throwables.IntBiConsumer)}
+ * to process such a matrix without flattening it.</p>
  *
  * <h2>Mutation and traversal</h2>
  *
@@ -255,6 +261,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * instead of allocating a {@link RowIdentityIndex}.
      */
     static final int SMALL_ROW_IDENTITY_SCAN_LIMIT = 16;
+
+    /** Keep permutation scratch bounded even when a single row spans many megabytes. */
+    private static final int MAX_ROW_COPY_CHUNK = 8192;
 
     /** Tile edge size for cache-blocked transpose and 90/270-degree rotations on large matrices. */
     static final int TRANSPOSE_TILE_SIZE = 32;
@@ -554,7 +563,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             // In a downward move the first destination row is also a later source row.
             // Find its offset only within the part that could overlap.
             final int shift = lastIndexOfRow(source, a[destRowIndex], 1, Math.min(destRowIndex + 1, rows));
-            if (shift > 0 && canMoveRowsDown(source, destRowIndex, shift, rows)) {
+            if (shift > 0 && canCopyRowRun(source, 0, destRowIndex - shift, destRowIndex, rows)) {
                 // Read from our private row table. With covariant arrays, writing a row
                 // can even overwrite entries of the caller's outer source array.
                 for (int i = destRowIndex + rows - 1; i >= destRowIndex; i--) {
@@ -564,8 +573,10 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             }
         }
 
-        // For narrow rows an extra identity pass costs more than the prefixes it could save.
-        if (rows > 2 && columns >= 16 && destColumnIndex < columns && copyRowPermutation(source, destRowIndex, destColumnIndex, rows, columns)) {
+        // Even a one-column rotation can otherwise require a saved array for nearly every row.
+        // Avoid the extra permutation check for small rectangles.
+        if (rows > 1 && (columns >= 16 || rows > SMALL_ROW_IDENTITY_SCAN_LIMIT) && destColumnIndex < columns
+                && copyRowPermutation(source, destRowIndex, destColumnIndex, rows, columns)) {
             return;
         }
 
@@ -573,7 +584,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
-     * Copies a permutation of the destination rows in cycles, using one scratch row. A shift
+     * Copies a permutation of the destination rows in cycles, using a bounded buffer. A shift
      * with wraparound would otherwise save almost the whole rectangle before the first write.
      * Return false without writing if the general, ordered copy is needed.
      */
@@ -595,8 +606,24 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
         // The first moved row must appear later on both sides. Reject unrelated arrays
         // and contiguous upward moves without building an index.
         final A firstRow = source[first];
-        if (length(firstRow) != columnCount || lastIndexOfRow(a, firstRow, start + first + 1, start + rows) < 0
-                || lastIndexOfRow(source, a[start + first], first + 1, rows) < 0) {
+        if (length(firstRow) != columnCount) {
+            return false;
+        }
+        final int pivot = lastIndexOfRow(a, firstRow, start + first + 1, start + rows);
+        if (pivot < 0) {
+            return false;
+        }
+
+        // A rotation consists of two contiguous runs. Validate both before writing, then
+        // derive the next row from the shift, without a row index or a visited array.
+        final int shift = pivot - start;
+        final int split = rows - shift;
+        if (first == 0 && source[split] == a[start] && canCopyRowRun(source, 0, pivot, start, split)
+                && canCopyRowRun(source, split, start, start + split, shift)) {
+            rotateRowCycles(a, start, column, rows, null, shift);
+            return true;
+        }
+        if (lastIndexOfRow(source, a[start + first], first + 1, rows) < 0) {
             return false;
         }
 
@@ -711,31 +738,58 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             origin[destination] = i + 1;
         }
 
+        rotateRowCycles(target, start, column, rows, origin, 0);
+        return true;
+    }
+
+    /** An explicit permutation uses one-based origins. A rotation needs only its positive shift. */
+    private void rotateRowCycles(final Object[] target, final int start, final int column, final int rows, final int[] origin, final int shift) {
+        // Adding shift modulo rows visits exactly one residue class modulo gcd(rows, shift).
+        // Its smallest index starts the cycle. Other permutations mark visited rows in origin.
+        final int starts = origin == null ? Numbers.gcd(rows, shift) : rows;
+        final int split = rows - shift;
         // Allocate from the matrix type since different cycles may contain different row subtypes.
         final int columns = columnCount - column;
-        final Object scratch = java.lang.reflect.Array.newInstance(elementType, columns);
-        for (int i = 0; i < rows; i++) {
-            if (origin[i] == 0) {
+        final int chunkSize = Math.min(columns, MAX_ROW_COPY_CHUNK);
+        final Object scratch = java.lang.reflect.Array.newInstance(elementType, chunkSize);
+        for (int i = 0; i < starts; i++) {
+            if (origin != null && origin[i] == 0) {
                 continue;
             }
 
-            if (origin[i] == i + 1) {
+            if (origin != null && origin[i] == i + 1) {
                 if (column != 0) {
                     System.arraycopy(target[start + i], 0, target[start + i], column, columns);
                 }
                 continue;
             }
 
-            System.arraycopy(target[start + i], 0, scratch, 0, columns);
-            int current = i;
-            do {
-                final int next = origin[current] - 1;
-                origin[current] = 0;
-                System.arraycopy(next == i ? scratch : target[start + next], 0, target[start + current], column, columns);
-                current = next;
-            } while (current != i);
+            // A positive column offset shifts every row to the right. Rotate the rightmost
+            // chunk first so no write can reach a chunk we still need to read. Keep the
+            // cycle intact until its final chunk, then mark all its rows as visited.
+            for (int end = columns; end > 0;) {
+                final int count = Math.min(end, chunkSize);
+                final int from = end - count;
+                System.arraycopy(target[start + i], from, scratch, 0, count);
+
+                int current = i;
+                do {
+                    final int next;
+                    if (origin == null) {
+                        // Compute (current + shift) % rows without overflowing int.
+                        next = current < split ? current + shift : current - split;
+                    } else {
+                        next = origin[current] - 1;
+                        if (from == 0) {
+                            origin[current] = 0;
+                        }
+                    }
+                    System.arraycopy(next == i ? scratch : target[start + next], next == i ? 0 : from, target[start + current], column + from, count);
+                    current = next;
+                } while (current != i);
+                end = from;
+            }
         }
-        return true;
     }
 
     /**
@@ -744,11 +798,11 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      */
     abstract void copyRowsForward(A[] source, int destRowIndex, int destColumnIndex, int rows, int columns);
 
-    /** A contiguous source can be moved bottom-up only if no store can fail out of order. */
-    private boolean canMoveRowsDown(final A[] source, final int destRowIndex, final int shift, final int rows) {
-        for (int i = 0; i < rows; i++) {
-            final A row = a[destRowIndex - shift + i];
-            if (source[i] != row || (!elementType.isPrimitive() && !a[destRowIndex + i].getClass().isAssignableFrom(row.getClass()))) {
+    /** A contiguous run of backing rows can be copied out of order only if no store can fail. */
+    private boolean canCopyRowRun(final A[] source, final int offset, final int from, final int to, final int count) {
+        for (int i = 0; i < count; i++) {
+            final A row = a[from + i];
+            if (source[offset + i] != row || (!elementType.isPrimitive() && !a[to + i].getClass().isAssignableFrom(row.getClass()))) {
                 return false;
             }
         }
@@ -1781,18 +1835,10 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     public abstract M rotate270();
 
     /**
-     * Returns a new matrix that is the transpose of this matrix.
-     * The transpose operation swaps rows and columns, so the element at position {@code (i, j)}
-     * in the original matrix appears at position {@code (j, i)} in the transposed matrix. The resulting
-     * matrix has dimensions swapped ({@code rowCount × columnCount} becomes {@code columnCount × rowCount}).
-     * The original matrix is not modified. A primitive {@code 0 x 0} result is canonicalized to its
-     * type's shared empty instance.
-     *
-     * <p>Transpose formula: element at position {@code (i, j)} in the original matrix
-     * moves to position {@code (j, i)} in the transposed matrix.</p>
-     *
-     * <p>The transpose is a fundamental matrix operation used in linear algebra,
-     * statistics, and many matrix algorithms.</p>
+     * Returns a transpose with independent cell storage. Each element at {@code (i, j)}
+     * appears at {@code (j, i)} in the result. This also swaps the dimensions of empty
+     * matrices, so the transpose of a {@code 0 x 3} matrix has three empty rows.
+     * A primitive {@code 0 x 0} result uses its type's shared empty instance.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1925,7 +1971,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * {@code '\0'} for char, {@code null} for objects).
      * The original matrix is not modified.
      *
-     * <p>The new row count is calculated as: {@code ceiling(elementCount / newColumnCount)}</p>
+     * <p>The new row count is {@code Math.ceilDiv(elementCount(), newColumnCount)}.
+     * Every empty input yields zero rows and the requested width.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2282,8 +2329,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * The returned list has independent storage. For a reference matrix, the list and matrix
      * still refer to the same element objects.
      *
-     * <p>The flattening operation converts a two-dimensional matrix structure into a one-dimensional sequence,
-     * which is useful for operations that work on linear data structures.</p>
+     * <p>For a single pass over the values, {@link #rowMajorStream()} avoids allocating
+     * storage for the entire flattened result.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2813,6 +2860,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     /**
      * Sets the elements on the main diagonal (upper-left to lower-right).
      * The supplied array must contain exactly {@code min(rowCount, columnCount)} elements.
+     * A {@link #rowView(int)} of that length is a valid input. Each entry supplies the
+     * value at {@code (i, i)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2865,6 +2914,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     /**
      * Sets the elements on the anti-diagonal (upper-right to lower-left).
      * The supplied array must contain exactly {@code min(rowCount, columnCount)} elements.
+     * Entry {@code i} supplies the value at {@code (i, columnCount - 1 - i)}.
+     * If the input is a {@link #rowView(int)} of this matrix, the operation uses the
+     * original values even when a write changes an entry that will be read later.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2878,6 +2930,11 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      *
      * IntMatrix rectangular = IntMatrix.wrap(new int[][] {{1, 2, 3}, {4, 5, 6}});
      * rectangular.setAntiDiagonal(new int[] {7, 8});         // valid; updates (0,2) and (1,1)
+     *
+     * IntMatrix shared = IntMatrix.wrap(new int[][] {{1, 2}, {3, 4}});
+     * shared.setAntiDiagonal(shared.rowView(0));
+     * shared.get(0, 1);                                        // returns 1
+     * shared.get(1, 0);                                        // returns 2 (the original top-right value)
      * }</pre>
      *
      * @param antiDiagonal the new values for the anti-diagonal; must be non-{@code null} and have length
@@ -3598,12 +3655,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     public abstract RS columnStreams(int fromColumnIndex, int toColumnIndex) throws IndexOutOfBoundsException;
 
     /**
-     * Executes the specified action with this matrix as the parameter.
-     * This method enables the functional programming pattern of passing the matrix to a consumer function
-     * for side-effect operations such as logging, validation, or modification.
-     *
-     * <p>This method is useful for performing operations on the matrix without returning a value,
-     * such as printing, logging, or passing to utility methods that expect a consumer.</p>
+     * Calls the action once with this matrix, including when it is empty. The action can
+     * modify the matrix. Any changes it makes before throwing remain visible.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3638,11 +3691,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
-     * Applies the specified function to this matrix and returns the result.
-     * This method enables fluent-style transformations where the matrix needs to be passed to a function.
-     *
-     * <p>This method is useful for extracting values from the matrix or transforming it
-     * into a different type while maintaining a fluent interface.</p>
+     * Calls the function once with this matrix, including when it is empty, and returns
+     * its result. The function receives the same mutable instance as {@link #accept(Throwables.Consumer)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4088,8 +4138,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      *   <li>{@link CharMatrix} is the exception: each code unit is quoted and Java-escaped, so a row
      *       renders as {@code ['a', 'b']}, and a newline renders as a quoted two-character escape
      *       ({@code \n} between single quotes)</li>
-     *   <li>Object matrices use {@link N#toString(Object)} for ordinary values and primitive arrays.
-     *       A {@code null} cell renders as {@code "null"}. Reference arrays are traversed without
+     *   <li>Object matrices use {@link N#toString(Object)} for ordinary values. A {@code null} cell
+     *       renders as {@code "null"}. Primitive arrays use the corresponding {@link java.util.Arrays}
+     *       formatting, including unquoted characters in a {@code char[]}. Reference arrays are traversed without
      *       recursion, with {@code [...]} marking each reference to an enclosing array within the cell</li>
      * </ul>
      *

@@ -19,7 +19,12 @@ import java.lang.invoke.VarHandle;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.IntFunction;
 
-/** Allocates result rows on demand for matrix maps, zips and arithmetic. */
+/**
+ * Allocates result rows on demand for matrix maps, zips and arithmetic.
+ * A task that owns a complete row can install it directly. Tasks that share a row
+ * must acquire the same array before writing their disjoint ranges of columns.
+ * Callers publish the completed matrix only after all tasks have finished.
+ */
 final class ResultRows {
     // Acquire/release element access lets split-row column bands reuse an already-published row
     // without acquiring the shared result monitor or allocating a capturing row factory.
@@ -28,7 +33,7 @@ final class ResultRows {
     private ResultRows() {
     }
 
-    /** Creates the outer array for a validated, normalized reference type. The caller supplies the rows. */
+    /** Creates a table of null row references with the requested runtime element type. */
     @SuppressWarnings("unchecked")
     static <T> T[][] newTable(final Class<T> type, final int rowCount) {
         return type == Object.class ? (T[][]) new Object[rowCount][] : (T[][]) java.lang.reflect.Array.newInstance(type.arrayType(), rowCount);
@@ -105,8 +110,9 @@ final class ResultRows {
             return (R) existing;
         }
 
-        // Publish a shared row under the same lock used to look it up. Other bands may fail
-        // while we wait, so check again before allocating a potentially very wide row.
+        // A competing band may have installed the row or failed while we waited for the lock.
+        // Recheck both conditions before allocating a potentially very wide row. Release
+        // publication pairs with the unlocked acquire above.
         synchronized (result) {
             if (failed != null && failed.get()) {
                 return null;

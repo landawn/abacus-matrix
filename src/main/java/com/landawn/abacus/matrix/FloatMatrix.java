@@ -119,7 +119,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * float[][] data = {{1.0f, 2.0f}, {3.0f, 4.0f}};
      * FloatMatrix matrix = new FloatMatrix(data);
      * matrix.get(0, 0);                          // returns 1.0f
-     * data[0][0] = 9.0f;                         // backing array is shared
+     * data[0][0] = 9.0f;                         // the first row is shared
      * matrix.get(0, 0);                          // returns 9.0f (change is visible)
      *
      * new FloatMatrix(null);                                 // throws IllegalArgumentException
@@ -1024,12 +1024,13 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
     }
 
     /**
-     * Creates a square matrix from the specified main diagonal and anti-diagonal elements.
-     * All other elements are set to zero. At least one array must be non-{@code null}; if both arrays
-     * contain elements, they must have the same length.
-     * The resulting matrix has dimensions n×n where n is the length of the non-empty diagonal array.
-     * When both diagonals are provided and they overlap (at the center element of odd-sized matrices),
-     * the main diagonal value takes precedence.
+     * Creates a square matrix by copying each diagonal from top to bottom. The main diagonal
+     * starts at the upper left and the anti-diagonal starts at the upper right. All other cells
+     * contain {@code 0.0f}.
+     *
+     * <p>At least one array must be non-{@code null}. A {@code null} or empty array leaves
+     * that diagonal unspecified. If both arrays contain elements, they must have equal length
+     * and the main diagonal takes precedence at the center of an odd-sized matrix.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1047,47 +1048,40 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * FloatMatrix.ofDiagonals(new float[] {1.0f}, new float[] {1.0f, 2.0f});                             // throws IllegalArgumentException (length mismatch)
      * }</pre>
      *
-     * @param mainDiagonal the array of main diagonal elements; may be {@code null} if {@code antiDiagonal} is non-{@code null};
-     *        may be empty
-     * @param antiDiagonal the array of anti-diagonal elements; may be {@code null} if {@code mainDiagonal} is non-{@code null};
-     *        may be empty
-     * @return a square matrix with the specified diagonals, or the shared empty matrix when both supplied diagonals are empty or one is {@code null} and the other is empty
-     * @throws IllegalArgumentException if both {@code mainDiagonal} and {@code antiDiagonal} are {@code null}, or if both arrays are non-empty and have different lengths
+     * @param mainDiagonal the main diagonal values, or {@code null} to omit them
+     * @param antiDiagonal the anti-diagonal values, or {@code null} to omit them
+     * @return a square matrix whose side length is the number of values in either nonempty array,
+     *         or {@link #empty()} if neither array contains values
+     * @throws IllegalArgumentException if both arrays are {@code null} or two nonempty arrays have different lengths
      * @see #ofMainDiagonal(float[])
      * @see #ofAntiDiagonal(float[])
      */
     public static FloatMatrix ofDiagonals(final float[] mainDiagonal, final float[] antiDiagonal) throws IllegalArgumentException {
         N.checkArgument(mainDiagonal != null || antiDiagonal != null, "Both '{}' and '{}' cannot be null", cs.mainDiagonal, cs.antiDiagonal);
 
-        N.checkArgument(N.isEmpty(mainDiagonal) || N.isEmpty(antiDiagonal) || mainDiagonal.length == antiDiagonal.length,
-                "The lengths of 'mainDiagonal' and 'antiDiagonal' must be the same: mainDiagonal length={}, antiDiagonal length={}", N.len(mainDiagonal),
-                N.len(antiDiagonal));
+        final int mainLength = N.len(mainDiagonal);
+        final int antiLength = N.len(antiDiagonal);
+        N.checkArgument(mainLength == 0 || antiLength == 0 || mainLength == antiLength,
+                "The lengths of 'mainDiagonal' and 'antiDiagonal' must be the same: mainDiagonal length={}, antiDiagonal length={}", mainLength, antiLength);
 
-        final boolean hasMain = N.notEmpty(mainDiagonal);
-        final boolean hasAnti = N.notEmpty(antiDiagonal);
-
-        if (!hasMain && !hasAnti) {
+        final int len = Math.max(mainLength, antiLength);
+        if (len == 0) {
             return EMPTY_FLOAT_MATRIX;
         }
 
-        final int len = hasMain ? mainDiagonal.length : antiDiagonal.length;
-        final float[][] result = newRows(len, len);
+        final float[][] result = new float[len][];
+        for (int i = 0; i < len; i++) {
+            final float[] row = new float[len];
 
-        if (hasMain && hasAnti) {
-            for (int i = 0, j = len - 1; i < len; i++, j--) {
-                final float[] row = result[i];
-                // Write anti-diagonal first so mainDiagonal wins at the center cell when len is odd.
-                row[j] = antiDiagonal[i];
+            // Write the main diagonal last so it wins at the shared center of an odd-sized matrix.
+            if (antiLength != 0) {
+                row[len - 1 - i] = antiDiagonal[i];
+            }
+            if (mainLength != 0) {
                 row[i] = mainDiagonal[i];
             }
-        } else if (hasAnti) {
-            for (int i = 0, j = len - 1; i < len; i++, j--) {
-                result[i][j] = antiDiagonal[i];
-            }
-        } else {
-            for (int i = 0; i < len; i++) {
-                result[i][i] = mainDiagonal[i]; // NOSONAR
-            }
+
+            result[i] = row;
         }
 
         return wrapResult(result, len);
@@ -3979,10 +3973,11 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * FloatMatrix a = FloatMatrix.wrap(new float[][] {{16_777_216.0f, 5.0f}});
+     * FloatMatrix a = FloatMatrix.wrap(new float[][] {{33_554_432.0f, 5.0f}});
      * FloatMatrix b = FloatMatrix.wrap(new float[][] {{1.0f, 2.5f}});
      * DoubleMatrix diff = a.subtractWidened(b);
-     * diff.get(0, 0);                       // returns 16777215.0 (no float rounding loss)
+     * diff.get(0, 0);                       // returns 33554431.0
+     * a.subtract(b).get(0, 0);              // rounds to 33554432.0f in float precision
      * diff.get(0, 1);                       // returns 2.5
      *
      * a.subtractWidened((FloatMatrix) null); // throws IllegalArgumentException
@@ -4648,37 +4643,43 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      *         or {@link IntMatrix#empty()} for a {@code 0 x 0} input
      */
     public IntMatrix toIntMatrix() {
-        if (rowCount == 0 && columnCount == 0) {
-            return IntMatrix.empty();
+        if (isEmpty()) {
+            return IntMatrix.newBlankResult(rowCount, columnCount);
         }
 
-        final int[][] c = IntMatrix.newRows(rowCount, columnCount);
+        final int[][] result;
+        if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+            result = IntMatrix.newRows(rowCount, columnCount);
+            Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+                for (int i = fromRow; i < toRow; i++) {
+                    final float[] sourceRow = a[i];
+                    final int[] targetRow = result[i];
 
-        if (!isEmpty()) {
-            if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                Matrices.forEachBlockInParallel(rowCount, columnCount, Integer.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final float[] aa = a[i];
-                        final int[] cc = c[i];
-
-                        for (int j = fromCol; j < toCol; j++) {
-                            cc[j] = (int) aa[j];
-                        }
-                    }
-                });
-            } else {
-                for (int i = 0; i < rowCount; i++) {
-                    final float[] aa = a[i];
-                    final int[] cc = c[i];
-
-                    for (int j = 0; j < columnCount; j++) {
-                        cc[j] = (int) aa[j];
+                    for (int j = fromCol; j < toCol; j++) {
+                        targetRow[j] = (int) sourceRow[j];
                     }
                 }
+            });
+        } else if (columnCount == 1) {
+            result = new int[rowCount][];
+            for (int i = 0; i < rowCount; i++) {
+                result[i] = new int[] { (int) a[i][0] };
+            }
+        } else {
+            result = new int[rowCount][];
+            for (int i = 0; i < rowCount; i++) {
+                final float[] sourceRow = a[i];
+                final int[] targetRow = new int[columnCount];
+
+                for (int j = 0; j < columnCount; j++) {
+                    targetRow[j] = (int) sourceRow[j];
+                }
+
+                result[i] = targetRow;
             }
         }
 
-        return IntMatrix.wrapResult(c, columnCount);
+        return IntMatrix.wrapResult(result, columnCount);
     }
 
     /**
@@ -4716,37 +4717,43 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      *         or {@link LongMatrix#empty()} for a {@code 0 x 0} input
      */
     public LongMatrix toLongMatrix() {
-        if (rowCount == 0 && columnCount == 0) {
-            return LongMatrix.empty();
+        if (isEmpty()) {
+            return LongMatrix.newBlankResult(rowCount, columnCount);
         }
 
-        final long[][] c = LongMatrix.newRows(rowCount, columnCount);
+        final long[][] result;
+        if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+            result = LongMatrix.newRows(rowCount, columnCount);
+            Matrices.forEachBlockInParallel(rowCount, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
+                for (int i = fromRow; i < toRow; i++) {
+                    final float[] sourceRow = a[i];
+                    final long[] targetRow = result[i];
 
-        if (!isEmpty()) {
-            if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                Matrices.forEachBlockInParallel(rowCount, columnCount, Long.BYTES, (fromRow, toRow, fromCol, toCol) -> {
-                    for (int i = fromRow; i < toRow; i++) {
-                        final float[] aa = a[i];
-                        final long[] cc = c[i];
-
-                        for (int j = fromCol; j < toCol; j++) {
-                            cc[j] = (long) aa[j];
-                        }
-                    }
-                });
-            } else {
-                for (int i = 0; i < rowCount; i++) {
-                    final float[] aa = a[i];
-                    final long[] cc = c[i];
-
-                    for (int j = 0; j < columnCount; j++) {
-                        cc[j] = (long) aa[j];
+                    for (int j = fromCol; j < toCol; j++) {
+                        targetRow[j] = (long) sourceRow[j];
                     }
                 }
+            });
+        } else if (columnCount == 1) {
+            result = new long[rowCount][];
+            for (int i = 0; i < rowCount; i++) {
+                result[i] = new long[] { (long) a[i][0] };
+            }
+        } else {
+            result = new long[rowCount][];
+            for (int i = 0; i < rowCount; i++) {
+                final float[] sourceRow = a[i];
+                final long[] targetRow = new long[columnCount];
+
+                for (int j = 0; j < columnCount; j++) {
+                    targetRow[j] = (long) sourceRow[j];
+                }
+
+                result[i] = targetRow;
             }
         }
 
-        return LongMatrix.wrapResult(c, columnCount);
+        return LongMatrix.wrapResult(result, columnCount);
     }
 
     /**

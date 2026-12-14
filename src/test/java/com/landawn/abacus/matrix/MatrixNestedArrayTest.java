@@ -215,7 +215,13 @@ class MatrixNestedArrayTest extends MatrixTestSupport {
         path.put(array, path.size());
         int hash = 1;
         for (final Object value : array) {
-            hash = 31 * hash + (value instanceof Object[] child ? uncachedHash(child, path) : java.util.Objects.hashCode(value));
+            if (value instanceof Object[] child) {
+                hash = 31 * hash + uncachedHash(child, path);
+            } else if (value instanceof long[] longs) {
+                hash = 31 * hash + java.util.Arrays.hashCode(longs);
+            } else {
+                hash = 31 * hash + java.util.Objects.hashCode(value);
+            }
         }
         path.remove(array);
         return hash;
@@ -685,12 +691,33 @@ class MatrixNestedArrayTest extends MatrixTestSupport {
         return branch;
     }
 
+    @Test
+    void singleChildSelfCycleReusesTheBranchAtDifferentDepths() {
+        final Leaf leaf = new Leaf();
+        final Object[] left = selfCycleAtTwoDepths(leaf);
+        final Object[] right = selfCycleAtTwoDepths(new Leaf());
+        final int expected = 62 + uncachedHash(right, new IdentityHashMap<>());
+
+        assertEquals(matrix(left), matrix(right));
+        assertEquals(expected, matrix(left).hashCode());
+        assertEquals(1, leaf.comparisons);
+        assertEquals(1, leaf.hashes);
+    }
+
+    private static Object[] selfCycleAtTwoDepths(final Leaf leaf) {
+        final Object[] node = { new long[1024], leaf, null };
+        node[2] = node;
+        // A cached self-reference must use the current depth on the second visit.
+        return new Object[] { node, new Object[] { new Object[] { node } } };
+    }
+
     @ParameterizedTest
-    @ValueSource(ints = { 1, 3, 80 })
-    void enteringAnIndirectCycleThroughAnIntermediateMemberRechecksBothPaths(final int length) {
-        final Object[] a = { null, new Object[6] };
+    @CsvSource({ "1, false", "3, false", "80, false", "1, true", "3, true", "80, true" })
+    void enteringAnIndirectCycleThroughAnIntermediateMemberRechecksBothPaths(final int length, final boolean singleChild) {
+        // A large primitive sibling makes the single-child cycle cacheable without adding another reference edge.
+        final Object[] a = { null, singleChild ? new long[1024] : new Object[6] };
         final Object[] b = { a };
-        final Object[] x = { null, new Object[6] };
+        final Object[] x = { null, singleChild ? new long[1024] : new Object[6] };
         final Object[] y = { x };
         a[0] = b;
         x[0] = y;

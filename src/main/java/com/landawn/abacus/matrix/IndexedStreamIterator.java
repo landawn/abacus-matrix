@@ -90,7 +90,25 @@ abstract class IndexedStreamIterator<R, S> extends ObjIteratorEx<S> {
             }
 
             @Override
+            <A> A[] readArray(final T[] values, final int from, final int to, final A[] target) {
+                final int length = to - from;
+                // A narrower destination may reject a value partway through the copy. Use
+                // individual stores then so the cursor stops exactly at the rejected value.
+                if (length < Matrix.MIN_ROW_ARRAYCOPY_LENGTH || !target.getClass().isInstance(values)) {
+                    return super.readArray(values, from, to, target);
+                }
+
+                final A[] result = target.length < length ? AbstractMatrix.newDestinationArray(target, length) : target;
+                System.arraycopy(values, from, result, 0, length);
+                return result;
+            }
+
+            @Override
             List<T> readList(final T[] values, final int from, final int to) {
+                if (from == 0) {
+                    return Matrix.copyRowToList(values);
+                }
+
                 final List<T> list = new ArrayList<>(to - from);
                 for (int i = from; i < to; i++) {
                     list.add(values[i]);
@@ -184,15 +202,26 @@ abstract class IndexedStreamIterator<R, S> extends ObjIteratorEx<S> {
      *         Previously stored values are consumed. The rejected index remains available for retry.
      */
     @Override
-    @SuppressWarnings("unchecked")
     public <A> A[] toArray(final A[] target) {
         final int len = end - cursor;
+        final A[] result = readArray(source, cursor, end, target);
+        finish();
+        if (result.length > len) {
+            result[len] = null;
+        }
+
+        return result;
+    }
+
+    @SuppressWarnings("unchecked")
+    <A> A[] readArray(final R data, final int from, final int to, final A[] target) {
+        final int len = to - from;
         A[] result = target;
         int offset = 0;
 
         if (target.length < len) {
             // Probe the actual value before allocating. A reference row may start with null.
-            final S first = valueAt(source, cursor);
+            final S first = valueAt(data, cursor);
             ResultRows.checkElementType(target.getClass().getComponentType(), first);
 
             result = AbstractMatrix.newDestinationArray(target, len);
@@ -203,12 +232,7 @@ abstract class IndexedStreamIterator<R, S> extends ObjIteratorEx<S> {
 
         // Advance only after a successful store, so a rejected destination can be retried.
         for (int i = offset; i < len; i++, cursor++) {
-            result[i] = (A) valueAt(source, cursor);
-        }
-
-        finish();
-        if (result.length > len) {
-            result[len] = null;
+            result[i] = (A) valueAt(data, cursor);
         }
 
         return result;

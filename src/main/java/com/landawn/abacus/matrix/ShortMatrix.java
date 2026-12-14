@@ -275,7 +275,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * while {@code wrap(...)} would reject it.</p>
      *
      * @param a the two-dimensional short array to copy, or a zero-row array for an empty matrix; must not be {@code null}
-     * @return a new {@code ShortMatrix} backed by a deep copy of {@code a}, or the shared empty matrix if {@code a} has no rows ({@code a.length == 0})
+     * @return a matrix with independent copies of the rows, or {@link #empty()} if {@code a} has no rows
      * @throws IllegalArgumentException if {@code a} is {@code null}, if any row of {@code a} is {@code null}, or if the rows have
      *         different lengths (i.e. the array is not rectangular)
      * @see #wrap(short[]...)
@@ -385,13 +385,14 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
             return newBlankResult(rowCount, columnCount);
         }
 
-        final short[][] a = newRows(rowCount, columnCount);
+        final short[][] a = new short[rowCount][];
         // Unpack four uniform 16-bit shorts per nextLong() and carry leftover 16-bit chunks across row boundaries.
         final ThreadLocalRandom rnd = ThreadLocalRandom.current();
         long bits = 0;
         int available = 0;
 
-        for (final short[] row : a) {
+        for (int i = 0; i < rowCount; i++) {
+            final short[] row = new short[columnCount];
             int j = 0;
 
             while (available > 0 && j < columnCount) {
@@ -418,6 +419,8 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
                     available--;
                 } while (j < columnCount);
             }
+
+            a[i] = row;
         }
 
         return wrapResult(a, columnCount);
@@ -463,15 +466,15 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
             return newBlankResult(rowCount, columnCount);
         }
 
-        // Draw cell (0, 0) before allocating the outer table and first row so a failing generator
-        // does not trigger large throwaway allocations.
-        final short firstCell = (short) (randomGenerator.nextInt(BOUND) + Short.MIN_VALUE);
+        // Draw cell (0, 0) before allocating the outer table and each row's first cell before
+        // allocating that row, so a failing generator avoids wasting heap while preserving row-major order.
+        final short firstValue = (short) (randomGenerator.nextInt(BOUND) + Short.MIN_VALUE);
         final short[][] a = new short[rowCount][];
 
         for (int i = 0; i < rowCount; i++) {
-            final short first = i == 0 ? firstCell : (short) (randomGenerator.nextInt(BOUND) + Short.MIN_VALUE);
+            final short firstCell = i == 0 ? firstValue : (short) (randomGenerator.nextInt(BOUND) + Short.MIN_VALUE);
             final short[] row = new short[columnCount];
-            row[0] = first;
+            row[0] = firstCell;
 
             for (int j = 1; j < columnCount; j++) {
                 row[j] = (short) (randomGenerator.nextInt(BOUND) + Short.MIN_VALUE);
@@ -666,13 +669,13 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
     }
 
     /**
-     * Creates a square matrix from the specified main diagonal and anti-diagonal elements.
-     * All other elements are set to zero. At least one array must be non-{@code null}; if both arrays
-     * contain elements, they must have the same length.
-     * The resulting matrix has dimensions {@code n x n}, where {@code n} is the length of the
-     * non-empty diagonal array. If neither input contains any elements, the shared empty matrix is returned.
-     * When both diagonals are provided and they overlap (at the center element of odd-sized matrices),
-     * the main diagonal value takes precedence.
+     * Creates a square matrix by copying each diagonal from top to bottom. The main diagonal
+     * starts at the upper left and the anti-diagonal starts at the upper right. All other cells
+     * contain zero.
+     *
+     * <p>At least one array must be non-{@code null}. A {@code null} or empty array leaves
+     * that diagonal unspecified. If both arrays contain elements, they must have equal length
+     * and the main diagonal takes precedence at the center of an odd-sized matrix.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -686,48 +689,40 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * ShortMatrix.ofDiagonals(new short[] {1, 2}, new short[] {3, 4, 5});  // throws IllegalArgumentException (length mismatch)
      * }</pre>
      *
-     * @param mainDiagonal the array of main-diagonal elements; may be {@code null} if {@code antiDiagonal} is non-{@code null};
-     *        may be empty
-     * @param antiDiagonal the array of anti-diagonal elements; may be {@code null} if {@code mainDiagonal} is non-{@code null};
-     *        may be empty
-     * @return a square matrix with the specified diagonals, or an empty matrix when both supplied diagonals are empty or one is {@code null} and the other is empty
-     * @throws IllegalArgumentException if both {@code mainDiagonal} and {@code antiDiagonal} are {@code null}, or if both arrays are non-empty and have different lengths
+     * @param mainDiagonal the main diagonal values, or {@code null} to omit them
+     * @param antiDiagonal the anti-diagonal values, or {@code null} to omit them
+     * @return a square matrix whose side length is the number of values in either nonempty array,
+     *         or {@link #empty()} if neither array contains values
+     * @throws IllegalArgumentException if both arrays are {@code null} or two nonempty arrays have different lengths
      * @see #ofMainDiagonal(short[])
      * @see #ofAntiDiagonal(short[])
      */
     public static ShortMatrix ofDiagonals(final short[] mainDiagonal, final short[] antiDiagonal) throws IllegalArgumentException {
         N.checkArgument(mainDiagonal != null || antiDiagonal != null, "Both '{}' and '{}' cannot be null", cs.mainDiagonal, cs.antiDiagonal);
 
-        final boolean hasMain = N.notEmpty(mainDiagonal);
-        final boolean hasAnti = N.notEmpty(antiDiagonal);
+        final int mainLength = N.len(mainDiagonal);
+        final int antiLength = N.len(antiDiagonal);
+        N.checkArgument(mainLength == 0 || antiLength == 0 || mainLength == antiLength,
+                "The lengths of 'mainDiagonal' and 'antiDiagonal' must be the same: mainDiagonal length={}, antiDiagonal length={}", mainLength, antiLength);
 
-        N.checkArgument(!hasMain || !hasAnti || mainDiagonal.length == antiDiagonal.length,
-                "The lengths of 'mainDiagonal' and 'antiDiagonal' must be the same: mainDiagonal length={}, antiDiagonal length={}", N.len(mainDiagonal),
-                N.len(antiDiagonal));
-
-        final int len = hasMain ? mainDiagonal.length : (hasAnti ? antiDiagonal.length : 0);
-
+        final int len = Math.max(mainLength, antiLength);
         if (len == 0) {
             return EMPTY_SHORT_MATRIX;
         }
 
-        final short[][] result = newRows(len, len);
+        final short[][] result = new short[len][];
+        for (int i = 0; i < len; i++) {
+            final short[] row = new short[len];
 
-        if (hasMain && hasAnti) {
-            // Write anti-diagonal first so mainDiagonal wins at the center cell when len is odd.
-            for (int i = 0; i < len; i++) {
-                final short[] row = result[i];
+            // Write the main diagonal last so it wins at the shared center of an odd-sized matrix.
+            if (antiLength != 0) {
                 row[len - 1 - i] = antiDiagonal[i];
+            }
+            if (mainLength != 0) {
                 row[i] = mainDiagonal[i];
             }
-        } else if (hasMain) {
-            for (int i = 0; i < len; i++) {
-                result[i][i] = mainDiagonal[i]; // NOSONAR
-            }
-        } else {
-            for (int i = 0; i < len; i++) {
-                result[i][len - 1 - i] = antiDiagonal[i];
-            }
+
+            result[i] = row;
         }
 
         return wrapResult(result, len);
@@ -1542,7 +1537,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * Updates all elements in the matrix in-place by applying the specified operator.
      * This modifies the matrix directly.
      *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
+     * <p>The supplied function must be thread-safe when the operation runs in parallel.
      * When this operation is not parallelized, elements are processed in row-major order; when it is
      * parallelized, the encounter order is unspecified.</p>
      *
@@ -1602,7 +1597,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      *
      * <p>The mapper receives the row and column indices for each element and returns the new value
      * for that position. This is useful for initializing matrices based on position patterns or
-     * mathematical formulas. The operation may be performed in parallel for large matrices. If parallelized, the supplied function must be thread-safe.
+     * mathematical formulas. The mapper must be thread-safe when the operation runs in parallel.
      * When this operation is not parallelized, elements are processed in row-major order; when it is
      * parallelized, the encounter order is unspecified.</p>
      *
@@ -1667,7 +1662,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * All elements that satisfy the predicate are replaced with the specified new value.
      * This modifies the matrix directly.
      *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
+     * <p>The supplied function must be thread-safe when the operation runs in parallel.
      * When this operation is not parallelized, elements are processed in row-major order; when it is
      * parallelized, the encounter order is unspecified.</p>
      *
@@ -1802,7 +1797,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * Creates a new ShortMatrix by applying a transformation function to each element.
      * The original matrix is not modified; a new matrix with transformed values is returned.
      *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
+     * <p>The supplied function must be thread-safe when the operation runs in parallel.
      * When this operation is not parallelized, elements are processed in row-major order; when it is
      * parallelized, the encounter order is unspecified.
      * This is the non-mutating counterpart to {@link #updateAll(Throwables.ShortUnaryOperator)}.</p>
@@ -1885,7 +1880,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
     /**
      * Creates a new Matrix by applying a function that converts short values to objects of type R.
      *
-     * <p>This operation may be executed in parallel for better performance on large matrices. If parallelized, the supplied function must be thread-safe.
+     * <p>The supplied function must be thread-safe when the operation runs in parallel.
      * When this operation is not parallelized, elements are processed in row-major order; when it is
      * parallelized, the encounter order is unspecified.</p>
      *
@@ -3620,9 +3615,8 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * <p><b>Note:</b> This is the linear-algebra matrix product, not element-wise multiplication.
      * For element-wise multiplication use {@link #zipWith(ShortMatrix, Throwables.ShortBinaryOperator)}.</p>
      *
-     * <p><b>Overflow:</b> each partial product is computed with Java numeric promotion to {@code int}
-     * and accumulated into a {@code short} cell, so intermediate sums wrap modulo 65536 and the final
-     * result is always in the short range {@code [-32768, 32767]}. Use
+     * <p><b>Overflow:</b> each result holds the low 16 bits of the mathematical dot product.
+     * Values wrap modulo 65536 into the range {@code [-32768, 32767]}. Use
      * {@link #matrixMultiplyWidened(ShortMatrix)} for an exact {@code long} result, or
      * {@link #matrixMultiplyExact(ShortMatrix)} to throw when any final dot product falls outside the
      * {@code short} range.</p>
@@ -3687,7 +3681,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
         return wrapResult(result, newColumnCount);
     }
 
-    // With only one output cell, packing the right column cannot benefit another row.
+    // Dot the left row with the first right-hand column without packing the column.
     // Even the longest Java row has fewer than 2^31 terms of magnitude at most 2^30, so the sum fits in long.
     private static long dotProduct(final short[] leftRow, final short[][] rightRows) {
         long sum = 0L;
@@ -4092,6 +4086,16 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
 
         final boolean inParallel = Matrices.shouldRunMatrixMultiplyInParallel(this, newColumnCount);
 
+        if (!inParallel && newColumnCount == 1) {
+            return multiplyExactVectorSequential(leftArray, otherArray, rowCount, innerCount);
+        }
+
+        if (rowCount > Matrices.MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH) {
+            // The result table alone would exceed a chunk of row references. Check one complete
+            // dot product before allocating it. Repeating that one cell is cheap on tall products.
+            toShortExact(dotProduct(leftArray[0], otherArray));
+        }
+
         if (inParallel || newColumnCount > Matrices.MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH) {
             // Bound the temporary sums even for a single wide row. Each worker reuses one chunk.
             final short[][] result = new short[rowCount][];
@@ -4111,14 +4115,9 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
             return wrapResult(result, newColumnCount);
         }
 
-        if (newColumnCount == 1) {
-            return multiplyExactVectorSequential(leftArray, otherArray, rowCount, innerCount);
-        }
-
         // Whole rows avoid chunk bookkeeping on the narrow sequential path.
         final short[][] result = new short[rowCount][];
-        final long[] sums = new long[newColumnCount];
-        boolean sumsDirty = false;
+        long[] sums = null;
 
         for (int i = 0; i < rowCount; i++) {
             final short[] leftRow = leftArray[i];
@@ -4133,12 +4132,12 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
                 continue;
             }
 
-            if (sumsDirty) {
-                java.util.Arrays.fill(sums, 0L);
+            // Zero rows need only their result storage. The first nonzero factor overwrites every sum.
+            if (sums == null) {
+                sums = new long[newColumnCount];
             }
 
-            accumulateExactRow(leftRow, otherArray, sums, innerCount, firstNonZero);
-            sumsDirty = true;
+            accumulateExactRow(leftRow, otherArray, sums, firstNonZero, 0, newColumnCount);
 
             for (int j = 0; j < newColumnCount; j++) {
                 // Check only complete dot products because out-of-range partial sums may still cancel.
@@ -4193,8 +4192,8 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
     }
 
     /**
-     * Adds the products of {@code leftRow} and the right-hand rows to {@code sums}, the dot products of one row of a
-     * {@link #matrixMultiplyExact(ShortMatrix)} result, in ascending {@code k} order starting at {@code firstNonZero}.
+     * Computes {@code width} completed dot products starting at {@code fromColumn} in ascending inner-index order.
+     * The active portion of {@code sums} is overwritten, so each worker can reuse it across rows and chunks.
      * Unchecked {@code long} arithmetic is safe: each product is at most 2^30 in magnitude and there are fewer than
      * 2^31 terms, so a partial sum never exceeds 2^61.
      *
@@ -4202,20 +4201,24 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * loop was compiled 2-8x slower in some runs (a sequential 600 x 600 x 600 product took 49-222 ms instead of 24-48 ms
      * once the method also held a parallel branch).</p>
      */
-    private static void accumulateExactRow(final short[] leftRow, final short[][] rightRows, final long[] sums, final int innerCount, final int firstNonZero) {
-        final int width = sums.length;
+    private static void accumulateExactRow(final short[] leftRow, final short[][] rightRows, final long[] sums, final int firstNonZero, final int fromColumn,
+            final int width) {
+        // Initialize with the first nonzero factor to avoid clearing scratch or adding the first product to zero.
+        final long factor = leftRow[firstNonZero];
+        final short[] firstRow = rightRows[firstNonZero];
+        for (int j = 0; j < width; j++) {
+            sums[j] = factor * firstRow[fromColumn + j];
+        }
 
-        for (int k = firstNonZero; k < innerCount; k++) {
+        for (int k = firstNonZero + 1; k < leftRow.length; k++) {
             final long left = leftRow[k];
-
             if (left == 0) {
                 continue;
             }
 
             final short[] rightRow = rightRows[k];
-
             for (int j = 0; j < width; j++) {
-                sums[j] += left * rightRow[j];
+                sums[j] += left * rightRow[fromColumn + j];
             }
         }
     }
@@ -4248,23 +4251,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
         // Stop between chunks once another worker has failed, before computing or allocating more of this band.
         for (int from = fromColumnIndex, width; from < toColumnIndex && !failed.get(); from += width) {
             width = Math.min(sums.length, toColumnIndex - from);
-            java.util.Arrays.fill(sums, 0, width, 0L);
-
-            // The left values before firstNonZero are zero and add nothing.
-            for (int k = firstNonZero; k < innerCount; k++) {
-                final long left = leftRow[k];
-
-                if (left == 0) {
-                    continue;
-                }
-
-                final short[] rightRow = rightRows[k];
-
-                // Unchecked is safe for the same reason as in the sequential path: no partial sum can overflow long.
-                for (int b = 0; b < width; b++) {
-                    sums[b] += left * rightRow[from + b];
-                }
-            }
+            accumulateExactRow(leftRow, rightRows, sums, firstNonZero, from, width);
 
             for (int b = 0; b < width; b++) {
                 final long sum = sums[b];
@@ -4571,7 +4558,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * subtraction, consider using the dedicated methods {@link #add(ShortMatrix)} and {@link #subtract(ShortMatrix)};
      * for the linear-algebra matrix product (which is not an element-wise operation), use {@link #matrixMultiply(ShortMatrix)}.</p>
      *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
+     * <p>The supplied function must be thread-safe when the operation runs in parallel.
      * When this operation is not parallelized, elements are processed in row-major order; when it is
      * parallelized, the encounter order is unspecified.
      * Creates a new matrix; the original matrices are not modified.</p>
@@ -4667,7 +4654,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * <p>This is useful for operations that combine three matrices, such as weighted averages,
      * conditional selection, or mathematical formulas involving three variables.</p>
      *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
+     * <p>The supplied function must be thread-safe when the operation runs in parallel.
      * When this operation is not parallelized, elements are processed in row-major order; when it is
      * parallelized, the encounter order is unspecified.
      * Creates a new matrix; the original matrices are not modified.</p>

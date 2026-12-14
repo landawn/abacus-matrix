@@ -44,6 +44,35 @@ class MatrixPermutationCopyTest extends MatrixTestSupport {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({ "1, 0", "7, 0", "7, 2" })
+    void tallNarrowPermutationsPreserveFixedRowsAndShiftOriginalPrefixes(final int width, final int column) {
+        final int height = 64;
+        final int offset = 2;
+        for (final boolean sparse : new boolean[] { true, false }) {
+            final IntMatrix matrix = IntMatrix.range(0, (height + offset + 1) * width).reshape(height + offset + 1, width);
+            final int[][] original = matrix.unsafeBackingArray();
+            final int[][] source = Arrays.copyOfRange(original, offset, offset + height);
+            // A fixed first row rules out a rotation. Exercise both the compact and full permutation indexes.
+            if (sparse) {
+                Collections.swap(Arrays.asList(source), 1, height - 1);
+                Collections.rotate(Arrays.asList(source).subList(5, 8), 1);
+            } else {
+                Collections.shuffle(Arrays.asList(source).subList(1, height), new Random(572));
+            }
+
+            final IntMatrix expected = matrix.copy();
+            for (int i = 0; i < height; i++) {
+                System.arraycopy(source[i], 0, expected.rowView(offset + i), column, width - column);
+            }
+            matrix.copyFrom(offset, column, source);
+            assertEquals(expected, matrix);
+            for (int i = 0; i < original.length; i++) {
+                assertSame(original[i], matrix.rowView(i));
+            }
+        }
+    }
+
     @Test
     void partialCyclesAndRepeatedRowsUseTheOrderedSnapshot() {
         final IntMatrix matrix = IntMatrix.range(0, 192).reshape(6, 32);
@@ -341,6 +370,107 @@ class MatrixPermutationCopyTest extends MatrixTestSupport {
         if (allocated != null) {
             final long caller = allocated[0] - allocated[1];
             assertTrue(caller < limit, () -> "Allocated " + caller + " bytes for a limit of " + limit);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "32768, 1, 1, 0", "32768, 7, -3, 2", "32768, 17, 8192, 1", "12, 16391, -8, 3" })
+    void rotationsUseBoundedSpaceEvenWithSeveralCycles(final int height, final int width, final int distance, final int column) {
+        final int offset = 2;
+        final IntMatrix matrix = IntMatrix.range(0, (height + offset) * width).reshape(height + offset, width);
+        final int[][] rows = matrix.unsafeBackingArray();
+        final int[][] rotated = Arrays.copyOfRange(rows, offset, rows.length);
+        Collections.rotate(Arrays.asList(rotated), distance);
+
+        // Both an index of all 32K rows and a scratch row for 16K columns exceed this budget.
+        checkCopyAllocation(() -> matrix.copyFrom(offset, column, rotated), 56 * 1024);
+
+        for (int i = 0; i < rows.length; i++) {
+            assertSame(rows[i], matrix.rowView(i));
+            final int originalRow = offset + Math.floorMod(i - offset - distance, height);
+            for (int j = 0; j < width; j++) {
+                final int expected = i < offset || j < column ? i * width + j : originalRow * width + j - column;
+                assertEquals(expected, matrix.get(i, j));
+            }
+        }
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void rotationWithANarrowDestinationFailsInEncounterOrder() {
+        final Number[][] rows = { new Number[17], new Integer[17], new Number[17] };
+        rows[0][0] = 1;
+        rows[1][0] = 2;
+        rows[2][0] = 3;
+        rows[2][1] = 4.5;
+        final Matrix<Number> matrix = new Matrix<>(rows);
+        final Number[][] rotated = { rows[1], rows[2], rows[0] };
+
+        assertThrows(ArrayStoreException.class, () -> matrix.copyFrom(rotated));
+        assertArrayEquals(new Number[] { 2, 3, 3 }, matrix.columnCopy(0));
+        assertArrayEquals(new Number[] { null, null, 4.5 }, matrix.columnCopy(1));
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "2, 0", "2, 3", "5, 8193", "19, 1", "19, 32768" })
+    void wideCyclesUseBoundedScratchAndPreserveUnreadPrefixes(final int height, final int column) {
+        final int width = 131_101;
+        final IntMatrix matrix = IntMatrix.empty().resize(height + 1, width);
+        final int[][] rows = matrix.unsafeBackingArray();
+        final int[][] sources = Arrays.copyOfRange(rows, 1, rows.length);
+        for (int i = 0; i < height; i++) {
+            final int[] row = sources[i];
+            for (int j = 0; j < width; j++) {
+                row[j] = i * width + j;
+            }
+        }
+
+        // Two rows form a swap. Longer windows have a separate cycle and a fixed row.
+        Collections.swap(Arrays.asList(sources), 0, 1);
+        if (height > 2) {
+            Collections.rotate(Arrays.asList(sources).subList(2, height - 1), 1);
+        }
+
+        final int[][] expected = Arrays.stream(rows).map(int[]::clone).toArray(int[][]::new);
+        for (int i = 0; i < height; i++) {
+            System.arraycopy(sources[i], 0, expected[i + 1], column, width - column);
+        }
+
+        // Load the identity index before measuring the copy, including under coverage instrumentation.
+        IntMatrix.wrap(new int[height][1]);
+
+        // Even the shortest copied prefix takes over 384 KiB. The scratch space should
+        // stay bounded no matter how wide the matrix or how far right the rows shift.
+        checkCopyAllocation(() -> matrix.copyFrom(1, column, sources), 128 * 1024);
+
+        for (int i = 0; i < rows.length; i++) {
+            assertArrayEquals(expected[i], matrix.rowView(i));
+            assertSame(rows[i], matrix.rowView(i));
+        }
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void wideReferenceSwapsKeepRuntimeTypesAndOriginalCellReferences() {
+        final int width = 80_003;
+        final int column = 7;
+        final Number[][] rows = { new Integer[width], new Integer[width], new Double[width], new Double[width] };
+        for (int i = 0; i < width; i++) {
+            rows[0][i] = i;
+            rows[1][i] = -i;
+            rows[2][i] = i + 0.5;
+            rows[3][i] = -i - 0.5;
+        }
+        final Number[][] original = Arrays.stream(rows).map(Number[]::clone).toArray(Number[][]::new);
+        final Matrix<Number> matrix = new Matrix<>(rows);
+        final Number[][] source = { rows[1], rows[0], rows[3], rows[2] };
+        checkCopyAllocation(() -> matrix.copyFrom(0, column, source), 128 * 1024);
+
+        for (int i = 0; i < rows.length; i++) {
+            assertSame(rows[i], matrix.rowView(i));
+            for (int j = 0; j < width; j++) {
+                assertSame(j < column ? original[i][j] : original[i ^ 1][j - column], matrix.get(i, j));
+            }
         }
     }
 

@@ -391,7 +391,9 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             return newBlankResult(rowCount, columnCount);
         }
 
-        final byte[][] a = newRows(rowCount, columnCount);
+        // The first row establishes the width. Allocate subsequent rows as their bytes are drawn.
+        final byte[][] a = new byte[rowCount][];
+        a[0] = new byte[columnCount];
         fillWithRandomBytes(a, ThreadLocalRandom.current());
 
         return wrapResult(a, columnCount);
@@ -404,14 +406,16 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * inherits {@code Random.nextBytes(byte[])}, which draws only four bytes per {@code nextInt()} through a generic
      * per-byte loop.
      *
-     * @param rows the rows to fill, all of the same length
+     * @param rows the rows to fill. The first supplies the width for any unallocated rows that follow.
+     *             Existing rows are filled in place.
      * @param rnd the source of the random bits
      */
     static void fillWithRandomBytes(final byte[][] rows, final RandomGenerator rnd) {
         long bits = 0;
         int available = 0;
 
-        for (final byte[] row : rows) {
+        for (int i = 0; i < rows.length; i++) {
+            final byte[] row = rows[i] == null ? new byte[rows[0].length] : rows[i];
             final int columnCount = row.length;
             int j = 0;
 
@@ -443,6 +447,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                     available--;
                 } while (j < columnCount);
             }
+
+            rows[i] = row;
         }
     }
 
@@ -715,12 +721,13 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
     }
 
     /**
-     * Creates a square matrix from the specified main diagonal and anti-diagonal elements.
-     * All other elements are set to zero. At least one array must be non-{@code null}; if both arrays
-     * contain elements, they must have the same length.
-     * The resulting matrix has dimensions {@code n×n} where {@code n} is the length of the non-empty diagonal array.
-     * When both diagonals are provided and they overlap (at the center element of odd-sized matrices),
-     * the main diagonal value takes precedence.
+     * Creates a square matrix by copying each diagonal from top to bottom. The main diagonal
+     * starts at the upper left and the anti-diagonal starts at the upper right. All other cells
+     * contain zero.
+     *
+     * <p>At least one array must be non-{@code null}. A {@code null} or empty array leaves
+     * that diagonal unspecified. If both arrays contain elements, they must have equal length
+     * and the main diagonal takes precedence at the center of an odd-sized matrix.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -734,48 +741,40 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * ByteMatrix.ofDiagonals(new byte[] {1, 2}, new byte[] {3, 4, 5}); // throws IllegalArgumentException (length mismatch)
      * }</pre>
      *
-     * @param mainDiagonal the array of main diagonal elements; may be {@code null} if {@code antiDiagonal} is non-{@code null};
-     *        may be empty
-     * @param antiDiagonal the array of anti-diagonal elements; may be {@code null} if {@code mainDiagonal} is non-{@code null};
-     *        may be empty
-     * @return a square matrix with the specified diagonals, or an empty matrix when both supplied diagonals are empty or one is {@code null} and the other is empty
-     * @throws IllegalArgumentException if both {@code mainDiagonal} and {@code antiDiagonal} are {@code null}, or if both arrays are non-empty and have different lengths
+     * @param mainDiagonal the main diagonal values, or {@code null} to omit them
+     * @param antiDiagonal the anti-diagonal values, or {@code null} to omit them
+     * @return a square matrix whose side length is the number of values in either nonempty array,
+     *         or {@link #empty()} if neither array contains values
+     * @throws IllegalArgumentException if both arrays are {@code null} or two nonempty arrays have different lengths
      * @see #ofMainDiagonal(byte[])
      * @see #ofAntiDiagonal(byte[])
      */
     public static ByteMatrix ofDiagonals(final byte[] mainDiagonal, final byte[] antiDiagonal) throws IllegalArgumentException {
         N.checkArgument(mainDiagonal != null || antiDiagonal != null, "Both '{}' and '{}' cannot be null", cs.mainDiagonal, cs.antiDiagonal);
 
-        final boolean hasMain = N.notEmpty(mainDiagonal);
-        final boolean hasAnti = N.notEmpty(antiDiagonal);
+        final int mainLength = N.len(mainDiagonal);
+        final int antiLength = N.len(antiDiagonal);
+        N.checkArgument(mainLength == 0 || antiLength == 0 || mainLength == antiLength,
+                "The lengths of 'mainDiagonal' and 'antiDiagonal' must be the same: mainDiagonal length={}, antiDiagonal length={}", mainLength, antiLength);
 
-        N.checkArgument(!hasMain || !hasAnti || mainDiagonal.length == antiDiagonal.length,
-                "The lengths of 'mainDiagonal' and 'antiDiagonal' must be the same: mainDiagonal length={}, antiDiagonal length={}", N.len(mainDiagonal),
-                N.len(antiDiagonal));
-
-        final int len = hasMain ? mainDiagonal.length : (hasAnti ? antiDiagonal.length : 0);
-
+        final int len = Math.max(mainLength, antiLength);
         if (len == 0) {
             return EMPTY_BYTE_MATRIX;
         }
 
-        final byte[][] result = newRows(len, len);
+        final byte[][] result = new byte[len][];
+        for (int i = 0; i < len; i++) {
+            final byte[] row = new byte[len];
 
-        if (hasMain && hasAnti) {
-            // Write anti-diagonal first so mainDiagonal wins at the center cell when len is odd.
-            for (int i = 0; i < len; i++) {
-                final byte[] row = result[i];
+            // Write the main diagonal last so it wins at the shared center of an odd-sized matrix.
+            if (antiLength != 0) {
                 row[len - 1 - i] = antiDiagonal[i];
+            }
+            if (mainLength != 0) {
                 row[i] = mainDiagonal[i];
             }
-        } else if (hasMain) {
-            for (int i = 0; i < len; i++) {
-                result[i][i] = mainDiagonal[i]; // NOSONAR
-            }
-        } else {
-            for (int i = 0; i < len; i++) {
-                result[i][len - 1 - i] = antiDiagonal[i];
-            }
+
+            result[i] = row;
         }
 
         return wrapResult(result, len);
@@ -1595,7 +1594,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * Updates all elements in the matrix in-place by applying the specified operator.
      * This modifies the matrix directly.
      *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
+     * <p>The supplied function must be thread-safe when the operation runs in parallel.
      * When this operation is not parallelized, elements are processed in row-major order; when it is
      * parallelized, the encounter order is unspecified.</p>
      *
@@ -1657,7 +1656,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      *
      * <p>The mapper receives the row and column indices for each element and returns the new value
      * for that position. This is useful for initializing matrices based on position patterns or
-     * mathematical formulas. The operation may be performed in parallel for large matrices. If parallelized, the supplied function must be thread-safe.
+     * mathematical formulas. The mapper must be thread-safe when the operation runs in parallel.
      * When this operation is not parallelized, elements are processed in row-major order; when it is
      * parallelized, the encounter order is unspecified.</p>
      *
@@ -1723,7 +1722,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * All elements that satisfy the predicate are replaced with the specified new value.
      * This modifies the matrix directly.
      *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
+     * <p>The supplied function must be thread-safe when the operation runs in parallel.
      * When this operation is not parallelized, elements are processed in row-major order; when it is
      * parallelized, the encounter order is unspecified.</p>
      *
@@ -1856,7 +1855,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * Creates a new ByteMatrix by applying a transformation function to each element.
      * The original matrix is not modified; a new matrix with transformed values is returned.
      *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
+     * <p>The supplied function must be thread-safe when the operation runs in parallel.
      * When executed sequentially, elements are processed in row-major order; when parallelized, the
      * encounter order is unspecified. If {@code mapper} throws, sequential traversal stops at the
      * failing call, whereas during parallel execution other callbacks may already be running when a
@@ -1938,7 +1937,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
     /**
      * Creates a new Matrix by applying a function that converts byte values to objects of type R.
      *
-     * <p>This operation may be executed in parallel for better performance on large matrices. If parallelized, the supplied function must be thread-safe.
+     * <p>The supplied function must be thread-safe when the operation runs in parallel.
      * When executed sequentially, elements are processed in row-major order; when parallelized, the
      * encounter order is unspecified. If {@code mapper} throws, sequential traversal stops at the
      * failing call, whereas during parallel execution other callbacks may already be running when a
@@ -3683,10 +3682,9 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * <p><b>Note:</b> This is the linear-algebra matrix product, not element-wise multiplication.
      * For element-wise multiplication use {@link #zipWith(ByteMatrix, Throwables.ByteBinaryOperator)}.</p>
      *
-     * <p>Each multiply-add is evaluated as an {@code int} and cast back to {@code byte}.
-     * Only the low eight bits are stored, so sums wrap modulo 256 and the result is in
-     * {@code [-128, 127]}. Use {@link #matrixMultiplyWidened(ByteMatrix)}
-     * for a {@code long} result or {@link #matrixMultiplyExact(ByteMatrix)} to reject an out-of-range byte result.</p>
+     * <p><b>Overflow:</b> each result holds the low eight bits of the mathematical dot product.
+     * Values wrap modulo 256 into the range {@code [-128, 127]}. Use {@link #matrixMultiplyWidened(ByteMatrix)}
+     * for an exact {@code long} result or {@link #matrixMultiplyExact(ByteMatrix)} to reject an out-of-range result.</p>
      *
      * <p>Degenerate shapes follow standard matrix-product dimensions: multiplying an {@code M x 0} matrix
      * by a {@code 0 x N} matrix produces an {@code M x N} zero matrix, multiplying a {@code 0 x K} matrix
@@ -3749,7 +3747,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
         return wrapResult(result, newColumnCount);
     }
 
-    // With only one output cell, packing the right column cannot benefit another row.
+    // Dot the left row with the first right-hand column without packing the column.
     // Each byte product has magnitude at most 2^14. Fewer than 2^31 terms keep the sum below 2^45 in magnitude.
     private static long dotProduct(final byte[] leftRow, final byte[][] rightRows) {
         long sum = 0L;
@@ -4157,6 +4155,16 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
         final boolean inParallel = Matrices.shouldRunMatrixMultiplyInParallel(this, newColumnCount);
 
+        if (!inParallel && newColumnCount == 1) {
+            return multiplyExactVectorSequential(leftArray, otherArray, rowCount, innerCount);
+        }
+
+        if (rowCount > Matrices.MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH) {
+            // The result table alone would exceed a chunk of row references. Check one complete
+            // dot product before allocating it. Repeating that one cell is cheap on tall products.
+            toByteExact(dotProduct(leftArray[0], otherArray));
+        }
+
         if (inParallel || newColumnCount > Matrices.MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH) {
             // Bound the temporary sums even for a single wide row. Each worker reuses one chunk.
             final byte[][] result = new byte[rowCount][];
@@ -4176,14 +4184,9 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             return wrapResult(result, newColumnCount);
         }
 
-        if (newColumnCount == 1) {
-            return multiplyExactVectorSequential(leftArray, otherArray, rowCount, innerCount);
-        }
-
         // Whole rows avoid chunk bookkeeping on the narrow sequential path.
         final byte[][] result = new byte[rowCount][];
-        final long[] sums = new long[newColumnCount];
-        boolean sumsDirty = false;
+        long[] sums = null;
 
         for (int i = 0; i < rowCount; i++) {
             final byte[] leftRow = leftArray[i];
@@ -4198,12 +4201,12 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                 continue;
             }
 
-            if (sumsDirty) {
-                java.util.Arrays.fill(sums, 0L);
+            // Zero rows need only their result storage. The first nonzero factor overwrites every sum.
+            if (sums == null) {
+                sums = new long[newColumnCount];
             }
 
-            accumulateExactRow(leftRow, otherArray, sums, innerCount, firstNonZero);
-            sumsDirty = true;
+            accumulateExactRow(leftRow, otherArray, sums, firstNonZero, 0, newColumnCount);
 
             for (int j = 0; j < newColumnCount; j++) {
                 // Check only complete dot products because out-of-range partial sums may still cancel.
@@ -4258,8 +4261,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
     }
 
     /**
-     * Adds the products of {@code leftRow} and the right-hand rows to {@code sums}, the dot products of one row of a
-     * {@link #matrixMultiplyExact(ByteMatrix)} result, in ascending {@code k} order starting at {@code firstNonZero}.
+     * Computes {@code width} completed dot products starting at {@code fromColumn} in ascending inner-index order.
+     * The active portion of {@code sums} is overwritten, so each worker can reuse it across rows and chunks.
      * Unchecked {@code long} arithmetic is safe: each product is at most 2^14 in magnitude and there are fewer than
      * 2^31 terms, so a partial sum never exceeds 2^45.
      *
@@ -4268,20 +4271,24 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * slower on JDK 21 and 25. The loop is a method of its own because, written inline in {@code matrixMultiplyExact},
      * the same loop ran 6-10x slower in some runs, depending on how C2 compiled it.</p>
      */
-    private static void accumulateExactRow(final byte[] leftRow, final byte[][] rightRows, final long[] sums, final int innerCount, final int firstNonZero) {
-        final int width = sums.length;
+    private static void accumulateExactRow(final byte[] leftRow, final byte[][] rightRows, final long[] sums, final int firstNonZero, final int fromColumn,
+            final int width) {
+        // Initialize with the first nonzero factor to avoid clearing scratch or adding the first product to zero.
+        final long factor = leftRow[firstNonZero];
+        final byte[] firstRow = rightRows[firstNonZero];
+        for (int j = 0; j < width; j++) {
+            sums[j] = factor * firstRow[fromColumn + j];
+        }
 
-        for (int k = firstNonZero; k < innerCount; k++) {
+        for (int k = firstNonZero + 1; k < leftRow.length; k++) {
             final long left = leftRow[k];
-
             if (left == 0) {
                 continue;
             }
 
             final byte[] rightRow = rightRows[k];
-
             for (int j = 0; j < width; j++) {
-                sums[j] += left * rightRow[j];
+                sums[j] += left * rightRow[fromColumn + j];
             }
         }
     }
@@ -4314,23 +4321,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
         // Stop between chunks once another worker has failed, before computing or allocating more of this band.
         for (int from = fromColumnIndex, width; from < toColumnIndex && !failed.get(); from += width) {
             width = Math.min(sums.length, toColumnIndex - from);
-            java.util.Arrays.fill(sums, 0, width, 0L);
-
-            // The left values before firstNonZero are zero and add nothing.
-            for (int k = firstNonZero; k < innerCount; k++) {
-                final long left = leftRow[k];
-
-                if (left == 0) {
-                    continue;
-                }
-
-                final byte[] rightRow = rightRows[k];
-
-                // Unchecked is safe for the same reason as in the sequential path: no partial sum can overflow long.
-                for (int b = 0; b < width; b++) {
-                    sums[b] += left * rightRow[from + b];
-                }
-            }
+            accumulateExactRow(leftRow, rightRows, sums, firstNonZero, from, width);
 
             for (int b = 0; b < width; b++) {
                 final long sum = sums[b];
@@ -4679,7 +4670,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * subtraction, consider using the dedicated methods {@link #add(ByteMatrix)} and {@link #subtract(ByteMatrix)};
      * for the linear-algebra matrix product (which is not an element-wise operation), use {@link #matrixMultiply(ByteMatrix)}.</p>
      *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
+     * <p>The supplied function must be thread-safe when the operation runs in parallel.
      * When executed sequentially, elements are processed in row-major order; when parallelized, the
      * encounter order is unspecified. If {@code zipFunction} throws, sequential traversal stops at the
      * failing call, whereas during parallel execution other callbacks may already be running when a
@@ -4774,7 +4765,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * <p>This is useful for operations that combine three matrices, such as weighted averages,
      * conditional selection, or mathematical formulas involving three variables.</p>
      *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
+     * <p>The supplied function must be thread-safe when the operation runs in parallel.
      * When executed sequentially, elements are processed in row-major order; when parallelized, the
      * encounter order is unspecified. If {@code zipFunction} throws, sequential traversal stops at the
      * failing call, whereas during parallel execution other callbacks may already be running when a
