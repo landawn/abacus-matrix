@@ -38,13 +38,16 @@ import com.landawn.abacus.util.stream.Stream;
  * directions. Replacing a row in the caller's outer array leaves the matrix unchanged.
  * {@link #copyOf(double[]...)} copies each row separately, even when a row appears more than once.</p>
  *
- * <p>Row and column indexes start at zero. {@link #resize(int, int)} and
- * {@link #reshapeAndPad(int, int)} fill new cells with {@code 0.0d}. {@link #reshape(int, int)}
- * preserves the cell count.</p>
+ * <p>Row and column indexes start at zero. Row and column ranges include the start and
+ * exclude the end. {@link #rowView(int)} shares a row with the matrix.
+ * {@link #rowCopy(int)} and {@link #columnCopy(int)} return independent arrays.</p>
+ *
+ * <p>{@link #resize(int, int)} and {@link #reshapeAndPad(int, int)} fill new cells with
+ * {@code 0.0d}. {@link #reshape(int, int)} preserves the cell count.</p>
  *
  * <p>Maps and conversions allocate independent rows and preserve both dimensions, including
  * {@code 0 x N} and {@code N x 0}. A {@code 0 x 0} primitive result uses the result type's
- * shared {@link #empty()} instance.</p>
+ * shared empty instance, such as {@link #empty()} for this type.</p>
  *
  * <h2>Arithmetic and reductions</h2>
  *
@@ -102,11 +105,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     private static final int MATRIX_VECTOR_PACK_CHUNK = 2048;
 
     /**
-     * Constructs a {@code DoubleMatrix} backed by the supplied two-dimensional array.
-     *
-     * <p><b>&#9888;&#65039; Shared rows:</b> The outer array is copied, but its row arrays are shared.
-     * Mutating a row element through either view is visible through the other; replacing a row in the
-     * caller's outer array is not. Call {@link #copy()} for independently owned rows.</p>
+     * Constructs a matrix that shares the supplied row arrays.
+     * The constructor copies the outer array. Replacing a row in {@code a} leaves the matrix
+     * unchanged. Changes to a shared row are visible to both the caller and the matrix.
+     * Use {@link #copyOf(double[]...)} for independent rows.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -122,9 +124,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * new DoubleMatrix(new double[][] {{1.0, 2.0}, {3.0}}); // throws IllegalArgumentException (non-rectangular)
      * }</pre>
      *
-     * @param a the two-dimensional double array to wrap, must not be {@code null}
-     * @throws IllegalArgumentException if {@code a} is {@code null}, if any row of {@code a} is {@code null}, or if the rows have
-     *         different lengths (i.e. the array is not rectangular), or if two positions reference the same row array
+     * @param a the rectangular array of distinct rows to share
+     * @throws IllegalArgumentException if {@code a} or any row is {@code null}, the rows have different lengths,
+     *         or two positions reference the same row array
+     * @see #wrap(double[]...)
      */
     public DoubleMatrix(final double[][] a) throws IllegalArgumentException {
         super(a, double.class);
@@ -199,7 +202,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns the shared empty {@code 0x0} matrix instance.
+     * Returns the shared {@code 0 x 0} matrix.
+     * A matrix with only one zero dimension is also empty and retains its other dimension.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -211,18 +215,17 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * boolean sameSingleton = DoubleMatrix.empty() == DoubleMatrix.empty(); // true (same shared singleton)
      * }</pre>
      *
-     * @return the shared empty {@code DoubleMatrix} singleton
+     * @return the shared {@code 0 x 0} matrix
+     * @see #isEmpty()
      */
     public static DoubleMatrix empty() {
         return EMPTY_DOUBLE_MATRIX;
     }
 
     /**
-     * Wraps the supplied two-dimensional double array as {@code DoubleMatrix}.
-     *
-     * <p><b>&#9888;&#65039; Shared rows:</b> For an input with at least one row, the outer array is copied while its
-     * row arrays remain shared. Cell changes are visible in both directions, but later row replacement
-     * in the caller's outer array is not. A zero-row input is canonicalized to the shared empty matrix.</p>
+     * Wraps the supplied rows in a matrix.
+     * The outer array is copied. Replacing a row in {@code a} leaves the matrix unchanged.
+     * Changes to a shared row are visible to both the caller and the matrix.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -238,10 +241,11 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.wrap(new double[][] {{1.0}, {2.0, 3.0}}); // throws IllegalArgumentException (non-rectangular)
      * }</pre>
      *
-     * @param a the two-dimensional double array to wrap, or a zero-row array for an empty matrix; must not be {@code null}
-     * @return a new {@code DoubleMatrix} sharing {@code a}'s rows, or the shared empty matrix if {@code a} has no rows ({@code a.length == 0})
-     * @throws IllegalArgumentException if {@code a} is {@code null}, if any row of {@code a} is {@code null}, or if the rows have
-     *         different lengths (i.e. the array is not rectangular), or if two positions reference the same row array
+     * @param a the rectangular array of distinct rows to share
+     * @return a matrix sharing the supplied rows, or {@link #empty()} if {@code a} has no rows
+     * @throws IllegalArgumentException if {@code a} or any row is {@code null}, the rows have different lengths,
+     *         or two positions reference the same row array
+     * @see #copyOf(double[]...)
      */
     public static DoubleMatrix wrap(final double[]... a) throws IllegalArgumentException {
         N.checkArgNotNull(a, cs.a);
@@ -249,12 +253,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Creates a {@code DoubleMatrix} that owns a defensive deep copy of the supplied two-dimensional array.
-     *
-     * <p>For an input with at least one row, unlike {@link #wrap(double[]...)}, which copies the outer array but shares the caller's rows,
-     * this factory allocates a new outer array and clones every row. Subsequent modifications to {@code a} (or its rows)
-     * are therefore <b>not</b> visible through the returned matrix, and vice versa. A zero-row input is canonicalized to the shared
-     * empty matrix, so its outer-array identity is not retained.</p>
+     * Copies the supplied rows into a matrix with independent storage.
+     * Each row is copied separately, so the same input array can appear in multiple positions.
+     * Changing a cell in the input or the matrix leaves the other unchanged.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -267,13 +268,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.copyOf(new double[][] {{1, 2}, {3}}); // throws IllegalArgumentException (non-rectangular)
      * }</pre>
      *
-     * <p>Because every row is cloned, an input that repeats the same row array is accepted here,
-     * while {@code wrap(...)} would reject it.</p>
-     *
-     * @param a the two-dimensional double array to copy, or a zero-row array for an empty matrix; must not be {@code null}
-     * @return a new {@code DoubleMatrix} backed by a deep copy of {@code a}, or the shared empty matrix if {@code a} has no rows ({@code a.length == 0})
-     * @throws IllegalArgumentException if {@code a} is {@code null}, if any row of {@code a} is {@code null}, or if the rows have
-     *         different lengths (i.e. the array is not rectangular)
+     * @param a the rectangular array of rows to copy
+     * @return a matrix with independent copies of the rows, or {@link #empty()} if {@code a} has no rows
+     * @throws IllegalArgumentException if {@code a} or any row is {@code null} or the rows have different lengths
      * @see #wrap(double[]...)
      * @see #copy()
      */
@@ -295,11 +292,12 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Creates a {@code DoubleMatrix} from a two-dimensional int array by converting int values to double.
-     * The widening conversion is exact: every {@code int} needs at most 31 significant bits, which fit
-     * in a {@code double}'s 53-bit significand, so no precision is lost (unlike {@link #from(long[][])}).
+     * Creates a matrix by converting the supplied {@code int} values to {@code double}.
+     * Every {@code int} value is exactly representable with the 53 bits of significand precision
+     * of a {@code double}.
      *
-     * <p>All rows must have the same length as the first row (rectangular array required).</p>
+     * <p>Each input row is copied into an independent result row. Changes to the source
+     * array leave the matrix unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -317,15 +315,15 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.from(new int[][] {{1, 2}, {3}}); // throws IllegalArgumentException (rows differ in length)
      * }</pre>
      *
-     * @param a the two-dimensional int array to convert to a double matrix, or a zero-row array for an empty matrix; must not be {@code null}
-     * @return a new {@code DoubleMatrix} with converted values, or the shared empty {@code DoubleMatrix} if {@code a} has no rows ({@code a.length == 0})
-     * @throws IllegalArgumentException if {@code a} is {@code null}, if any row is {@code null}, or if rows have different lengths (non-rectangular array)
+     * @param a the rectangular array of rows to convert
+     * @return a matrix with the converted values, or {@link #empty()} if {@code a} has no rows
+     * @throws IllegalArgumentException if {@code a} or any row is {@code null} or the rows have different lengths
      * @see IntMatrix#toDoubleMatrix()
-     * @see #from(long[][])
-     * @see #from(float[][])
-     * @see #from(byte[][])
-     * @see #from(short[][])
-     * @see #from(char[][])
+     * @see #from(long[]...)
+     * @see #from(float[]...)
+     * @see #from(byte[]...)
+     * @see #from(short[]...)
+     * @see #from(char[]...)
      */
     public static DoubleMatrix from(final int[]... a) throws IllegalArgumentException {
         N.checkArgNotNull(a, cs.a);
@@ -400,14 +398,14 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Creates a {@code DoubleMatrix} from a two-dimensional long array by converting long values to double.
+     * Creates a matrix by converting the supplied {@code long} values to {@code double}.
+     * A {@code double} has 53 bits of significand precision. Integers with magnitude greater than
+     * 2<sup>53</sup> may round to the nearest representable value. For example,
+     * {@code Long.MAX_VALUE} rounds to 2<sup>63</sup>. All {@code long} values are within the finite
+     * range of {@code double}.
      *
-     * <p>All rows must have the same length as the first row (rectangular array required).</p>
-     *
-     * <p><b>&#9888;&#65039; Precision:</b> Long values that require more than 53 bits of precision may lose precision when
-     * converted to double, since a double has 53 bits of significand precision (52 stored fraction bits
-     * plus an implicit leading bit for normal values). For example,
-     * {@code Long.MAX_VALUE} (9223372036854775807) cannot be represented exactly as a double.</p>
+     * <p>Each input row is copied into an independent result row. Changes to the source
+     * array leave the matrix unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -424,15 +422,15 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.from(new long[][] {{1L}, {2L, 3L}}); // throws IllegalArgumentException (rows differ in length)
      * }</pre>
      *
-     * @param a the two-dimensional long array to convert to a double matrix, or a zero-row array for an empty matrix; must not be {@code null}
-     * @return a new {@code DoubleMatrix} with converted values, or the shared empty {@code DoubleMatrix} if {@code a} has no rows ({@code a.length == 0})
-     * @throws IllegalArgumentException if {@code a} is {@code null}, if any row is {@code null}, or if rows have different lengths (non-rectangular array)
+     * @param a the rectangular array of rows to convert
+     * @return a matrix with the converted values, or {@link #empty()} if {@code a} has no rows
+     * @throws IllegalArgumentException if {@code a} or any row is {@code null} or the rows have different lengths
      * @see LongMatrix#toDoubleMatrix()
-     * @see #from(int[][])
-     * @see #from(float[][])
-     * @see #from(byte[][])
-     * @see #from(short[][])
-     * @see #from(char[][])
+     * @see #from(int[]...)
+     * @see #from(float[]...)
+     * @see #from(byte[]...)
+     * @see #from(short[]...)
+     * @see #from(char[]...)
      */
     public static DoubleMatrix from(final long[]... a) throws IllegalArgumentException {
         N.checkArgNotNull(a, cs.a);
@@ -507,11 +505,12 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Creates a {@code DoubleMatrix} from a two-dimensional float array by widening float values to double.
-     * The conversion preserves finite values exactly, including the sign of zero. Infinities retain
-     * their signs and a NaN remains a NaN. The raw bits of a NaN can change during conversion.
+     * Creates a matrix by converting the supplied {@code float} values to {@code double}.
+     * Finite values convert exactly, including the sign of zero. Infinities retain their signs.
+     * A NaN remains a NaN, although its raw bits can change.
      *
-     * <p>All rows must have the same length as the first row (rectangular array required).</p>
+     * <p>Each input row is copied into an independent result row. Changes to the source
+     * array leave the matrix unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -529,15 +528,15 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.from(new float[][] {{1.0f}, {2.0f, 3.0f}}); // throws IllegalArgumentException (rows differ in length)
      * }</pre>
      *
-     * @param a the two-dimensional float array to convert to a double matrix, or a zero-row array for an empty matrix; must not be {@code null}
-     * @return a new {@code DoubleMatrix} with converted values, or the shared empty {@code DoubleMatrix} if {@code a} has no rows ({@code a.length == 0})
-     * @throws IllegalArgumentException if {@code a} is {@code null}, if any row is {@code null}, or if rows have different lengths (non-rectangular array)
+     * @param a the rectangular array of rows to convert
+     * @return a matrix with the converted values, or {@link #empty()} if {@code a} has no rows
+     * @throws IllegalArgumentException if {@code a} or any row is {@code null} or the rows have different lengths
      * @see FloatMatrix#toDoubleMatrix()
-     * @see #from(int[][])
-     * @see #from(long[][])
-     * @see #from(byte[][])
-     * @see #from(short[][])
-     * @see #from(char[][])
+     * @see #from(int[]...)
+     * @see #from(long[]...)
+     * @see #from(byte[]...)
+     * @see #from(short[]...)
+     * @see #from(char[]...)
      */
     public static DoubleMatrix from(final float[]... a) throws IllegalArgumentException {
         N.checkArgNotNull(a, cs.a);
@@ -612,13 +611,12 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Creates a {@code DoubleMatrix} from a two-dimensional {@code byte} array by widening each
-     * signed {@code byte} value ({@code -128..127}) to {@code double}. Because every 8-bit integer fits
-     * within IEEE-754 {@code double}'s 53-bit significand, this widening conversion is exact and lossless.
+     * Creates a matrix by converting the supplied {@code byte} values to {@code double}.
+     * Every {@code byte} value is exactly representable with the 53 bits of significand precision
+     * of a {@code double}.
      *
-     * <p>All rows must be non-{@code null} and have the same length as the first row (rectangular array required).
-     * The returned matrix owns a freshly allocated backing array; subsequent modifications to {@code a} do not
-     * affect it.</p>
+     * <p>Each input row is copied into an independent result row. Changes to the source
+     * array leave the matrix unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -631,15 +629,15 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.from(new byte[][] {{1}, {2, 3}}); // throws IllegalArgumentException (rows differ in length)
      * }</pre>
      *
-     * @param a the two-dimensional byte array to convert to a double matrix, or a zero-row array for an empty matrix; must not be {@code null}
-     * @return a new {@code DoubleMatrix} with widened values, or the shared empty {@code DoubleMatrix} if {@code a} has zero rows ({@code a.length == 0})
-     * @throws IllegalArgumentException if {@code a} is {@code null}, if any row is {@code null}, or if rows have different lengths (non-rectangular array)
+     * @param a the rectangular array of rows to convert
+     * @return a matrix with the converted values, or {@link #empty()} if {@code a} has no rows
+     * @throws IllegalArgumentException if {@code a} or any row is {@code null} or the rows have different lengths
      * @see ByteMatrix#toDoubleMatrix()
-     * @see #from(short[][])
-     * @see #from(char[][])
-     * @see #from(int[][])
-     * @see #from(long[][])
-     * @see #from(float[][])
+     * @see #from(int[]...)
+     * @see #from(long[]...)
+     * @see #from(float[]...)
+     * @see #from(short[]...)
+     * @see #from(char[]...)
      */
     public static DoubleMatrix from(final byte[]... a) throws IllegalArgumentException {
         N.checkArgNotNull(a, cs.a);
@@ -714,13 +712,12 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Creates a {@code DoubleMatrix} from a two-dimensional {@code short} array by widening each
-     * signed {@code short} value ({@code -32768..32767}) to {@code double}. Because every 16-bit integer fits
-     * within IEEE-754 {@code double}'s 53-bit significand, this widening conversion is exact and lossless.
+     * Creates a matrix by converting the supplied {@code short} values to {@code double}.
+     * Every {@code short} value is exactly representable with the 53 bits of significand precision
+     * of a {@code double}.
      *
-     * <p>All rows must be non-{@code null} and have the same length as the first row (rectangular array required).
-     * The returned matrix owns a freshly allocated backing array; subsequent modifications to {@code a} do not
-     * affect it.</p>
+     * <p>Each input row is copied into an independent result row. Changes to the source
+     * array leave the matrix unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -733,15 +730,15 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.from(new short[][] {{1}, {2, 3}}); // throws IllegalArgumentException (rows differ in length)
      * }</pre>
      *
-     * @param a the two-dimensional short array to convert to a double matrix, or a zero-row array for an empty matrix; must not be {@code null}
-     * @return a new {@code DoubleMatrix} with widened values, or the shared empty {@code DoubleMatrix} if {@code a} has zero rows ({@code a.length == 0})
-     * @throws IllegalArgumentException if {@code a} is {@code null}, if any row is {@code null}, or if rows have different lengths (non-rectangular array)
+     * @param a the rectangular array of rows to convert
+     * @return a matrix with the converted values, or {@link #empty()} if {@code a} has no rows
+     * @throws IllegalArgumentException if {@code a} or any row is {@code null} or the rows have different lengths
      * @see ShortMatrix#toDoubleMatrix()
-     * @see #from(byte[][])
-     * @see #from(char[][])
-     * @see #from(int[][])
-     * @see #from(long[][])
-     * @see #from(float[][])
+     * @see #from(int[]...)
+     * @see #from(long[]...)
+     * @see #from(float[]...)
+     * @see #from(byte[]...)
+     * @see #from(char[]...)
      */
     public static DoubleMatrix from(final short[]... a) throws IllegalArgumentException {
         N.checkArgNotNull(a, cs.a);
@@ -816,14 +813,12 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Creates a {@code DoubleMatrix} from a two-dimensional {@code char} array by widening each
-     * unsigned 16-bit UTF-16 code unit ({@code 0..65535}) to {@code double}. Because every unsigned
-     * 16-bit integer fits within IEEE-754 {@code double}'s 53-bit significand, this widening conversion
-     * is exact and lossless.
+     * Creates a matrix by converting the supplied {@code char} values to {@code double}.
+     * Each UTF-16 code unit becomes its unsigned numeric value in {@code [0, 65535]}.
+     * For example, {@code 'A'} has the value {@code 65}. The conversion is exact.
      *
-     * <p>All rows must be non-{@code null} and have the same length as the first row (rectangular array required).
-     * The returned matrix owns a freshly allocated backing array; subsequent modifications to {@code a} do not
-     * affect it.</p>
+     * <p>Each input row is copied into an independent result row. Changes to the source
+     * array leave the matrix unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -836,15 +831,15 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.from(new char[][] {{'A'}, {'B', 'C'}}); // throws IllegalArgumentException (rows differ in length)
      * }</pre>
      *
-     * @param a the two-dimensional char array to convert to a double matrix, or a zero-row array for an empty matrix; must not be {@code null}
-     * @return a new {@code DoubleMatrix} with widened unsigned code-unit values, or the shared empty {@code DoubleMatrix} if {@code a} has zero rows ({@code a.length == 0})
-     * @throws IllegalArgumentException if {@code a} is {@code null}, if any row is {@code null}, or if rows have different lengths (non-rectangular array)
+     * @param a the rectangular array of rows to convert
+     * @return a matrix with the converted values, or {@link #empty()} if {@code a} has no rows
+     * @throws IllegalArgumentException if {@code a} or any row is {@code null} or the rows have different lengths
      * @see CharMatrix#toDoubleMatrix()
-     * @see #from(byte[][])
-     * @see #from(short[][])
-     * @see #from(int[][])
-     * @see #from(long[][])
-     * @see #from(float[][])
+     * @see #from(int[]...)
+     * @see #from(long[]...)
+     * @see #from(float[]...)
+     * @see #from(byte[]...)
+     * @see #from(short[]...)
      */
     public static DoubleMatrix from(final char[]... a) throws IllegalArgumentException {
         N.checkArgNotNull(a, cs.a);
@@ -919,8 +914,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Creates a new {@code 1 x columnCount} matrix filled with random double values
-     * uniformly distributed in {@code [0.0, 1.0)}.
+     * Creates a {@code 1 x columnCount} matrix of random {@code double} values.
+     * Values are uniformly distributed in {@code [0.0, 1.0)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -933,8 +928,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.randomRow(-1);              // throws IllegalArgumentException (negative columnCount)
      * }</pre>
      *
-     * @param columnCount the number of columns in the new matrix
-     * @return a new {@code DoubleMatrix} of dimensions {@code 1 x columnCount} filled with random values in {@code [0.0, 1.0)}
+     * @param columnCount the non-negative number of columns
+     * @return a matrix of shape {@code 1 x columnCount}, including {@code 1 x 0} when the row is empty
      * @throws IllegalArgumentException if {@code columnCount} is negative
      * @see #randomRow(int, RandomGenerator)
      * @see #random(int, int)
@@ -944,9 +939,13 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Creates a new {@code 1 x columnCount} matrix filled with random double values uniformly
-     * distributed in {@code [0.0, 1.0)} via {@link RandomGenerator#nextDouble()} using the
-     * caller-supplied random source. Supplying a fixed-seed source makes generation reproducible.
+     * Creates a {@code 1 x columnCount} matrix of random {@code double} values using the supplied generator.
+     * Values are uniformly distributed in {@code [0.0, 1.0)}.
+     *
+     * <p>Each cell uses one call to {@link RandomGenerator#nextDouble()}
+     * from left to right.
+     * An empty matrix consumes no random values. Use a deterministically seeded generator
+     * for reproducible results.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -960,11 +959,11 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.randomRow(3, null);                                    // throws IllegalArgumentException
      * }</pre>
      *
-     * @param columnCount the number of columns; must be non-negative
-     * @param randomGenerator the random source; must not be {@code null}
-     * @return a new {@code 1 x columnCount} {@code DoubleMatrix} filled with random values in {@code [0.0, 1.0)}
-     * @throws IllegalArgumentException if {@code columnCount} is negative, or if {@code randomGenerator} is {@code null}
-     * @throws RuntimeException if {@code randomGenerator} throws while generating a matrix element
+     * @param columnCount the non-negative number of columns
+     * @param randomGenerator the source of random values
+     * @return a matrix of shape {@code 1 x columnCount}, including {@code 1 x 0} when the row is empty
+     * @throws IllegalArgumentException if {@code columnCount} is negative or {@code randomGenerator} is {@code null}
+     * @throws RuntimeException if the generator throws while producing a value
      * @see #randomRow(int)
      * @see #random(int, int, RandomGenerator)
      */
@@ -973,8 +972,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Creates a new matrix of the specified dimensions filled with random double values
-     * uniformly distributed in {@code [0.0, 1.0)}.
+     * Creates a {@code rowCount x columnCount} matrix of random {@code double} values.
+     * Values are uniformly distributed in {@code [0.0, 1.0)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -987,11 +986,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.random(-1, 3);          // throws IllegalArgumentException (negative rowCount)
      * }</pre>
      *
-     * @param rowCount the number of rows in the new matrix
-     * @param columnCount the number of columns in the new matrix
-     * @return a new {@code DoubleMatrix} of dimensions {@code rowCount x columnCount} filled with random values in {@code [0.0, 1.0)},
-     *         or the shared {@link #empty()} singleton when both dimensions are {@code 0}
-     * @throws IllegalArgumentException if {@code rowCount} or {@code columnCount} is negative
+     * @param rowCount the non-negative number of rows
+     * @param columnCount the non-negative number of columns
+     * @return a matrix of shape {@code rowCount x columnCount}, or {@link #empty()} when both dimensions are zero
+     * @throws IllegalArgumentException if either dimension is negative
      * @see #random(int, int, RandomGenerator)
      * @see #randomRow(int)
      */
@@ -1000,12 +998,13 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Creates a new {@code rowCount x columnCount} matrix filled with random double values uniformly
-     * distributed in {@code [0.0, 1.0)} via {@link RandomGenerator#nextDouble()} using the
-     * caller-supplied random source. The source is consumed once per cell in row-major order, so a
-     * fixed seed reproduces the matrix. A {@code 0 x 0} request returns the shared {@link #empty()}
-     * singleton, while {@code 0 x N} and {@code N x 0} requests return a new matrix keeping that shape;
-     * none of these consume the generator.
+     * Creates a {@code rowCount x columnCount} matrix of random {@code double} values using the supplied generator.
+     * Values are uniformly distributed in {@code [0.0, 1.0)}.
+     *
+     * <p>Each cell uses one call to {@link RandomGenerator#nextDouble()}
+     * in row-major order.
+     * An empty matrix consumes no random values. Use a deterministically seeded generator
+     * for reproducible results.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1019,15 +1018,12 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.random(2, 3, null);                                              // throws IllegalArgumentException
      * }</pre>
      *
-     * @param rowCount the number of rows; must be non-negative
-     * @param columnCount the number of columns; must be non-negative
-     * @param randomGenerator the random source; must not be {@code null}
-     * @return a new {@code rowCount x columnCount} {@code DoubleMatrix} filled with random values in
-     *         {@code [0.0, 1.0)} (preserving {@code 0 x N} and {@code N x 0} shapes without consuming the generator),
-     *         or the shared {@link #empty()} singleton when both dimensions are {@code 0}
-     * @throws IllegalArgumentException if {@code rowCount} or {@code columnCount} is negative,
-     *         or if {@code randomGenerator} is {@code null}
-     * @throws RuntimeException if {@code randomGenerator} throws while generating a matrix element
+     * @param rowCount the non-negative number of rows
+     * @param columnCount the non-negative number of columns
+     * @param randomGenerator the source of random values
+     * @return a matrix of shape {@code rowCount x columnCount}, or {@link #empty()} when both dimensions are zero
+     * @throws IllegalArgumentException if either dimension is negative or {@code randomGenerator} is {@code null}
+     * @throws RuntimeException if the generator throws while producing a value
      * @see #random(int, int)
      * @see #randomRow(int, RandomGenerator)
      */
@@ -1061,9 +1057,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Creates a square matrix from the specified main diagonal elements (upper-left to lower-right).
-     * All other elements are set to zero. The matrix size is n×n where n is the length
-     * of the diagonal array.
+     * Creates a square matrix by copying {@code mainDiagonal} onto the main diagonal.
+     * The values run from top to bottom starting at the upper-left corner.
+     * All other cells contain {@code 0.0d}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1080,10 +1076,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.ofMainDiagonal(new double[0]).isEmpty();      // returns true
      * }</pre>
      *
-     * @param mainDiagonal the array of main-diagonal elements; must not be {@code null}, but may be empty
-     * @return a new {@code n x n} {@code DoubleMatrix} (where {@code n = mainDiagonal.length}) with
-     *         the supplied values on the main diagonal and {@code 0.0} elsewhere; the shared empty
-     *         matrix if {@code mainDiagonal} is empty
+     * @param mainDiagonal the values of the main diagonal, in row order
+     * @return a square matrix of side length {@code mainDiagonal.length}, or {@link #empty()} for an empty array
      * @throws IllegalArgumentException if {@code mainDiagonal} is {@code null}
      * @see #ofAntiDiagonal(double[])
      * @see #ofDiagonals(double[], double[])
@@ -1095,9 +1089,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Creates a square matrix from the specified anti-diagonal elements (upper-right to lower-left).
-     * All other elements are set to zero. The matrix size is n×n where n is the length
-     * of the diagonal array.
+     * Creates a square matrix by copying {@code antiDiagonal} onto the anti-diagonal.
+     * The values run from top to bottom starting at the upper-right corner.
+     * All other cells contain {@code 0.0d}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1114,10 +1108,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.ofAntiDiagonal(new double[0]).isEmpty();      // returns true
      * }</pre>
      *
-     * @param antiDiagonal the array of anti-diagonal elements; must not be {@code null}, but may be empty
-     * @return a new {@code n x n} {@code DoubleMatrix} (where {@code n = antiDiagonal.length}) with
-     *         the supplied values on the anti-diagonal and {@code 0.0} elsewhere; the shared empty
-     *         matrix if {@code antiDiagonal} is empty
+     * @param antiDiagonal the values of the anti-diagonal, in row order
+     * @return a square matrix of side length {@code antiDiagonal.length}, or {@link #empty()} for an empty array
      * @throws IllegalArgumentException if {@code antiDiagonal} is {@code null}
      * @see #ofMainDiagonal(double[])
      * @see #ofDiagonals(double[], double[])
@@ -1193,11 +1185,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Converts a boxed {@code Matrix<Double>} to a primitive {@code DoubleMatrix}. This conversion
-     * improves memory efficiency and performance when working with large matrices.
-     * {@code null} elements in the input matrix are converted to {@code 0.0}.
-     *
-     * <p>The operation may be performed in parallel for large matrices.</p>
+     * Converts a {@code Matrix<Double>} to a primitive {@code DoubleMatrix}.
+     * Each {@code null} cell becomes {@code 0.0d}. The conversion preserves both dimensions
+     * and may run in parallel.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1212,9 +1202,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.unbox((Matrix<Double>) null); // throws IllegalArgumentException
      * }</pre>
      *
-     * @param x the boxed {@code Matrix<Double>} to convert; must not be {@code null}
-     * @return a {@code DoubleMatrix} with the same shape as {@code x}, using the shared {@link #empty()}
-     *         instance for {@code 0 x 0} and independent rows for every other shape
+     * @param x the boxed matrix to convert
+     * @return a matrix with the same shape as {@code x} and independent rows,
+     *         or {@link #empty()} for a {@code 0 x 0} input
      * @throws IllegalArgumentException if {@code x} is {@code null}
      * @throws ClassCastException if an unchecked conversion left a non-null cell of a type other than {@code Double}
      * @see #boxed()
@@ -1279,7 +1269,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns the element at the specified row and column indices.
+     * Returns the element at {@code (rowIndex, columnIndex)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1293,9 +1283,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      *
      * @param rowIndex the row index (0-based)
      * @param columnIndex the column index (0-based)
-     * @return the element at position {@code (rowIndex, columnIndex)}
-     * @throws ArrayIndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount},
-     *         or {@code columnIndex < 0} or {@code columnIndex >= columnCount}
+     * @return the element at {@code (rowIndex, columnIndex)}
+     * @throws ArrayIndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #get(Point)
      */
     public double get(final int rowIndex, final int columnIndex) throws ArrayIndexOutOfBoundsException {
         return a[rowIndex][columnIndex];
@@ -1303,7 +1294,6 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
 
     /**
      * Returns the element at the specified point.
-     * This is a convenience method that accepts a Point object instead of separate row and column indices.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1315,10 +1305,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix.get((Point) null);     // throws IllegalArgumentException (null point)
      * }</pre>
      *
-     * @param point the point containing row and column indices (must not be {@code null})
-     * @return the double element at the specified point
+     * @param point the zero-based row and column indexes
+     * @return the element at the specified point
      * @throws IllegalArgumentException if {@code point} is {@code null}
-     * @throws ArrayIndexOutOfBoundsException if {@code point.rowIndex()} is outside {@code [0, rowCount)},
+     * @throws ArrayIndexOutOfBoundsException if {@code point.rowIndex()} is outside {@code [0, rowCount)}
      *         or {@code point.columnIndex()} is outside {@code [0, columnCount)}
      * @see #get(int, int)
      */
@@ -1329,7 +1319,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Sets the element at the specified row and column indices.
+     * Sets the element at {@code (rowIndex, columnIndex)} to {@code value}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1344,17 +1334,17 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      *
      * @param rowIndex the row index (0-based)
      * @param columnIndex the column index (0-based)
-     * @param value the new value to set at the specified position
-     * @throws ArrayIndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount},
-     *         or {@code columnIndex < 0} or {@code columnIndex >= columnCount}
+     * @param value the value to store
+     * @throws ArrayIndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #set(Point, double)
      */
     public void set(final int rowIndex, final int columnIndex, final double value) throws ArrayIndexOutOfBoundsException {
         a[rowIndex][columnIndex] = value;
     }
 
     /**
-     * Sets the element at the specified point to the given value.
-     * This is a convenience method that accepts a Point object instead of separate row and column indices.
+     * Sets the element at the specified point to {@code value}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1366,10 +1356,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix.set((Point) null, 1.0);   // throws IllegalArgumentException (null point)
      * }</pre>
      *
-     * @param point the point containing row and column indices (must not be {@code null})
-     * @param value the new double value to set at the specified point
+     * @param point the zero-based row and column indexes
+     * @param value the value to store
      * @throws IllegalArgumentException if {@code point} is {@code null}
-     * @throws ArrayIndexOutOfBoundsException if {@code point.rowIndex()} is outside {@code [0, rowCount)},
+     * @throws ArrayIndexOutOfBoundsException if {@code point.rowIndex()} is outside {@code [0, rowCount)}
      *         or {@code point.columnIndex()} is outside {@code [0, columnCount)}
      * @see #set(int, int, double)
      */
@@ -1380,10 +1370,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns the element directly above the specified position, or an empty {@link OptionalDouble}
-     * if the position is on the top edge of the matrix.
-     * This method provides safe edge handling: an empty {@code OptionalDouble} is returned for the top
-     * row instead of an out-of-bounds exception.
+     * Returns the element directly above the specified cell, if present.
+     * The specified cell must be within the matrix.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1395,12 +1383,13 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix.valueAbove(2, 0);                // throws IndexOutOfBoundsException (row out of range)
      * }</pre>
      *
-     * @param rowIndex the row index of the reference cell (0-based)
-     * @param columnIndex the column index of the reference cell (0-based)
-     * @return an {@link OptionalDouble} containing the element at position {@code (rowIndex - 1, columnIndex)},
-     *         or empty if {@code rowIndex == 0}
-     * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount},
-     *         or {@code columnIndex < 0} or {@code columnIndex >= columnCount}
+     * @param rowIndex the row index (0-based)
+     * @param columnIndex the column index (0-based)
+     * @return an {@link OptionalDouble} containing the value at {@code (rowIndex - 1, columnIndex)},
+     *         or an empty result if the specified cell is on the top edge
+     * @throws IndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #adjacent4Points(int, int)
      */
     public OptionalDouble valueAbove(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowColumnIndex(rowIndex, columnIndex);
@@ -1409,10 +1398,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns the element directly below the specified position, or an empty {@link OptionalDouble}
-     * if the position is on the bottom edge of the matrix.
-     * This method provides safe edge handling: an empty {@code OptionalDouble} is returned for the
-     * bottom row instead of an out-of-bounds exception.
+     * Returns the element directly below the specified cell, if present.
+     * The specified cell must be within the matrix.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1424,12 +1411,13 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix.valueBelow(2, 0);                // throws IndexOutOfBoundsException (row out of range)
      * }</pre>
      *
-     * @param rowIndex the row index of the reference cell (0-based)
-     * @param columnIndex the column index of the reference cell (0-based)
-     * @return an {@link OptionalDouble} containing the element at position {@code (rowIndex + 1, columnIndex)},
-     *         or empty if {@code rowIndex == rowCount - 1}
-     * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount},
-     *         or {@code columnIndex < 0} or {@code columnIndex >= columnCount}
+     * @param rowIndex the row index (0-based)
+     * @param columnIndex the column index (0-based)
+     * @return an {@link OptionalDouble} containing the value at {@code (rowIndex + 1, columnIndex)},
+     *         or an empty result if the specified cell is on the bottom edge
+     * @throws IndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #adjacent4Points(int, int)
      */
     public OptionalDouble valueBelow(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowColumnIndex(rowIndex, columnIndex);
@@ -1438,10 +1426,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns the element directly to the left of the specified position, or an empty
-     * {@link OptionalDouble} if the position is on the leftmost edge of the matrix.
-     * This method provides safe edge handling: an empty {@code OptionalDouble} is returned for the
-     * leftmost column instead of an out-of-bounds exception.
+     * Returns the element directly to the left of the specified cell, if present.
+     * The specified cell must be within the matrix.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1453,12 +1439,13 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix.valueLeft(0, 2);                 // throws IndexOutOfBoundsException (column out of range)
      * }</pre>
      *
-     * @param rowIndex the row index of the reference cell (0-based)
-     * @param columnIndex the column index of the reference cell (0-based)
-     * @return an {@link OptionalDouble} containing the element at position {@code (rowIndex, columnIndex - 1)},
-     *         or empty if {@code columnIndex == 0}
-     * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount},
-     *         or {@code columnIndex < 0} or {@code columnIndex >= columnCount}
+     * @param rowIndex the row index (0-based)
+     * @param columnIndex the column index (0-based)
+     * @return an {@link OptionalDouble} containing the value at {@code (rowIndex, columnIndex - 1)},
+     *         or an empty result if the specified cell is on the left edge
+     * @throws IndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #adjacent4Points(int, int)
      */
     public OptionalDouble valueLeft(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowColumnIndex(rowIndex, columnIndex);
@@ -1467,10 +1454,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns the element directly to the right of the specified position, or an empty
-     * {@link OptionalDouble} if the position is on the rightmost edge of the matrix.
-     * This method provides safe edge handling: an empty {@code OptionalDouble} is returned for the
-     * rightmost column instead of an out-of-bounds exception.
+     * Returns the element directly to the right of the specified cell, if present.
+     * The specified cell must be within the matrix.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1482,12 +1467,13 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix.valueRight(0, 2);                // throws IndexOutOfBoundsException (column out of range)
      * }</pre>
      *
-     * @param rowIndex the row index of the reference cell (0-based)
-     * @param columnIndex the column index of the reference cell (0-based)
-     * @return an {@link OptionalDouble} containing the element at position {@code (rowIndex, columnIndex + 1)},
-     *         or empty if {@code columnIndex == columnCount - 1}
-     * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount},
-     *         or {@code columnIndex < 0} or {@code columnIndex >= columnCount}
+     * @param rowIndex the row index (0-based)
+     * @param columnIndex the column index (0-based)
+     * @return an {@link OptionalDouble} containing the value at {@code (rowIndex, columnIndex + 1)},
+     *         or an empty result if the specified cell is on the right edge
+     * @throws IndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #adjacent4Points(int, int)
      */
     public OptionalDouble valueRight(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowColumnIndex(rowIndex, columnIndex);
@@ -1496,11 +1482,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns the specified row as a live reference to the underlying {@code double[]} storage.
-     *
-     * <p><b>&#9888;&#65039; Live view:</b> This method returns the internal array, not a copy. Modifications to the
-     * returned array will affect the matrix and vice versa. Use {@link #rowCopy(int)} if you need
-     * an independent copy.</p>
+     * Returns the live array backing the specified row.
+     * Changes to the array are visible through the matrix and vice versa. After
+     * {@link #flipVerticallyInPlace()}, the array backs the row at the reflected index.
+     * Use {@link #rowCopy(int)} for an independent array.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1516,10 +1501,11 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix.rowView(2);                      // throws IndexOutOfBoundsException (rowIndex >= rowCount)
      * }</pre>
      *
-     * @param rowIndex the index of the row to retrieve (0-based)
-     * @return the specified row as a direct reference to internal storage
+     * @param rowIndex the row index (0-based)
+     * @return the live row array of length {@code columnCount}
      * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount}
      * @see #rowCopy(int)
+     * @see #unsafeBackingArray()
      */
     @Override
     public double[] rowView(final int rowIndex) throws IndexOutOfBoundsException {
@@ -1529,8 +1515,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a defensive copy of the specified row as a new {@code double[]}.
-     * Changes to the returned array do not affect this matrix and vice versa.
+     * Returns a copy of the specified row in left-to-right order.
+     * Replacing an entry in the returned array leaves the matrix unchanged.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1546,8 +1532,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix.rowCopy(2);                      // throws IndexOutOfBoundsException (rowIndex >= rowCount)
      * }</pre>
      *
-     * @param rowIndex the index of the row to retrieve (0-based)
-     * @return a new double array of length {@code columnCount} containing the values of the specified row
+     * @param rowIndex the row index (0-based)
+     * @return a new array of length {@code columnCount}, empty when there are no columns
      * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount}
      * @see #rowView(int)
      * @see #columnCopy(int)
@@ -1560,11 +1546,12 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a defensive copy of the specified column as a new {@code double[]}.
+     * Returns a copy of the specified column in top-to-bottom order.
+     * Replacing an entry in the returned array leaves the matrix unchanged.
      *
-     * <p>Unlike {@link #rowView(int)}, this method always returns a new array copy since
-     * columns are not stored contiguously in memory. Modifications to the returned array
-     * will not affect the matrix.</p>
+     * <p>Each row has its own array, so a column spans multiple arrays. To traverse a single
+     * column without copying it, use
+     * {@link #columnMajorStream(int, int) columnMajorStream(columnIndex, columnIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1580,8 +1567,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix.columnCopy(3);                   // throws IndexOutOfBoundsException (columnIndex >= columnCount)
      * }</pre>
      *
-     * @param columnIndex the index of the column to retrieve (0-based)
-     * @return a new double array of length {@code rowCount} containing the values of the specified column
+     * @param columnIndex the column index (0-based)
+     * @return a new array of length {@code rowCount}, empty when there are no rows
      * @throws IndexOutOfBoundsException if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
      * @see #rowCopy(int)
      * @see #rowView(int)
@@ -1600,11 +1587,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Sets the values of the specified row by copying from the provided array.
-     * All elements in the row are replaced with values from the provided array.
-     *
-     * <p>The values from the source array are copied into the matrix row.
-     * The source array must have exactly the same length as the number of columns in the matrix.</p>
+     * Copies the values of {@code row} into the specified row.
+     * The existing backing array stays in place, so a previously obtained {@link #rowView(int)}
+     * reflects the new values.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1618,10 +1603,11 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix.setRow(0, (double[]) null);               // throws IllegalArgumentException
      * }</pre>
      *
-     * @param rowIndex the index of the row to set (0-based)
-     * @param row the array of values to copy into the row; must have length equal to the number of columns
+     * @param rowIndex the row index (0-based)
+     * @param row the values to copy, in an array of length {@code columnCount}
      * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount}
-     * @throws IllegalArgumentException if {@code row} is {@code null} or if {@code row.length != columnCount}
+     * @throws IllegalArgumentException if {@code row} is {@code null} or {@code row.length != columnCount}
+     * @see #rowCopy(int)
      */
     public void setRow(final int rowIndex, final double[] row) throws IndexOutOfBoundsException, IllegalArgumentException {
         checkRowIndex(rowIndex);
@@ -1636,14 +1622,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Sets the values of the specified column by copying from the provided array.
-     * All elements in the column are replaced with values from the provided array.
-     *
-     * <p>The values from the source array are copied into the matrix column.
-     * The source array must have exactly the same length as the number of rows in the matrix.</p>
-     *
-     * <p>The supplied array may be one of this matrix's live backing rows (for example a value returned
-     * by {@link #rowView(int)}); the values read are still the ones in place when this method was called.</p>
+     * Copies {@code column} into the specified column from top to bottom.
+     * If {@code column} is a {@link #rowView(int)} of this matrix, the operation uses the
+     * original values even when a write changes an entry that will be read later.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1657,10 +1638,11 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix.setColumn(0, (double[]) null);          // throws IllegalArgumentException
      * }</pre>
      *
-     * @param columnIndex the index of the column to set (0-based)
-     * @param column the array of values to copy into the column; must have length equal to the number of rows
+     * @param columnIndex the column index (0-based)
+     * @param column the values to copy, in an array of length {@code rowCount}
      * @throws IndexOutOfBoundsException if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
-     * @throws IllegalArgumentException if {@code column} is {@code null} or if {@code column.length != rowCount}
+     * @throws IllegalArgumentException if {@code column} is {@code null} or {@code column.length != rowCount}
+     * @see #columnCopy(int)
      */
     public void setColumn(final int columnIndex, final double[] column) throws IndexOutOfBoundsException, IllegalArgumentException {
         checkColumnIndex(columnIndex);
@@ -1687,14 +1669,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Updates all elements in a row in-place by applying the specified operator to each element.
-     * This modifies the matrix directly.
-     *
-     * <p>The operator is applied to each element in the specified row sequentially
-     * from left to right (column {@code 0} to column {@code columnCount - 1}).</p>
-     *
-     * <p>If the operator throws, updates already completed are retained; this method does not
-     * roll them back.</p>
+     * Updates the specified row in place by applying {@code operator} to each element.
+     * The operator runs sequentially from left to right. If an update fails, earlier
+     * updates remain in effect.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1709,13 +1686,12 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix.updateRow(0, (Throwables.DoubleUnaryOperator<RuntimeException>) null);      // throws IllegalArgumentException (operator is null)
      * }</pre>
      *
-     * @param <E> the type of exception that the operator may throw
-     * @param rowIndex the index of the row to update (0-based)
-     * @param operator the operator to apply to each element in the row; receives the current
-     *             element value and returns the new value
+     * @param <E> the type of exception the operator may throw
+     * @param rowIndex the row index (0-based)
+     * @param operator the function that maps each current value to its replacement
      * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount}
      * @throws IllegalArgumentException if {@code operator} is {@code null}
-     * @throws E if {@code operator} throws while updating an element in the selected row
+     * @throws E if {@code operator} throws while updating the row
      */
     public <E extends Exception> void updateRow(final int rowIndex, final Throwables.DoubleUnaryOperator<E> operator)
             throws IndexOutOfBoundsException, IllegalArgumentException, E {
@@ -1730,14 +1706,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Updates all elements in a column in-place by applying the specified operator to each element.
-     * This modifies the matrix directly.
-     *
-     * <p>The operator is applied to each element in the specified column sequentially
-     * from top to bottom (row {@code 0} to row {@code rowCount - 1}).</p>
-     *
-     * <p>If the operator throws, updates already completed are retained; this method does not
-     * roll them back.</p>
+     * Updates the specified column in place by applying {@code operator} to each element.
+     * The operator runs sequentially from top to bottom. If an update fails, earlier
+     * updates remain in effect.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1751,13 +1722,12 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix.updateColumn(0, (Throwables.DoubleUnaryOperator<RuntimeException>) null); // throws IllegalArgumentException (operator is null)
      * }</pre>
      *
-     * @param <E> the type of exception that the operator may throw
-     * @param columnIndex the index of the column to update (0-based)
-     * @param operator the operator to apply to each element in the column; receives the current
-     *             element value and returns the new value
+     * @param <E> the type of exception the operator may throw
+     * @param columnIndex the column index (0-based)
+     * @param operator the function that maps each current value to its replacement
      * @throws IndexOutOfBoundsException if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
      * @throws IllegalArgumentException if {@code operator} is {@code null}
-     * @throws E if {@code operator} throws while updating an element in the selected column
+     * @throws E if {@code operator} throws while updating the column
      */
     public <E extends Exception> void updateColumn(final int columnIndex, final Throwables.DoubleUnaryOperator<E> operator)
             throws IndexOutOfBoundsException, IllegalArgumentException, E {
@@ -1770,11 +1740,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a copy of the main diagonal elements (upper-left to lower-right) as an array.
-     * Rectangular matrices contribute {@code min(rowCount, columnCount)} elements.
-     *
-     * <p>This method extracts the main diagonal elements at positions (0,0), (1,1), (2,2), etc.
-     * The returned array is a copy; modifications to it will not affect the matrix.</p>
+     * Returns a copy of the main diagonal in top-to-bottom order.
+     * The diagonal starts at the upper-left corner and follows {@code (i, i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1786,7 +1754,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.wrap(new double[][] {{1.0, 2.0, 3.0}}).mainDiagonalCopy();   // returns [1.0]
      * }</pre>
      *
-     * @return a new double array containing a copy of the main diagonal elements
+     * @return a new array of length {@code min(rowCount, columnCount)}, empty if either dimension is zero
+     * @see #mainDiagonalStream()
+     * @see #mainDiagonalPoints()
      */
     @Override
     public double[] mainDiagonalCopy() {
@@ -1801,15 +1771,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Sets the elements on the main diagonal (upper-left to lower-right).
-     * The input length must equal {@code min(rowCount, columnCount)}.
-     *
-     * <p>This method sets the main diagonal elements at positions (0,0), (1,1), (2,2), etc.</p>
-     *
-     * <p>The supplied array may be one of this matrix's live backing rows (for example a value returned
-     * by {@link #rowView(int)}); because only cell {@code (k, k)} is written in row {@code k} and
-     * index {@code k} is already read at that step, the values read are still the ones in place when
-     * this method was called.</p>
+     * Copies {@code mainDiagonal} onto the main diagonal from top to bottom.
+     * Entry {@code i} supplies the value at {@code (i, i)}.
+     * If the input is a {@link #rowView(int)} of this matrix, the operation uses the
+     * original values of that row.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1823,8 +1788,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.wrap(new double[][] {{1.0, 2.0, 3.0}}).setMainDiagonal(new double[] {1.0});  // supported
      * }</pre>
      *
-     * @param mainDiagonal the new values for the main diagonal; must be non-{@code null} and of length {@code min(rowCount, columnCount)}
-     * @throws IllegalArgumentException if {@code mainDiagonal} is {@code null} or its length is not equal to {@code min(rowCount, columnCount)}
+     * @param mainDiagonal the values to copy, in an array of length {@code min(rowCount, columnCount)}
+     * @throws IllegalArgumentException if {@code mainDiagonal} is {@code null} or its length differs from
+     *         {@code min(rowCount, columnCount)}
+     * @see #mainDiagonalCopy()
      */
     @Override
     public void setMainDiagonal(final double[] mainDiagonal) throws IllegalArgumentException {
@@ -1838,12 +1805,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Updates the values on the main diagonal (upper-left to lower-right) by applying the specified operator.
-     * Rectangular matrices update {@code min(rowCount, columnCount)} elements.
-     *
-     * <p>The operator is applied sequentially from top to bottom (positions {@code (0, 0)} through
-     * {@code (min(rowCount, columnCount) - 1, min(rowCount, columnCount) - 1)}). If the operator throws,
-     * updates already completed are retained; this method does not roll them back.</p>
+     * Updates the main diagonal in place by applying {@code operator} from top to bottom.
+     * The diagonal starts at the upper-left corner and follows {@code (i, i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
+     * The operator runs sequentially. If an update fails, earlier updates remain in effect.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1859,10 +1824,11 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.wrap(new double[][] {{1.0, 2.0, 3.0}}).updateMainDiagonal(x -> x);           // supported
      * }</pre>
      *
-     * @param <E> the type of exception that the operator may throw
-     * @param operator the operator to apply to each diagonal element; receives current element value and returns new value
+     * @param <E> the type of exception the operator may throw
+     * @param operator the function that maps each current value to its replacement
      * @throws IllegalArgumentException if {@code operator} is {@code null}
-     * @throws E if {@code operator} throws while updating a main-diagonal element
+     * @throws E if {@code operator} throws while updating the main diagonal
+     * @see #mainDiagonalCopy()
      */
     public <E extends Exception> void updateMainDiagonal(final Throwables.DoubleUnaryOperator<E> operator) throws IllegalArgumentException, E {
         N.checkArgNotNull(operator, cs.operator);
@@ -1876,13 +1842,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a copy of the anti-diagonal elements (upper-right to lower-left) as an array.
-     * Rectangular matrices contribute {@code min(rowCount, columnCount)} elements.
-     *
-     * <p>This method extracts the anti-diagonal (secondary diagonal) elements from
-     * the top-right corner toward the lower-left, at positions {@code (i, columnCount - 1 - i)}
+     * Returns a copy of the anti-diagonal in top-to-bottom order.
+     * The diagonal starts at the upper-right corner and follows {@code (i, columnCount - 1 - i)}
      * for {@code 0 <= i < min(rowCount, columnCount)}.
-     * The returned array is a copy; modifications to it will not affect the matrix.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1894,7 +1856,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.wrap(new double[][] {{1.0, 2.0, 3.0}}).antiDiagonalCopy();   // returns [3.0]
      * }</pre>
      *
-     * @return a new double array containing a copy of the anti-diagonal elements
+     * @return a new array of length {@code min(rowCount, columnCount)}, empty if either dimension is zero
+     * @see #antiDiagonalStream()
+     * @see #antiDiagonalPoints()
      */
     @Override
     public double[] antiDiagonalCopy() {
@@ -1909,15 +1873,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Sets the elements on the anti-diagonal (upper-right to lower-left).
-     * The input length must equal {@code min(rowCount, columnCount)}.
-     *
-     * <p>This method sets the anti-diagonal (secondary diagonal) elements from
-     * the top-right corner toward the lower-left, at positions {@code (i, columnCount - 1 - i)}
-     * for {@code 0 <= i < min(rowCount, columnCount)}.</p>
-     *
-     * <p>The supplied array may be one of this matrix's live backing rows (for example a value returned
-     * by {@link #rowView(int)}); the values read are still the ones in place when this method was called.</p>
+     * Copies {@code antiDiagonal} onto the anti-diagonal from top to bottom.
+     * Entry {@code i} supplies the value at {@code (i, columnCount - 1 - i)}.
+     * If the input is a {@link #rowView(int)} of this matrix, the operation uses the
+     * original values of that row.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1931,8 +1890,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.wrap(new double[][] {{1.0, 2.0, 3.0}}).setAntiDiagonal(new double[] {1.0});  // supported
      * }</pre>
      *
-     * @param antiDiagonal the new values for the anti-diagonal; must be non-{@code null} and of length {@code min(rowCount, columnCount)}
-     * @throws IllegalArgumentException if {@code antiDiagonal} is {@code null} or its length is not equal to {@code min(rowCount, columnCount)}
+     * @param antiDiagonal the values to copy, in an array of length {@code min(rowCount, columnCount)}
+     * @throws IllegalArgumentException if {@code antiDiagonal} is {@code null} or its length differs from
+     *         {@code min(rowCount, columnCount)}
+     * @see #antiDiagonalCopy()
      */
     @Override
     public void setAntiDiagonal(final double[] antiDiagonal) throws IllegalArgumentException {
@@ -1966,12 +1927,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Updates the values on the anti-diagonal (upper-right to lower-left) by applying the specified operator.
-     * Rectangular matrices update {@code min(rowCount, columnCount)} elements.
-     *
-     * <p>The operator is applied sequentially from top to bottom (positions {@code (0, columnCount - 1)}
-     * through {@code (i, columnCount - 1 - i)} for {@code i = min(rowCount, columnCount) - 1}). If the
-     * operator throws, updates already completed are retained; this method does not roll them back.</p>
+     * Updates the anti-diagonal in place by applying {@code operator} from top to bottom.
+     * The diagonal starts at the upper-right corner and follows {@code (i, columnCount - 1 - i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
+     * The operator runs sequentially. If an update fails, earlier updates remain in effect.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1987,10 +1946,11 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.wrap(new double[][] {{1.0, 2.0, 3.0}}).updateAntiDiagonal(x -> x);               // supported
      * }</pre>
      *
-     * @param <E> the type of exception that the operator may throw
-     * @param operator the operator to apply to each anti-diagonal element; receives current element value and returns new value
+     * @param <E> the type of exception the operator may throw
+     * @param operator the function that maps each current value to its replacement
      * @throws IllegalArgumentException if {@code operator} is {@code null}
-     * @throws E if {@code operator} throws while updating an anti-diagonal element
+     * @throws E if {@code operator} throws while updating the anti-diagonal
+     * @see #antiDiagonalCopy()
      */
     public <E extends Exception> void updateAntiDiagonal(final Throwables.DoubleUnaryOperator<E> operator) throws IllegalArgumentException, E {
         N.checkArgNotNull(operator, cs.operator);
@@ -2005,16 +1965,13 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Updates all elements in the matrix in-place by applying the specified operator.
-     * This modifies the matrix directly.
+     * Updates every cell in place by applying {@code operator} to the current cell value.
      *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
-     * When this operation is not parallelized, elements are processed in row-major order;
-     * when it is parallelized, the encounter order is unspecified.</p>
-     *
-     * <p>If evaluating the operator throws, completed updates are retained;
-     * this method does not roll them back. Sequential execution stops at the failing element in
-     * row-major order. With parallel execution, the set of completed updates is unspecified.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code operator} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.
+     * Completed updates remain in effect.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2028,11 +1985,11 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.empty().updateAll(x -> x * 2); // no-op on empty matrix (no exception)
      * }</pre>
      *
-     * @param <E> the type of exception that the operator may throw
-     * @param operator the operator to apply to each element; receives the current element value
-     *             and returns the new value
+     * @param <E> the type of exception the operator may throw
+     * @param operator the function that supplies the replacement for each cell
      * @throws IllegalArgumentException if {@code operator} is {@code null}
-     * @throws E if {@code operator} throws while updating a matrix element
+     * @throws E if {@code operator} throws while computing a replacement
+     * @see #map(Throwables.DoubleUnaryOperator)
      */
     public <E extends Exception> void updateAll(final Throwables.DoubleUnaryOperator<E> operator) throws IllegalArgumentException, E {
         N.checkArgNotNull(operator, cs.operator);
@@ -2061,18 +2018,14 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Updates all elements in the matrix in-place based on their position (row and column indices).
-     * This modifies the matrix directly.
+     * Updates every cell in place by applying {@code mapper} to the zero-based row and column indexes.
+     * The returned {@code Double} is unboxed before it is stored.
      *
-     * <p>The mapper receives the row and column indices for each element and returns the new value
-     * for that position. This is useful for initializing matrices based on position patterns or
-     * mathematical formulas. The operation may be performed in parallel for large matrices. If parallelized,
-     * the supplied function must be thread-safe. When this operation is not parallelized, positions are
-     * processed in row-major order; when it is parallelized, the encounter order is unspecified.</p>
-     *
-     * <p>If evaluating the mapper throws (or returns {@code null} when unboxed), completed updates are retained;
-     * this method does not roll them back. Sequential execution stops at the failing element in
-     * row-major order. With parallel execution, the set of completed updates is unspecified.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.
+     * Completed updates remain in effect.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2088,13 +2041,11 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix.updateAll((i, j) -> (Double) null);                                   // throws NullPointerException (null auto-unboxing)
      * }</pre>
      *
-     * @param <E> the type of exception that the mapper may throw
-     * @param mapper the function that receives row index and column index (0-based) and returns
-     *             the new value for that position; the returned {@code Double} is unboxed, so it
-     *             must not be {@code null}
+     * @param <E> the type of exception the mapper may throw
+     * @param mapper the function that supplies the replacement for each cell
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
-     * @throws E if {@code mapper} throws while computing a value for a matrix position
-     * @throws NullPointerException if {@code mapper} returns {@code null} for a matrix position
+     * @throws E if {@code mapper} throws while computing a replacement
+     * @throws NullPointerException if {@code mapper} returns {@code null}
      */
     public <E extends Exception> void updateAll(final Throwables.IntBiFunction<? extends Double, E> mapper)
             throws IllegalArgumentException, E, NullPointerException {
@@ -2126,22 +2077,17 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Conditionally replaces elements in-place based on a predicate.
-     * All elements that satisfy the predicate are replaced with the specified new value.
-     * This modifies the matrix directly.
+     * Replaces each matching cell in place with {@code newValue}.
+     * The predicate tests the current cell value. Nonmatching cells are left unchanged.
      *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
-     * When this operation is not parallelized, elements are tested in row-major order;
-     * when it is parallelized, the encounter order is unspecified.</p>
+     * <p>Use {@link Double#isNaN(double)} to match {@code NaN}, which fails equality and ordering
+     * comparisons, and {@link Double#isInfinite(double)} to match either infinity.</p>
      *
-     * <p><b>Floating-point note:</b> {@code NaN} fails ordering comparisons such as {@code <},
-     * {@code >}, {@code <=}, {@code >=} and is not equal to itself under {@code ==}. To match
-     * {@code NaN} cells use {@link Double#isNaN(double)} (e.g. {@code x -> Double.isNaN(x)}); to
-     * match {@code +/-Infinity} use {@link Double#isInfinite(double)}.</p>
-     *
-     * <p>If evaluating the predicate throws, completed updates are retained;
-     * this method does not roll them back. Sequential execution stops at the failing element in
-     * row-major order. With parallel execution, the set of completed updates is unspecified.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code predicate} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.
+     * Completed updates remain in effect.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2160,13 +2106,11 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * Double.isNaN(matrix.get(0, 0));              // returns true
      * }</pre>
      *
-     * @param <E> the type of exception that the predicate may throw
-     * @param predicate the condition to test each element; elements for which this returns
-     *                  {@code true} will be replaced; must not be {@code null}
-     * @param newValue the value to use for replacing matching elements (may be {@code NaN},
-     *                 {@code +/-Infinity}, or {@code -0.0})
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate the test that selects cells to replace
+     * @param newValue the replacement value, including {@code NaN}, infinities and signed zero
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
-     * @throws E if {@code predicate} throws while testing a matrix element
+     * @throws E if {@code predicate} throws while testing a cell
      */
     public <E extends Exception> void replaceIf(final Throwables.DoublePredicate<E> predicate, final double newValue) throws IllegalArgumentException, E {
         N.checkArgNotNull(predicate, cs.predicate);
@@ -2199,20 +2143,14 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Conditionally replaces elements in-place based on their position (row and column indices).
-     * Elements at positions that satisfy the predicate are replaced with the specified new value.
-     * This modifies the matrix directly.
+     * Replaces each matching cell in place with {@code newValue}.
+     * The predicate tests the zero-based row and column indexes. Nonmatching cells are left unchanged.
      *
-     * <p>This is useful for position-based replacements such as setting diagonals, borders,
-     * or specific regions. The operation may be performed in parallel for large matrices. If parallelized, the supplied function must be thread-safe.
-     * When this operation is not parallelized, positions are tested in row-major order;
-     * when it is parallelized, the encounter order is unspecified.</p>
-     *
-     * <p>Nonmatching positions perform no write.</p>
-     *
-     * <p>If evaluating the predicate throws, completed updates are retained;
-     * this method does not roll them back. Sequential execution stops at the failing element in
-     * row-major order. With parallel execution, the set of completed updates is unspecified.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code predicate} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.
+     * Completed updates remain in effect.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2226,14 +2164,11 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.empty().replaceIf((i, j) -> true, 1.0); // no-op on empty matrix (no exception)
      * }</pre>
      *
-     * @param <E> the type of exception that the predicate may throw
-     * @param predicate the condition to test each position; receives row index and column index (0-based)
-     *                  and returns {@code true} if the element at that position should be replaced;
-     *                  must not be {@code null}
-     * @param newValue the value to use for replacing at matching positions (may be {@code NaN},
-     *                 {@code +/-Infinity}, or {@code -0.0})
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate the test that selects cells to replace
+     * @param newValue the replacement value, including {@code NaN}, infinities and signed zero
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
-     * @throws E if {@code predicate} throws while testing a matrix position
+     * @throws E if {@code predicate} throws while testing a cell
      */
     public <E extends Exception> void replaceIf(final Throwables.IntBiPredicate<E> predicate, final double newValue) throws IllegalArgumentException, E {
         N.checkArgNotNull(predicate, cs.predicate);
@@ -2268,12 +2203,13 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Creates a new {@code DoubleMatrix} by applying the specified function to each element of this matrix.
-     * The original matrix is not modified. Each element is transformed independently by the function,
-     * and the results are collected into a new matrix with the same dimensions. The operation may be
-     * performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
-     * When executed sequentially, elements are processed in row-major order; when parallelized,
-     * the encounter order is unspecified.
+     * Returns a matrix obtained by applying {@code mapper} to each cell value.
+     * The result has the same shape as this matrix and independent rows.
+     *
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2289,11 +2225,12 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.empty().map(d -> d).isEmpty();                                            // returns true
      * }</pre>
      *
-     * @param <E> the exception type that the function may throw
-     * @param mapper the mapping function to apply to each element; must not be {@code null}
-     * @return a new {@code DoubleMatrix} with the mapped values (same dimensions as the original)
+     * @param <E> the type of exception the mapper may throw
+     * @param mapper the function to apply to each cell value
+     * @return a matrix of the mapped values with the same shape as this matrix,
+     *         or {@link #empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
-     * @throws E if {@code mapper} throws while converting a matrix element
+     * @throws E if {@code mapper} throws while mapping a cell
      * @see #updateAll(Throwables.DoubleUnaryOperator)
      */
     public <E extends Exception> DoubleMatrix map(final Throwables.DoubleUnaryOperator<E> mapper) throws IllegalArgumentException, E {
@@ -2346,10 +2283,14 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Creates a new {@code IntMatrix} by applying a function that converts double values to int.
-     * This operation may be executed in parallel for better performance on large matrices. If parallelized, the supplied function must be thread-safe.
-     * When executed sequentially, elements are processed in row-major order; when parallelized,
-     * the encounter order is unspecified.
+     * Returns an {@link IntMatrix} obtained by applying {@code mapper} to each cell value.
+     * The result has the same shape as this matrix and independent rows.
+     * The mapper controls how values are converted to {@code int}.
+     *
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2364,11 +2305,12 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix.mapToInt((Throwables.DoubleToIntFunction<RuntimeException>) null); // throws IllegalArgumentException
      * }</pre>
      *
-     * @param <E> the type of exception that the function may throw
-     * @param mapper the function to convert double values to int; must not be {@code null}
-     * @return a new {@link IntMatrix} with the converted values
+     * @param <E> the type of exception the mapper may throw
+     * @param mapper the function to apply to each cell value
+     * @return a matrix of the mapped values with the same shape as this matrix,
+     *         or {@link IntMatrix#empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
-     * @throws E if {@code mapper} throws while converting a matrix element
+     * @throws E if {@code mapper} throws while mapping a cell
      * @see #toIntMatrix()
      */
     public <E extends Exception> IntMatrix mapToInt(final Throwables.DoubleToIntFunction<E> mapper) throws IllegalArgumentException, E {
@@ -2420,10 +2362,14 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Creates a new {@code LongMatrix} by applying a function that converts double values to long.
-     * This operation may be executed in parallel for better performance on large matrices. If parallelized, the supplied function must be thread-safe.
-     * When executed sequentially, elements are processed in row-major order; when parallelized,
-     * the encounter order is unspecified.
+     * Returns a {@link LongMatrix} obtained by applying {@code mapper} to each cell value.
+     * The result has the same shape as this matrix and independent rows.
+     * The mapper controls how values are converted to {@code long}.
+     *
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2438,11 +2384,12 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix.mapToLong((Throwables.DoubleToLongFunction<RuntimeException>) null); // throws IllegalArgumentException
      * }</pre>
      *
-     * @param <E> the type of exception that the function may throw
-     * @param mapper the function to convert double values to long; must not be {@code null}
-     * @return a new {@link LongMatrix} with the converted values
+     * @param <E> the type of exception the mapper may throw
+     * @param mapper the function to apply to each cell value
+     * @return a matrix of the mapped values with the same shape as this matrix,
+     *         or {@link LongMatrix#empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
-     * @throws E if {@code mapper} throws while converting a matrix element
+     * @throws E if {@code mapper} throws while mapping a cell
      * @see #toLongMatrix()
      */
     public <E extends Exception> LongMatrix mapToLong(final Throwables.DoubleToLongFunction<E> mapper) throws IllegalArgumentException, E {
@@ -2494,12 +2441,15 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Creates a new object {@code Matrix} by applying the specified function to each element of this matrix.
-     * The original matrix is not modified. Each {@code double} element is independently converted to an object
-     * of type {@code R} by the function, and the results are collected into a new {@code Matrix} with the same dimensions.
-     * The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
-     * When executed sequentially, elements are processed in row-major order; when parallelized,
-     * the encounter order is unspecified.
+     * Returns a {@link Matrix} obtained by applying {@code mapper} to each cell value.
+     * The result has the same shape as this matrix and independent rows.
+     * The result retains the normalized {@code targetElementType} even when empty.
+     * A {@code null} result is stored as a {@code null} cell.
+     *
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2513,17 +2463,16 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.empty().mapToObj(d -> "x", String.class).isEmpty(); // returns true
      * }</pre>
      *
-     * @param <R> the type of elements in the resulting matrix
-     * @param <E> the exception type that the function may throw
-     * @param mapper the mapping function that converts each {@code double} element to type {@code R}; must not be {@code null}
-     * @param targetElementType the class object representing the target element type (used for array creation);
-     *        must not be {@code null} or {@code void.class}, and must have fewer than 254 array dimensions
-     * @return a new {@code Matrix<R>} with the mapped values (same dimensions as the original)
+     * @param <R> the element type of the result
+     * @param <E> the type of exception the mapper may throw
+     * @param mapper the function to apply to each cell value
+     * @param targetElementType the runtime element type for the result, with primitive scalar types
+     *        normalized to their wrapper classes
+     * @return a matrix of the mapped values with the same shape as this matrix
      * @throws IllegalArgumentException if {@code mapper} or {@code targetElementType} is {@code null},
-     *         or {@code targetElementType} is {@code void.class} or an array type with at least 254 dimensions
-     * @throws E if {@code mapper} throws while converting a matrix element
-     * @throws ArrayStoreException if a non-null value returned by {@code mapper} is incompatible with
-     *         {@code targetElementType}, after a primitive scalar type is replaced by its wrapper type
+     *         or if {@code targetElementType} is {@code void.class} or an array type with at least 254 dimensions
+     * @throws E if {@code mapper} throws while mapping a cell
+     * @throws ArrayStoreException if a mapped value is incompatible with the normalized result element type
      */
     public <R, E extends Exception> Matrix<R> mapToObj(final Throwables.DoubleFunction<? extends R, E> mapper, final Class<R> targetElementType)
             throws IllegalArgumentException, E, ArrayStoreException {
@@ -2582,8 +2531,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Fills the entire matrix with the specified value in-place.
-     * This method modifies the matrix directly, setting every element to the same value.
+     * Sets every cell of this matrix to {@code value} in place.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2600,7 +2548,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.empty().fill(1.0); // no-op on empty matrix (no exception)
      * }</pre>
      *
-     * @param value the value to fill the matrix with
+     * @param value the value to store
      */
     public void fill(final double value) {
         if (isEmpty()) {
@@ -2613,12 +2561,12 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Copies values into this matrix from another two-dimensional array, starting at position {@code (0, 0)}.
-     * Equivalent to {@code copyFrom(0, 0, source)}.
-     * The source array can be smaller than this matrix; only the overlapping region is copied.
-     * If the source array is larger, only the portion that fits is copied. {@code null} rows in
-     * {@code source} are skipped (the corresponding row of this matrix is left unchanged).
-     * The matrix is modified in-place.
+     * Copies values from {@code source} into this matrix starting at {@code (0, 0)}.
+     * Each source row can have a different length. Only cells that fit are copied.
+     * A {@code null} row leaves the corresponding destination row unchanged.
+     *
+     * <p>Source rows may be live arrays returned by {@link #rowView(int)}.
+     * Overlapping copies use the row references and values in place when the call began.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2635,7 +2583,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix.copyFrom((double[][]) null);                // throws IllegalArgumentException (null source)
      * }</pre>
      *
-     * @param source the two-dimensional array to copy values from; must not be {@code null}
+     * @param source the array of rows to copy
      * @throws IllegalArgumentException if {@code source} is {@code null}
      * @see #copyFrom(int, int, double[][])
      */
@@ -2644,13 +2592,13 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Copies values into a region of this matrix from another two-dimensional array, starting at the
-     * specified destination position.
-     * The source array can extend beyond this matrix's bounds; only the overlapping region is copied.
-     * The matrix is modified in-place. {@code null} rows in {@code source} are skipped (the
-     * corresponding destination row is left unchanged). Elements outside the matrix bounds are ignored.
-     * Source rows may be this matrix's own backing rows (for example arrays returned by {@link #rowView(int)});
-     * overlapping copies still read every source value as it was when this method was called.
+     * Copies values from {@code source} into this matrix starting at {@code (destRowIndex, destColumnIndex)}.
+     * Each source row can have a different length. Only cells that fit are copied.
+     * A {@code null} row leaves the corresponding destination row unchanged.
+     * Starting at {@code rowCount} or {@code columnCount} copies no cells.
+     *
+     * <p>Source rows may be live arrays returned by {@link #rowView(int)}.
+     * Overlapping copies use the row references and values in place when the call began.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2665,12 +2613,13 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix.copyFrom(0, 0, (double[][]) null);         // throws IllegalArgumentException (null source)
      * }</pre>
      *
-     * @param destRowIndex the target row index in this matrix (0-based, must satisfy {@code 0 <= destRowIndex <= rowCount})
-     * @param destColumnIndex the target column index in this matrix (0-based, must satisfy {@code 0 <= destColumnIndex <= columnCount})
-     * @param source the source array to copy values from; must not be {@code null}
-     * @throws IndexOutOfBoundsException if {@code destRowIndex < 0} or {@code destRowIndex > rowCount},
-     *         or if {@code destColumnIndex < 0} or {@code destColumnIndex > columnCount}
+     * @param destRowIndex the starting row index in {@code [0, rowCount]}
+     * @param destColumnIndex the starting column index in {@code [0, columnCount]}
+     * @param source the array of rows to copy
+     * @throws IndexOutOfBoundsException if {@code destRowIndex} is outside {@code [0, rowCount]}
+     *         or {@code destColumnIndex} is outside {@code [0, columnCount]}
      * @throws IllegalArgumentException if {@code source} is {@code null}
+     * @see #copyFrom(double[][])
      */
     public void copyFrom(final int destRowIndex, final int destColumnIndex, final double[][] source)
             throws IndexOutOfBoundsException, IllegalArgumentException {
@@ -2695,9 +2644,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a copy of this matrix.
-     * The returned matrix is a completely independent copy; modifications to one
-     * do not affect the other.
+     * Returns a copy of this matrix with independent rows.
+     * Replacing a cell in one matrix leaves the other matrix unchanged.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2713,8 +2662,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.empty().copy().isEmpty(); // returns true
      * }</pre>
      *
-     * @return a copy of this matrix with full independence guarantee, or the shared {@link #empty()} instance
-     *         if this matrix is {@code 0 x 0} (it has no cells to share)
+     * @return a matrix with the same shape and values as this matrix
+     * @see #copyRows(int, int)
+     * @see #copyColumns(int, int)
+     * @see #copyRegion(int, int, int, int)
      */
     @Override
     public DoubleMatrix copy() {
@@ -2722,8 +2673,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Creates a copy of a row range from this matrix.
-     * The returned matrix contains only the specified rows and is completely independent from the original matrix.
+     * Returns a copy of the rows in {@code [fromRowIndex, toRowIndex)}.
+     * The result has independent rows and retains the column count even when the range is empty.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2740,10 +2692,11 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      *
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
-     * @return a new {@code DoubleMatrix} containing the specified rows (preserving {@code 0 x N} and {@code N x 0} shapes),
-     *         or the shared {@link #empty()} singleton if the result is {@code 0 x 0}
+     * @return a matrix of shape {@code (toRowIndex - fromRowIndex) x columnCount}
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
      *         or {@code fromRowIndex > toRowIndex}
+     * @see #copyColumns(int, int)
+     * @see #copyRegion(int, int, int, int)
      */
     @Override
     public DoubleMatrix copyRows(final int fromRowIndex, final int toRowIndex) throws IndexOutOfBoundsException {
@@ -2765,7 +2718,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Creates a copy of a submatrix defined by row and column ranges.
+     * Returns a copy of the rectangular region defined by the given row and column ranges.
+     * The result has independent rows. An empty range sets only its own dimension to zero.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2784,11 +2739,12 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * @param toRowIndex the ending row index (exclusive)
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @return a new {@code DoubleMatrix} containing the specified submatrix (preserving {@code 0 x N} and {@code N x 0} shapes),
-     *         or the shared {@link #empty()} singleton if the result is {@code 0 x 0}
+     * @return a matrix of shape {@code (toRowIndex - fromRowIndex) x (toColumnIndex - fromColumnIndex)}
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
      *         {@code fromRowIndex > toRowIndex}, {@code fromColumnIndex < 0},
      *         {@code toColumnIndex > columnCount}, or {@code fromColumnIndex > toColumnIndex}
+     * @see #copyRows(int, int)
+     * @see #copyColumns(int, int)
      */
     @Override
     public DoubleMatrix copyRegion(final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex)
@@ -2817,24 +2773,12 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a new matrix whose dimensions are exactly {@code newRowCount × newColumnCount},
-     * anchored at the top-left corner of this matrix. New cells are filled with {@code 0.0}.
+     * Returns a matrix of the requested shape, keeping overlapping cells at their original coordinates.
+     * Rows and columns can grow or shrink independently. Excess rows are removed from the bottom
+     * and excess columns from the right. New cells are filled with {@code 0.0d}.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <ul>
-     *   <li><b>If a dimension shrinks</b> — elements beyond the new boundary are discarded
-     *       (excess rows removed from the bottom, excess columns removed from the right).</li>
-     *   <li><b>If a dimension grows</b> — new cells are filled with {@code 0.0}.</li>
-     *   <li><b>Mixed case</b> — each dimension is treated independently, so it is valid
-     *       to grow rows while truncating columns, or vice versa.</li>
-     * </ul>
-     *
-     * <p>The original matrix is never modified. The result has independent cell storage; a
-     * {@code 0 x 0} result uses the shared empty matrix.</p>
-     *
-     * <p><b>Comparison with {@link #pad(int, int, int, int)}:</b>
-     * {@code resize} takes <em>absolute</em> target dimensions and may truncate existing content.
-     * {@code pad} takes <em>relative</em> padding amounts per edge and <em>never truncates</em>.
-     * Use {@code pad} when the entire original content must be preserved.</p>
+     * <p>Use {@link #pad(int, int, int, int)} to add a border without discarding any cells.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2865,12 +2809,13 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix.resize(-1, 2);          // throws IllegalArgumentException (negative dimension)
      * }</pre>
      *
-     * @param newRowCount the row count of the returned matrix; must be {@code >= 0}
-     * @param newColumnCount the column count of the returned matrix; must be {@code >= 0}
-     * @return a new {@code DoubleMatrix} with the specified dimensions
-     * @throws IllegalArgumentException if {@code newRowCount} or {@code newColumnCount} is negative
+     * @param newRowCount the non-negative number of rows in the result
+     * @param newColumnCount the non-negative number of columns in the result
+     * @return a matrix of shape {@code newRowCount x newColumnCount} with independent rows
+     * @throws IllegalArgumentException if either dimension is negative
      * @see #resize(int, int, double)
      * @see #pad(int, int, int, int)
+     * @see #reshape(int, int)
      */
     @Override
     public DoubleMatrix resize(final int newRowCount, final int newColumnCount) throws IllegalArgumentException {
@@ -2878,24 +2823,12 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a new matrix whose dimensions are exactly {@code newRowCount × newColumnCount},
-     * anchored at the top-left corner of this matrix. New cells are filled with {@code defaultValue}.
+     * Returns a matrix of the requested shape, keeping overlapping cells at their original coordinates.
+     * Rows and columns can grow or shrink independently. Excess rows are removed from the bottom
+     * and excess columns from the right. New cells are filled with {@code defaultValue}.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <ul>
-     *   <li><b>If a dimension shrinks</b> — elements beyond the new boundary are discarded
-     *       (excess rows removed from the bottom, excess columns removed from the right).</li>
-     *   <li><b>If a dimension grows</b> — new cells are filled with {@code defaultValue}.</li>
-     *   <li><b>Mixed case</b> — each dimension is treated independently, so it is valid
-     *       to grow rows while truncating columns, or vice versa.</li>
-     * </ul>
-     *
-     * <p>The original matrix is never modified. The result has independent cell storage; a
-     * {@code 0 x 0} result uses the shared empty matrix.</p>
-     *
-     * <p><b>Comparison with {@link #pad(int, int, int, int, double)}:</b>
-     * {@code resize} takes <em>absolute</em> target dimensions and may truncate existing content.
-     * {@code pad} takes <em>relative</em> padding amounts per edge and <em>never truncates</em>.
-     * Use {@code pad} when the entire original content must be preserved.</p>
+     * <p>Use {@link #pad(int, int, int, int)} to add a border without discarding any cells.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2926,12 +2859,11 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix.resize(2, -1, 9.0);                 // throws IllegalArgumentException (negative dimension)
      * }</pre>
      *
-     * @param newRowCount the row count of the returned matrix; must be {@code >= 0}
-     * @param newColumnCount the column count of the returned matrix; must be {@code >= 0}
-     * @param defaultValue the double value used to fill any newly created cells (may be {@code NaN},
-     *                     {@code +/-Infinity}, or {@code -0.0})
-     * @return a new {@code DoubleMatrix} with the specified dimensions
-     * @throws IllegalArgumentException if {@code newRowCount} or {@code newColumnCount} is negative
+     * @param newRowCount the non-negative number of rows in the result
+     * @param newColumnCount the non-negative number of columns in the result
+     * @param defaultValue the value for new cells, including {@code NaN}, infinities and signed zero
+     * @return a matrix of shape {@code newRowCount x newColumnCount} with independent rows
+     * @throws IllegalArgumentException if either dimension is negative
      * @see #resize(int, int)
      * @see #pad(int, int, int, int, double)
      */
@@ -2946,22 +2878,12 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a new matrix formed by adding {@code 0.0}-filled padding around every edge of this matrix.
-     * The original content is preserved in its entirety at the interior of the result.
+     * Returns a copy of this matrix with padding on the four edges.
+     * The original cell at {@code (i, j)} appears at {@code (padTop + i, padLeft + j)}.
+     * All original cells are preserved. New cells are filled with {@code 0.0d}.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <p>The result dimensions are:</p>
-     * <ul>
-     *   <li>Rows: {@code padTop + this.rowCount + padBottom}</li>
-     *   <li>Columns: {@code padLeft + this.columnCount + padRight}</li>
-     * </ul>
-     *
-     * <p><b>Unlike {@link #resize(int, int)}, this method never truncates existing content.</b>
-     * All elements of the original matrix appear unchanged in the result.</p>
-     *
-     * <p><b>Comparison with {@link #resize(int, int)}:</b>
-     * {@code pad} takes <em>relative</em> padding amounts per edge and never truncates.
-     * {@code resize} takes <em>absolute</em> target dimensions and may discard content.
-     * Use {@code resize} when you need exact output dimensions regardless of the original size.</p>
+     * <p>Use {@link #resize(int, int)} to specify the dimensions of the result directly.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2981,13 +2903,14 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix.pad(-1, 0, 0, 0);               // throws IllegalArgumentException (negative padding)
      * }</pre>
      *
-     * @param padTop number of rows to add above; must be {@code >= 0}
-     * @param padBottom number of rows to add below; must be {@code >= 0}
-     * @param padLeft number of columns to add to the left; must be {@code >= 0}
-     * @param padRight number of columns to add to the right; must be {@code >= 0}
-     * @return a new {@code DoubleMatrix} with dimensions {@code (padTop+rowCount+padBottom) × (padLeft+columnCount+padRight)}
-     * @throws IllegalArgumentException if any padding parameter is negative or if a resulting
-     *         dimension would overflow {@code Integer.MAX_VALUE}
+     * @param padTop the non-negative number of rows to add above the matrix
+     * @param padBottom the non-negative number of rows to add below the matrix
+     * @param padLeft the non-negative number of columns to add on the left
+     * @param padRight the non-negative number of columns to add on the right
+     * @return a matrix of shape {@code (padTop + rowCount + padBottom) x (padLeft + columnCount + padRight)}
+     *         with independent rows
+     * @throws IllegalArgumentException if any padding width is negative or a resulting dimension exceeds
+     *         {@code Integer.MAX_VALUE}
      * @see #pad(int, int, int, int, double)
      * @see #resize(int, int)
      */
@@ -2997,20 +2920,12 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a new matrix formed by adding {@code defaultValue}-filled padding around every edge
-     * of this matrix. The original content is preserved in its entirety at the interior of the result.
+     * Returns a copy of this matrix with padding on the four edges.
+     * The original cell at {@code (i, j)} appears at {@code (padTop + i, padLeft + j)}.
+     * All original cells are preserved. New cells are filled with {@code defaultValue}.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <p>The result dimensions are:</p>
-     * <ul>
-     *   <li>Rows: {@code padTop + this.rowCount + padBottom}</li>
-     *   <li>Columns: {@code padLeft + this.columnCount + padRight}</li>
-     * </ul>
-     *
-     * <p><b>Unlike {@link #resize(int, int, double)}, this method never truncates existing content.</b>
-     * All elements of the original matrix appear unchanged in the result.</p>
-     *
-     * <p><b>Typical uses:</b> zero-padding before convolution, adding sentinel borders, or creating
-     * asymmetric margins (e.g. more padding on one side than another).</p>
+     * <p>Use {@link #resize(int, int)} to specify the dimensions of the result directly.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3034,15 +2949,15 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix.pad(0, -1, 0, 0, 9.0);                 // throws IllegalArgumentException (negative padding)
      * }</pre>
      *
-     * @param padTop number of rows to add above; must be {@code >= 0}
-     * @param padBottom number of rows to add below; must be {@code >= 0}
-     * @param padLeft number of columns to add to the left; must be {@code >= 0}
-     * @param padRight number of columns to add to the right; must be {@code >= 0}
-     * @param defaultValue the double value used to fill all newly added cells (may be {@code NaN},
-     *                     {@code +/-Infinity}, or {@code -0.0})
-     * @return a new {@code DoubleMatrix} with dimensions {@code (padTop+rowCount+padBottom) × (padLeft+columnCount+padRight)}
-     * @throws IllegalArgumentException if any padding parameter is negative or if a resulting
-     *         dimension would overflow {@code Integer.MAX_VALUE}
+     * @param padTop the non-negative number of rows to add above the matrix
+     * @param padBottom the non-negative number of rows to add below the matrix
+     * @param padLeft the non-negative number of columns to add on the left
+     * @param padRight the non-negative number of columns to add on the right
+     * @param defaultValue the value for new cells, including {@code NaN}, infinities and signed zero
+     * @return a matrix of shape {@code (padTop + rowCount + padBottom) x (padLeft + columnCount + padRight)}
+     *         with independent rows
+     * @throws IllegalArgumentException if any padding width is negative or a resulting dimension exceeds
+     *         {@code Integer.MAX_VALUE}
      * @see #pad(int, int, int, int)
      * @see #resize(int, int, double)
      */
@@ -3098,11 +3013,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Reverses the order of elements in each row in-place (horizontal flip).
-     * This modifies the current matrix; each row is reversed left-to-right.
-     *
-     * <p>This is an in-place operation that modifies the current matrix.
-     * For a non-destructive version that returns a new matrix, use {@link #flipHorizontally()}.</p>
+     * Reverses the elements of each row in place.
+     * The element at {@code (i, j)} moves to {@code (i, columnCount - 1 - j)}.
+     * Existing {@linkplain #rowView(int) row views} reflect the reversed order.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3132,9 +3045,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a new matrix that is a horizontal flip of this matrix (columns in reversed order).
-     * Each row is reversed left-to-right (the leftmost element becomes rightmost).
-     * The original matrix is not modified.
+     * Returns a copy of this matrix with the elements of each row in reverse order.
+     * The element at {@code (i, j)} appears at {@code (i, columnCount - 1 - j)} in the result.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3146,7 +3059,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.empty().flipHorizontally().isEmpty(); // returns true
      * }</pre>
      *
-     * @return a new {@code DoubleMatrix} with each row reversed
+     * @return a matrix of shape {@code rowCount x columnCount} with independent rows
      * @see #flipHorizontallyInPlace()
      * @see #flipVertically()
      * @see <a href="https://www.mathworks.com/help/matlab/ref/flip.html#btz149s-1">MATLAB flip function</a>
@@ -3157,9 +3070,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a new matrix that is a vertical flip of this matrix (rows in reversed order).
-     * The topmost row becomes bottommost.
-     * The original matrix is not modified.
+     * Returns a copy of this matrix with the rows in reverse order.
+     * The element at {@code (i, j)} appears at {@code (rowCount - 1 - i, j)} in the result.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3171,7 +3084,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.empty().flipVertically().isEmpty(); // returns true
      * }</pre>
      *
-     * @return a new {@code DoubleMatrix} with rows reversed
+     * @return a matrix of shape {@code rowCount x columnCount} with independent rows
      * @see #flipVerticallyInPlace()
      * @see #flipHorizontally()
      * @see <a href="https://www.mathworks.com/help/matlab/ref/flip.html#btz149s-1">MATLAB flip function</a>
@@ -3192,10 +3105,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a new matrix that is this matrix rotated 90 degrees clockwise.
-     * The resulting matrix has dimensions swapped (rows become columns), with the first
-     * row of the result being the first column of the original read from bottom to top.
-     * The original matrix is not modified.
+     * Returns a copy of this matrix rotated 90 degrees clockwise.
+     * The element at {@code (i, j)} appears at {@code (j, rowCount - 1 - i)} in the result.
+     * The dimensions swap even for empty matrices, so {@code 0 x N} becomes {@code N x 0} and vice versa.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3211,9 +3124,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.empty().rotate90().isEmpty(); // returns true
      * }</pre>
      *
-     * @return a new matrix rotated 90 degrees clockwise (dimensions {@code columnCount × rowCount});
-     *         a {@code 0 x N} matrix becomes {@code N x 0}, an {@code N x 0} matrix becomes {@code 0 x N}
-     *         (retaining {@code N} as its logical column count), and a {@code 0 x 0} matrix returns {@link #empty()}
+     * @return a matrix of shape {@code columnCount x rowCount} with independent rows
      * @see #rotate180()
      * @see #rotate270()
      * @see #transpose()
@@ -3224,10 +3135,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a new matrix that is this matrix rotated 180 degrees.
-     * This is equivalent to flipping both horizontally and vertically, reversing the
-     * order of all elements. The resulting matrix has the same dimensions as the original.
-     * The original matrix is not modified.
+     * Returns a copy of this matrix rotated 180 degrees.
+     * The element at {@code (i, j)} appears at {@code (rowCount - 1 - i, columnCount - 1 - j)} in the result.
+     * This is equivalent to {@code rotate90().rotate90()}.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3241,7 +3152,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.empty().rotate180().isEmpty(); // returns true
      * }</pre>
      *
-     * @return a new matrix that is this matrix rotated 180 degrees
+     * @return a matrix of shape {@code rowCount x columnCount} with independent rows
      * @see #rotate90()
      * @see #rotate270()
      */
@@ -3274,11 +3185,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a new matrix that is this matrix rotated 270 degrees clockwise.
-     * This is equivalent to rotating 90 degrees counter-clockwise.
-     * The resulting matrix has dimensions swapped (rows become columns), with the first
-     * row of the result being the last column of the original read from top to bottom.
-     * The original matrix is not modified.
+     * Returns a copy of this matrix rotated 270 degrees clockwise (90 degrees counterclockwise).
+     * The element at {@code (i, j)} appears at {@code (columnCount - 1 - j, i)} in the result.
+     * The dimensions swap even for empty matrices, so {@code 0 x N} becomes {@code N x 0} and vice versa.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3294,9 +3204,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.empty().rotate270().isEmpty(); // returns true
      * }</pre>
      *
-     * @return a new matrix rotated 270 degrees clockwise (dimensions {@code columnCount × rowCount});
-     *         a {@code 0 x N} matrix becomes {@code N x 0}, an {@code N x 0} matrix becomes {@code 0 x N}
-     *         (retaining {@code N} as its logical column count), and a {@code 0 x 0} matrix returns {@link #empty()}
+     * @return a matrix of shape {@code columnCount x rowCount} with independent rows
      * @see #rotate90()
      * @see #rotate180()
      * @see #transpose()
@@ -3307,9 +3215,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a new matrix that is the transpose of this matrix.
-     * The element at position {@code (i, j)} in this matrix appears at position {@code (j, i)}
-     * in the result. The resulting matrix has dimensions swapped: {@code columnCount x rowCount}.
+     * Returns the transpose of this matrix.
+     * The element at {@code (i, j)} appears at {@code (j, i)} in the result.
+     * The dimensions swap even for empty matrices, so {@code 0 x N} becomes {@code N x 0} and vice versa.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3327,8 +3236,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.empty().transpose().isEmpty();   // returns true
      * }</pre>
      *
-     * @return a new {@code DoubleMatrix} that is the transpose of this matrix with dimensions
-     *         {@code columnCount × rowCount}, including exact degenerate shapes
+     * @return a matrix of shape {@code columnCount x rowCount} with independent rows
+     * @see #rotate90()
+     * @see #rotate270()
      */
     @Override
     public DoubleMatrix transpose() {
@@ -3415,12 +3325,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Reshapes this matrix to the specified dimensions and pads any extra trailing cells.
-     * Elements are taken in row-major order from this matrix and placed into the new shape.
-     * The new shape must have at least as many total cells as the original
-     * ({@code (long) newRowCount * newColumnCount >= elementCount()}).
-     * Any extra trailing cells in the new shape are filled with {@code 0.0}.
-     * The original matrix is not modified.
+     * Returns a matrix with the requested shape, preserving all elements in row-major order.
+     * The requested shape must satisfy {@code (long) newRowCount * newColumnCount >= elementCount()}.
+     * Trailing cells are filled with {@code 0.0d}.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3436,12 +3344,14 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix.reshapeAndPad(-1, 6);       // throws IllegalArgumentException (negative dimension)
      * }</pre>
      *
-     * @param newRowCount the number of rows in the reshaped matrix; must be {@code >= 0}
-     * @param newColumnCount the number of columns in the reshaped matrix; must be {@code >= 0}
-     * @return a {@code DoubleMatrix} with the requested dimensions and independent rows,
-     *         or the shared {@link #empty()} instance when both dimensions are zero
-     * @throws IllegalArgumentException if a dimension is negative or the total cell count
-     *         {@code (long) newRowCount * newColumnCount} is too small to hold every existing element
+     * @param newRowCount the non-negative number of rows in the result
+     * @param newColumnCount the non-negative number of columns in the result
+     * @return a matrix of shape {@code newRowCount x newColumnCount} with independent rows
+     * @throws IllegalArgumentException if either dimension is negative or the requested shape is too small
+     *         to hold all existing elements
+     * @see #reshape(int, int)
+     * @see #reshapeAndPadToColumnCount(int)
+     * @see #resize(int, int)
      */
     @Override
     public DoubleMatrix reshapeAndPad(final int newRowCount, final int newColumnCount) throws IllegalArgumentException {
@@ -3542,8 +3452,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Repeats elements in both row and column directions.
-     * Each element is repeated to form a block of size {@code rowRepeats × columnRepeats}.
+     * Returns a matrix in which each element expands into a {@code rowRepeats x columnRepeats} block.
+     * Each dimension scales independently, even when the other dimension is zero.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3559,12 +3470,11 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix.repeatElements(0, 2);                // throws IllegalArgumentException (repeats must be positive)
      * }</pre>
      *
-     * @param rowRepeats number of times to repeat each element in row direction; must be {@code > 0}
-     * @param columnRepeats number of times to repeat each element in column direction; must be {@code > 0}
-     * @return a matrix of shape {@code (rowCount * rowRepeats) × (columnCount * columnRepeats)}.
-     *         Each dimension scales independently, including when one is zero. A {@code 0 x 0} result uses {@link #empty()}.
-     * @throws IllegalArgumentException if {@code rowRepeats} or {@code columnRepeats} is not positive,
-     *         or if either resulting dimension would overflow {@code Integer.MAX_VALUE}
+     * @param rowRepeats the positive number of rows in each block
+     * @param columnRepeats the positive number of columns in each block
+     * @return a matrix of shape {@code (rowCount * rowRepeats) x (columnCount * columnRepeats)} with independent rows
+     * @throws IllegalArgumentException if either repeat count is less than one or a resulting dimension exceeds
+     *         {@code Integer.MAX_VALUE}
      * @see #repeatMatrix(int, int)
      * @see <a href="https://www.mathworks.com/help/matlab/ref/repelem.html">MATLAB repelem function</a>
      */
@@ -3627,10 +3537,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Repeats the entire matrix in a repeated pattern.
-     * The matrix is repeated as a whole {@code rowRepeats} times vertically and {@code columnRepeats} times horizontally.
-     * Zero dimensions are preserved: a {@code 0 x N} matrix remains rowless, and an {@code N x 0}
-     * matrix produces {@code N * rowRepeats} empty rows. No cells are copied for either shape.
+     * Returns a matrix formed by tiling this entire matrix {@code rowRepeats} times vertically
+     * and {@code columnRepeats} times horizontally.
+     * Each dimension scales independently, even when the other dimension is zero.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3648,12 +3558,11 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix.repeatMatrix(2, 0);                // throws IllegalArgumentException (repeats must be positive)
      * }</pre>
      *
-     * @param rowRepeats number of times to repeat the matrix vertically; must be {@code > 0}
-     * @param columnRepeats number of times to repeat the matrix horizontally; must be {@code > 0}
-     * @return a matrix of shape {@code (rowCount * rowRepeats) × (columnCount * columnRepeats)}.
-     *         Each dimension scales independently, including when one is zero. A {@code 0 x 0} result uses {@link #empty()}.
-     * @throws IllegalArgumentException if {@code rowRepeats} or {@code columnRepeats} is not positive,
-     *         or if either resulting dimension would overflow {@code Integer.MAX_VALUE}
+     * @param rowRepeats the positive number of times to repeat the matrix vertically
+     * @param columnRepeats the positive number of times to repeat the matrix horizontally
+     * @return a matrix of shape {@code (rowCount * rowRepeats) x (columnCount * columnRepeats)} with independent rows
+     * @throws IllegalArgumentException if either repeat count is less than one or a resulting dimension exceeds
+     *         {@code Integer.MAX_VALUE}
      * @see #repeatElements(int, int)
      * @see <a href="https://www.mathworks.com/help/matlab/ref/repmat.html">MATLAB repmat function</a>
      */
@@ -3696,8 +3605,11 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a new {@link DoubleList} containing all elements of this matrix in row-major order.
-     * The returned list owns its data; modifications to it do not affect this matrix.
+     * Returns a list of all elements in row-major order.
+     * The list has independent storage. Replacing an entry in the list leaves the matrix unchanged.
+     *
+     * <p>For a single pass over the elements, {@link #rowMajorStream()} avoids allocating
+     * storage for the entire list.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3710,9 +3622,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.wrap(new double[][] {{5.0}}).flatten().get(0); // returns 5.0
      * }</pre>
      *
-     * @return a new {@link DoubleList} of all elements in row-major order
-     * @throws IllegalStateException if {@code (long) rowCount * columnCount > Integer.MAX_VALUE}
+     * @return a list of {@link #elementCount()} elements in row-major order
+     * @throws IllegalStateException if {@code elementCount()} exceeds {@link Integer#MAX_VALUE}
      * @see #rowMajorStream()
+     * @see #mutateViaFlatArray(Throwables.Consumer)
      */
     @Override
     public DoubleList flatten() throws IllegalStateException {
@@ -3748,19 +3661,16 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Flattens all elements of this matrix into a single one-dimensional array, applies the given
-     * operation to that flattened array, and then copies the (possibly modified) elements back
-     * into the matrix in row-major order.
+     * Passes a temporary array of all elements in row-major order to {@code action}.
+     * If the action returns normally, the matrix copies the values back in the same order.
+     * If the action throws, the matrix skips this step. Changes made directly through other
+     * references to the matrix remain in effect.
      *
-     * <p>This enables operations that need all matrix elements together (e.g., sorting across the
-     * entire matrix). When sorting with {@link java.util.Arrays#sort(double[])},
-     * note that {@code NaN} is ordered greater than all other values (including {@code +Infinity})
-     * and {@code -0.0} is ordered less than {@code +0.0}.</p>
+     * <p>A matrix with no rows skips the action. A matrix with at least one row and no columns
+     * calls the action once with a zero-length array.</p>
      *
-     * <p>The action receives a temporary array. Its mutations are copied back only if the action
-     * returns normally; if the action throws, those mutations are discarded. An action is not invoked
-     * when this matrix has zero rows, while an {@code n x 0} matrix with {@code n > 0} invokes it once
-     * with an empty array. Write-back proceeds in row-major order.</p>
+     * <p>When the action sorts the array with {@link java.util.Arrays#sort(double[])}, negative
+     * zero precedes positive zero and all NaNs follow positive infinity.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3775,12 +3685,12 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.empty().mutateViaFlatArray(arr -> java.util.Arrays.sort(arr)); // zero rows: action is not invoked
      * }</pre>
      *
-     * @param <E> the type of exception that the action may throw
-     * @param action the operation to apply to the temporary flattened array
+     * @param <E> the type of exception the action may throw
+     * @param action the action to perform on the temporary array
      * @throws IllegalArgumentException if {@code action} is {@code null}
-     * @throws IllegalStateException if {@code elementCount()} exceeds {@link Integer#MAX_VALUE} and therefore
-     *         cannot be represented by one Java array
-     * @throws E if {@code action} throws while processing the temporary flattened array
+     * @throws IllegalStateException if {@code elementCount()} exceeds {@link Integer#MAX_VALUE}
+     * @throws E if {@code action} throws while processing the array
+     * @see #flatten()
      * @see Arrays#mutateViaFlatArray(double[][], Throwables.Consumer)
      */
     @Override
@@ -3812,12 +3722,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Stacks this matrix vertically with another matrix (vertical concatenation).
-     * The matrices must have the same number of columns. The result has rows from this matrix
-     * on top and rows from the other matrix below.
-     *
-     * <p>This operation is also known as vertical concatenation or rbind (bind by rows).
-     * Creates a new matrix; the original matrices are not modified.</p>
+     * Returns a matrix formed by placing {@code other} below this matrix.
+     * The matrices must have the same column count. The result has independent rows.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3833,10 +3740,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * a.stackVertically((DoubleMatrix) null); // throws IllegalArgumentException (null other)
      * }</pre>
      *
-     * @param other the matrix to stack below this matrix (must have the same column count)
-     * @return a new DoubleMatrix with dimensions (this.rowCount + other.rowCount) x this.columnCount
-     * @throws IllegalArgumentException if {@code other} is {@code null}, if {@code this.columnCount != other.columnCount},
-     *         or if the merged row count would exceed {@code Integer.MAX_VALUE}
+     * @param other the matrix to place below this matrix
+     * @return a matrix of shape {@code (rowCount + other.rowCount) x columnCount}
+     * @throws IllegalArgumentException if {@code other} is {@code null}, has a different column count,
+     *         or the combined row count exceeds {@code Integer.MAX_VALUE}
      * @see #stackHorizontally(DoubleMatrix)
      */
     @Override
@@ -3862,12 +3769,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Stacks this matrix horizontally with another matrix (horizontal concatenation).
-     * The matrices must have the same number of rows. The result has columns from this matrix
-     * on the left and columns from the other matrix on the right.
-     *
-     * <p>This operation is also known as horizontal concatenation or cbind (bind by columns).
-     * Creates a new matrix; the original matrices are not modified.</p>
+     * Returns a matrix formed by placing {@code other} to the right of this matrix.
+     * The matrices must have the same row count. The result has independent rows.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3883,10 +3787,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * a.stackHorizontally((DoubleMatrix) null); // throws IllegalArgumentException (null other)
      * }</pre>
      *
-     * @param other the matrix to stack to the right of this matrix (must have the same row count)
-     * @return a new DoubleMatrix with dimensions this.rowCount x (this.columnCount + other.columnCount)
-     * @throws IllegalArgumentException if {@code other} is {@code null}, if {@code this.rowCount != other.rowCount},
-     *         or if the merged column count would exceed {@code Integer.MAX_VALUE}
+     * @param other the matrix to place to the right of this matrix
+     * @return a matrix of shape {@code rowCount x (columnCount + other.columnCount)}
+     * @throws IllegalArgumentException if {@code other} is {@code null}, has a different row count,
+     *         or the combined column count exceeds {@code Integer.MAX_VALUE}
      * @see #stackVertically(DoubleMatrix)
      */
     @Override
@@ -3914,9 +3818,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Performs element-wise addition of this matrix with another matrix.
-     * The matrices must have the same dimensions (same number of rows and columns).
-     * The original matrices are not modified.
+     * Adds corresponding cells of this matrix and {@code other}.
+     * The matrices must have the same shape. Both inputs remain unchanged.
      *
      * <p><b>Floating-point notes:</b> Adding {@code +Infinity} and {@code -Infinity} produces
      * {@code NaN}. If either operand is {@code NaN}, the result at that position is {@code NaN}.
@@ -3937,9 +3840,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * a.add((DoubleMatrix) null);                                // throws IllegalArgumentException (null other)
      * }</pre>
      *
-     * @param other the matrix to add to this matrix; must not be {@code null}
-     * @return a new {@code DoubleMatrix} containing the element-wise sum (same dimensions as the inputs)
-     * @throws IllegalArgumentException if {@code other} is {@code null} or the matrices have different dimensions
+     * @param other the right operand, with the same shape as this matrix
+     * @return the element-wise sum with the same shape as the inputs,
+     *         or {@link #empty()} for a {@code 0 x 0} result
+     * @throws IllegalArgumentException if {@code other} is {@code null} or has a different shape
      * @see #subtract(DoubleMatrix)
      * @see #zipWith(DoubleMatrix, Throwables.DoubleBinaryOperator)
      */
@@ -3948,9 +3852,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Performs element-wise subtraction of another matrix from this matrix.
-     * The matrices must have the same dimensions (same number of rows and columns).
-     * The original matrices are not modified.
+     * Subtracts each cell of {@code other} from the corresponding cell of this matrix.
+     * The matrices must have the same shape. Both inputs remain unchanged.
      *
      * <p><b>Floating-point notes:</b> Subtracting {@code +Infinity} from {@code +Infinity}
      * (or {@code -Infinity} from {@code -Infinity}) produces {@code NaN}. If either operand is
@@ -3970,9 +3873,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * a.subtract((DoubleMatrix) null);                      // throws IllegalArgumentException (null other)
      * }</pre>
      *
-     * @param other the matrix to subtract from this matrix; must not be {@code null}
-     * @return a new {@code DoubleMatrix} containing the element-wise difference (same dimensions as the inputs)
-     * @throws IllegalArgumentException if {@code other} is {@code null} or the matrices have different dimensions
+     * @param other the right operand, with the same shape as this matrix
+     * @return the element-wise difference with the same shape as the inputs,
+     *         or {@link #empty()} for a {@code 0 x 0} result
+     * @throws IllegalArgumentException if {@code other} is {@code null} or has a different shape
      * @see #add(DoubleMatrix)
      * @see #zipWith(DoubleMatrix, Throwables.DoubleBinaryOperator)
      */
@@ -4027,18 +3931,15 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Performs matrix multiplication of this matrix with another matrix.
-     * The number of columns in this matrix must equal the number of rows in {@code other}.
-     * The resulting matrix has dimensions {@code this.rowCount × other.columnCount}.
-     * The original matrices are not modified.
+     * Returns the matrix product of this matrix and {@code other}.
+     * The column count of this matrix must equal the row count of {@code other}.
+     * Result cell {@code (i, j)} is the dot product of row {@code i} of this matrix and
+     * column {@code j} of {@code other}. Both inputs remain unchanged.
      *
-     * <p>This operation uses standard matrix multiplication where each element (i,j) in the result
-     * is computed as the dot product of row i from this matrix and column j from the other matrix.
-     * Products and partial sums are accumulated as {@code double}. Accumulated rounding errors may
+     * <p>Products and partial sums are accumulated as {@code double}. Accumulated rounding errors may
      * occur for large matrices, since {@code double} has finite precision (~15-16 decimal digits).</p>
      *
-     * <p><b>Note:</b> This is the linear-algebra matrix product, not element-wise multiplication.
-     * For element-wise multiplication use {@link #zipWith(DoubleMatrix, Throwables.DoubleBinaryOperator)}.</p>
+     * <p>For element-wise multiplication, use {@link #zipWith(DoubleMatrix, Throwables.DoubleBinaryOperator)}.</p>
      *
      * <p><b>Floating-point notes:</b> Standard IEEE-754 arithmetic applies. Each result cell is
      * initialized to {@code +0.0d} and accumulated in strictly ascending inner-index {@code k} order
@@ -4064,11 +3965,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * a.matrixMultiply((DoubleMatrix) null);                               // throws IllegalArgumentException (null other)
      * }</pre>
      *
-     * @param other the matrix to multiply with this matrix; must not be {@code null}
+     * @param other the right operand, with one row for each column of this matrix
      * @return the product of shape {@code this.rowCount x other.columnCount}. If the inner
      *         dimension is zero, all output cells are zero. A {@code 0 x 0} product uses {@link #empty()}.
-     * @throws IllegalArgumentException if {@code other} is {@code null} or if the matrix dimensions
-     *         are incompatible ({@code this.columnCount != other.rowCount})
+     * @throws IllegalArgumentException if {@code other} is {@code null} or {@code this.columnCount != other.rowCount}
      */
     public DoubleMatrix matrixMultiply(final DoubleMatrix other) throws IllegalArgumentException {
         final int newColumnCount = checkProductShape(other);
@@ -4260,9 +4160,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Converts this primitive double matrix to a boxed {@link Matrix Matrix&lt;Double&gt;}.
-     * Each primitive {@code double} element is autoboxed to a non-{@code null} {@link Double}, so the
-     * returned matrix has the same dimensions and values as this matrix.
+     * Returns a {@code Matrix<Double>} containing the boxed values of this matrix.
+     * The conversion preserves both dimensions and may run in parallel.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4319,20 +4218,12 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Converts this double matrix to an int matrix.
-     * Each double value is narrowed to int by Java's double-to-int casting rules:
-     * the fractional part is discarded (truncation toward zero) and special
-     * values are mapped as follows:
+     * Converts each cell to {@code int} and returns the result in an {@link IntMatrix}.
+     * Java's narrowing conversion truncates fractions toward zero and converts {@code NaN} to zero.
+     * Values outside the {@code int} range, including infinities, become {@link Integer#MIN_VALUE}
+     * or {@link Integer#MAX_VALUE}, whichever is closer.
      *
-     * <ul>
-     *   <li>{@code NaN} becomes {@code 0}.</li>
-     *   <li>{@code +Infinity} and values greater than {@code Integer.MAX_VALUE}
-     *       saturate to {@code Integer.MAX_VALUE}.</li>
-     *   <li>{@code -Infinity} and values less than {@code Integer.MIN_VALUE}
-     *       saturate to {@code Integer.MIN_VALUE}.</li>
-     * </ul>
-     *
-     * <p><b>&#9888;&#65039; Warning:</b> This is a narrowing conversion that may lose information.</p>
+     * <p>The conversion preserves both dimensions and may run in parallel.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4348,8 +4239,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * s.get(0, 1);                 // returns Integer.MAX_VALUE (+Infinity saturates)
      * }</pre>
      *
-     * @return an {@link IntMatrix} with the same shape and the converted values,
-     *         or {@link IntMatrix#empty()} for a {@code 0 x 0} input
+     * @return a matrix with the same shape and independent rows, or {@link IntMatrix#empty()} for a {@code 0 x 0} input
+     * @see #mapToInt(Throwables.DoubleToIntFunction)
+     * @see #toLongMatrix()
+     * @see #toFloatMatrix()
      */
     public IntMatrix toIntMatrix() {
         if (isEmpty()) {
@@ -4392,20 +4285,12 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Converts this double matrix to a long matrix.
-     * Each double value is narrowed to long by Java's double-to-long casting rules:
-     * the fractional part is discarded (truncation toward zero) and special
-     * values are mapped as follows:
+     * Converts each cell to {@code long} and returns the result in a {@link LongMatrix}.
+     * Java's narrowing conversion truncates fractions toward zero and converts {@code NaN} to zero.
+     * Values outside the {@code long} range, including infinities, become {@link Long#MIN_VALUE}
+     * or {@link Long#MAX_VALUE}, whichever is closer.
      *
-     * <ul>
-     *   <li>{@code NaN} becomes {@code 0L}.</li>
-     *   <li>{@code +Infinity} and values greater than {@code Long.MAX_VALUE}
-     *       saturate to {@code Long.MAX_VALUE}.</li>
-     *   <li>{@code -Infinity} and values less than {@code Long.MIN_VALUE}
-     *       saturate to {@code Long.MIN_VALUE}.</li>
-     * </ul>
-     *
-     * <p><b>&#9888;&#65039; Warning:</b> This is a narrowing conversion that may lose information.</p>
+     * <p>The conversion preserves both dimensions and may run in parallel.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4421,8 +4306,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * s.get(0, 1);                 // returns Long.MIN_VALUE (-Infinity saturates)
      * }</pre>
      *
-     * @return a {@link LongMatrix} with the same shape and the converted values,
-     *         or {@link LongMatrix#empty()} for a {@code 0 x 0} input
+     * @return a matrix with the same shape and independent rows, or {@link LongMatrix#empty()} for a {@code 0 x 0} input
+     * @see #mapToLong(Throwables.DoubleToLongFunction)
+     * @see #toIntMatrix()
+     * @see #toFloatMatrix()
      */
     public LongMatrix toLongMatrix() {
         if (isEmpty()) {
@@ -4465,13 +4352,14 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Converts each cell to {@code float} using Java's narrowing cast.
-     *
-     * <p>Finite values round to the nearest {@code float}, with ties rounded to an even significand.
+     * Converts each cell to {@code float} and returns the result in a {@link FloatMatrix}.
+     * Finite values round to the nearest {@code float}, with ties rounded to an even significand.
      * A tiny magnitude can round to zero with the original sign. For example,
-     * {@code -Double.MIN_VALUE} becomes {@code -0.0f}. Values slightly
-     * above {@link Float#MAX_VALUE} can round to that limit. Larger magnitudes can overflow to
-     * signed infinity. Infinities keep their signs and NaNs remain NaNs.</p>
+     * {@code -Double.MIN_VALUE} becomes {@code -0.0f}. Values slightly above {@link Float#MAX_VALUE}
+     * can round to that limit. Larger magnitudes can overflow to signed infinity.
+     * Infinities keep their signs and NaNs remain NaNs.
+     *
+     * <p>The conversion preserves both dimensions and may run in parallel.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4485,8 +4373,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * boolean narrowedValueIsPositiveInfinity = big.toFloatMatrix().get(0, 0) == Float.POSITIVE_INFINITY; // true
      * }</pre>
      *
-     * @return a {@link FloatMatrix} with the same shape and the converted values,
-     *         or {@link FloatMatrix#empty()} for a {@code 0 x 0} input
+     * @return a matrix with the same shape and independent rows, or {@link FloatMatrix#empty()} for a {@code 0 x 0} input
+     * @see #toIntMatrix()
+     * @see #toLongMatrix()
      */
     public FloatMatrix toFloatMatrix() {
         if (isEmpty()) {
@@ -4529,17 +4418,14 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Performs element-wise operation on two matrices using a binary operator.
-     * The matrices must have the same dimensions. Corresponding elements from both matrices
-     * are combined using the provided function to produce the result matrix.
+     * Combines corresponding cells of two matrices of the same shape.
+     * At each position, {@code zipFunction} receives the values from
+     * this matrix and {@code other}, in that order. The result has independent rows.
      *
-     * <p>This is a generalized element-wise operation. For the common element-wise operations of addition and
-     * subtraction, consider using the dedicated methods {@link #add(DoubleMatrix)} and {@link #subtract(DoubleMatrix)};
-     * for the linear-algebra matrix product (which is not an element-wise operation), use {@link #matrixMultiply(DoubleMatrix)}.</p>
-     *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
-     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
-     * Creates a new matrix; the original matrices are not modified.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code zipFunction} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4556,16 +4442,17 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix1.zipWith(DoubleMatrix.wrap(new double[][] {{1.0}}), (a, b) -> a + b);                                          // throws IllegalArgumentException (shape mismatch)
      * }</pre>
      *
-     * @param <E> the type of exception that the zip function may throw
-     * @param other the second matrix (must have the same dimensions as this matrix)
-     * @param zipFunction the binary operator to apply to corresponding elements; receives the
-     *                    element from this matrix as first argument and the element from
-     *                    {@code other} as second argument
-     * @return a new {@code DoubleMatrix} with the results of the element-wise operation
-     * @throws IllegalArgumentException if {@code other} is {@code null}, if its shape differs from this matrix's shape,
-     *         or if {@code zipFunction} is {@code null}
-     * @throws E if {@code zipFunction} throws while combining values at a matrix position
+     * @param <E> the type of exception the zip function may throw
+     * @param other the second matrix
+     * @param zipFunction the function to apply to corresponding values
+     * @return a matrix of the combined values with the same shape as the inputs,
+     *         or {@link #empty()} for a {@code 0 x 0} result
+     * @throws IllegalArgumentException if an input matrix or {@code zipFunction} is {@code null} or the shapes differ
+     * @throws E if {@code zipFunction} throws while combining values
      * @see #zipWith(DoubleMatrix, DoubleMatrix, Throwables.DoubleTernaryOperator)
+     * @see #add(DoubleMatrix)
+     * @see #subtract(DoubleMatrix)
+     * @see #matrixMultiply(DoubleMatrix)
      */
     public <E extends Exception> DoubleMatrix zipWith(final DoubleMatrix other, final Throwables.DoubleBinaryOperator<E> zipFunction)
             throws IllegalArgumentException, E {
@@ -4621,16 +4508,14 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Performs element-wise operation on three matrices using a ternary operator.
-     * All matrices must have the same dimensions. Corresponding elements from all three matrices
-     * are combined using the provided function to produce the result matrix.
+     * Combines corresponding cells of three matrices of the same shape.
+     * At each position, {@code zipFunction} receives the values from
+     * this matrix, {@code other} and {@code third}, in that order. The result has independent rows.
      *
-     * <p>This is useful for operations that combine three matrices, such as weighted averages,
-     * conditional selection, or mathematical formulas involving three variables.</p>
-     *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
-     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
-     * Creates a new matrix; the original matrices are not modified.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code zipFunction} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4646,18 +4531,14 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix1.zipWith(matrix2, DoubleMatrix.wrap(new double[][] {{1.0}}), (a, b, c) -> a); // throws IllegalArgumentException (shape mismatch)
      * }</pre>
      *
-     * @param <E> the type of exception that the zip function may throw
-     * @param other the second matrix (must have the same dimensions as this matrix)
-     * @param third the third matrix (must have the same dimensions as this matrix)
-     * @param zipFunction the ternary operator to apply to corresponding elements; receives the
-     *                    element from this matrix as first argument, the element from
-     *                    {@code other} as second argument, and the element from {@code third}
-     *                    as third argument
-     * @return a new {@code DoubleMatrix} with the results of the element-wise operation
-     * @throws IllegalArgumentException if {@code other} is {@code null} or its shape differs from this matrix's shape,
-     *         if {@code third} is {@code null} or its shape differs from this matrix's shape,
-     *         or if {@code zipFunction} is {@code null}
-     * @throws E if {@code zipFunction} throws while combining values at a matrix position
+     * @param <E> the type of exception the zip function may throw
+     * @param other the second matrix
+     * @param third the third matrix
+     * @param zipFunction the function to apply to corresponding values
+     * @return a matrix of the combined values with the same shape as the inputs,
+     *         or {@link #empty()} for a {@code 0 x 0} result
+     * @throws IllegalArgumentException if an input matrix or {@code zipFunction} is {@code null} or the shapes differ
+     * @throws E if {@code zipFunction} throws while combining values
      * @see #zipWith(DoubleMatrix, Throwables.DoubleBinaryOperator)
      */
     public <E extends Exception> DoubleMatrix zipWith(final DoubleMatrix other, final DoubleMatrix third, final Throwables.DoubleTernaryOperator<E> zipFunction)
@@ -4717,11 +4598,11 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a stream of elements on the main diagonal (upper-left to lower-right).
-     * Rectangular matrices contribute {@code min(rowCount, columnCount)} elements.
-     *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does
-     * not snapshot cell values. Changes made before an element is read are visible in the traversal.</p>
+     * Returns a stream of the main diagonal elements in top-to-bottom order.
+     * The diagonal starts at the upper-left corner and follows {@code (i, i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4735,7 +4616,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.wrap(new double[][] {{1.0, 2.0, 3.0}}).mainDiagonalStream().toArray(); // returns [1.0]
      * }</pre>
      *
-     * @return a DoubleStream of main-diagonal elements, or an empty stream if the matrix is empty
+     * @return a stream of {@code min(rowCount, columnCount)} elements, empty if either dimension is zero
+     * @see #mainDiagonalCopy()
+     * @see #mainDiagonalPoints()
      */
     @Override
     public DoubleStream mainDiagonalStream() {
@@ -4743,11 +4626,11 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a stream of elements on the anti-diagonal (upper-right to lower-left).
-     * Rectangular matrices contribute {@code min(rowCount, columnCount)} elements.
-     *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does
-     * not snapshot cell values. Changes made before an element is read are visible in the traversal.</p>
+     * Returns a stream of the anti-diagonal elements in top-to-bottom order.
+     * The diagonal starts at the upper-right corner and follows {@code (i, columnCount - 1 - i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4761,7 +4644,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.wrap(new double[][] {{1.0, 2.0, 3.0}}).antiDiagonalStream().toArray(); // returns [3.0]
      * }</pre>
      *
-     * @return a DoubleStream of anti-diagonal elements, or an empty stream if the matrix is empty
+     * @return a stream of {@code min(rowCount, columnCount)} elements, empty if either dimension is zero
+     * @see #antiDiagonalCopy()
+     * @see #antiDiagonalPoints()
      */
     @Override
     public DoubleStream antiDiagonalStream() {
@@ -4854,18 +4739,14 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a stream of all elements in this matrix, traversed in row-major order (left to right, top to bottom).
-     * Elements are streamed row by row from the top-left corner to the bottom-right corner.
+     * Returns a stream of all elements in row-major order.
+     * The stream visits rows from top to bottom and reads each row from left to right.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
-     * <p>This method is useful for processing all matrix elements sequentially
-     * without concern for their row/column positions. The stream supports all
-     * standard DoubleStream operations including sum, average, filter, map, etc.</p>
-     *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does
-     * not snapshot cell values. Changes made before an element is read are visible in the traversal.
-     * Calling {@code toArray()} or {@code toDoubleList()} directly on this stream throws {@link IllegalStateException}
-     * if more than {@link Integer#MAX_VALUE} elements remain. The boxed {@code toList()} collects values
-     * incrementally and does not perform this size check.</p>
+     * <p>Calling {@code toArray()} or {@code toDoubleList()} directly on this stream throws
+     * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.
+     * The boxed {@code toList()} collects values incrementally and does not perform this size check.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4877,7 +4758,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.wrap(new double[][] {{5.0}}).rowMajorStream().toArray(); // returns [5.0]
      * }</pre>
      *
-     * @return a DoubleStream of all elements in row-major order, or an empty stream if the matrix is empty
+     * @return a stream of the elements, empty if the matrix is empty
+     * @see #rowMajorStream(int, int)
+     * @see #rowStreams()
+     * @see #rowMajorPoints()
      */
     @Override
     public DoubleStream rowMajorStream() {
@@ -4885,19 +4769,14 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a stream of elements from a range of rows in row-major order.
-     * Elements are streamed row by row from the starting row (inclusive) to
-     * the ending row (exclusive), with each row streamed from left to right.
+     * Returns a stream of elements from the rows in {@code [fromRowIndex, toRowIndex)} in row-major order.
+     * The stream visits rows from top to bottom and reads each row from left to right.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
-     * <p>This method allows for efficient processing of a subset of matrix rows.
-     * The stream maintains the row-major order, meaning all elements from one row
-     * are streamed before moving to the next row.</p>
-     *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does
-     * not snapshot cell values. Changes made before an element is read are visible in the traversal.
-     * Calling {@code toArray()} or {@code toDoubleList()} directly on this stream throws {@link IllegalStateException}
-     * if more than {@link Integer#MAX_VALUE} elements remain. The boxed {@code toList()} collects values
-     * incrementally and does not perform this size check.</p>
+     * <p>Calling {@code toArray()} or {@code toDoubleList()} directly on this stream throws
+     * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.
+     * The boxed {@code toList()} collects values incrementally and does not perform this size check.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4911,8 +4790,12 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      *
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
-     * @return a DoubleStream of elements from the specified row range, or an empty stream if the range or matrix is empty
-     * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount}, or {@code fromRowIndex > toRowIndex}
+     * @return a stream of the selected elements, empty if the range or the matrix is empty
+     * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
+     *         or {@code fromRowIndex > toRowIndex}
+     * @see #rowMajorStream()
+     * @see #rowStreams(int, int)
+     * @see #rowMajorPoints(int, int)
      */
     @Override
     public DoubleStream rowMajorStream(final int fromRowIndex, final int toRowIndex) throws IndexOutOfBoundsException {
@@ -5021,17 +4904,14 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a stream of all elements in this matrix, traversed in column-major order (top to bottom, left to right).
-     * Elements are streamed column by column from the top-left corner to the bottom-right corner.
+     * Returns a stream of all elements in column-major order.
+     * The stream visits columns from left to right and reads each column from top to bottom.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
-     * <p>This method provides an alternative way to iterate through matrix
-     * elements compared to the row-major order of {@link #rowMajorStream()}.</p>
-     *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does
-     * not snapshot cell values. Changes made before an element is read are visible in the traversal.
-     * Calling {@code toArray()} or {@code toDoubleList()} directly on this stream throws {@link IllegalStateException}
-     * if more than {@link Integer#MAX_VALUE} elements remain. The boxed {@code toList()} collects values
-     * incrementally and does not perform this size check.</p>
+     * <p>Calling {@code toArray()} or {@code toDoubleList()} directly on this stream throws
+     * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.
+     * The boxed {@code toList()} collects values incrementally and does not perform this size check.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5043,7 +4923,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.wrap(new double[][] {{5.0}}).columnMajorStream().toArray(); // returns [5.0]
      * }</pre>
      *
-     * @return a DoubleStream of all elements in column-major order, or an empty stream if the matrix is empty
+     * @return a stream of the elements, empty if the matrix is empty
+     * @see #columnMajorStream(int, int)
+     * @see #columnStreams()
+     * @see #columnMajorPoints()
      */
     @Override
     public DoubleStream columnMajorStream() {
@@ -5051,18 +4934,14 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a stream of elements from a range of columns in column-major order.
-     * Elements are streamed column by column from the starting column (inclusive)
-     * to the ending column (exclusive), with each column streamed from top to bottom.
+     * Returns a stream of elements from the columns in {@code [fromColumnIndex, toColumnIndex)} in column-major order.
+     * The stream visits columns from left to right and reads each column from top to bottom.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
-     * <p>This method allows for efficient processing of a
-     * subset of matrix columns in column-major order.</p>
-     *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does
-     * not snapshot cell values. Changes made before an element is read are visible in the traversal.
-     * Calling {@code toArray()} or {@code toDoubleList()} directly on this stream throws {@link IllegalStateException}
-     * if more than {@link Integer#MAX_VALUE} elements remain. The boxed {@code toList()} collects values
-     * incrementally and does not perform this size check.</p>
+     * <p>Calling {@code toArray()} or {@code toDoubleList()} directly on this stream throws
+     * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.
+     * The boxed {@code toList()} collects values incrementally and does not perform this size check.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5076,10 +4955,12 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      *
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @return a DoubleStream of elements from the specified column range in column-major order,
-     *         or an empty stream if the range or matrix is empty
+     * @return a stream of the selected elements, empty if the range or the matrix is empty
      * @throws IndexOutOfBoundsException if {@code fromColumnIndex < 0}, {@code toColumnIndex > columnCount},
      *         or {@code fromColumnIndex > toColumnIndex}
+     * @see #columnMajorStream()
+     * @see #columnStreams(int, int)
+     * @see #columnMajorPoints(int, int)
      */
     @Override
     public DoubleStream columnMajorStream(final int fromColumnIndex, final int toColumnIndex) throws IndexOutOfBoundsException {
@@ -5246,21 +5127,16 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a stream of DoubleStream objects, where each DoubleStream represents a complete row.
-     * This creates a stream of streams, allowing for row-by-row processing of the matrix.
+     * Returns one stream per row, from top to bottom.
+     * Each inner stream reads its row from left to right.
      *
-     * <p>This method is useful for operations that need to process entire rows as units,
-     * such as row-wise transformations, filtering rows based on conditions, or mapping
-     * rows to other values.</p>
+     * <p>Each inner stream stays attached to the row array selected when the outer stream
+     * produces it, even after {@link #flipVerticallyInPlace()}. Changes to unread cells
+     * in that array remain visible. A retained stream can keep the array alive after a
+     * terminal operation. To keep only summaries, reduce each row before collecting.</p>
      *
-     * <p>This yields one stream per row. To instead stream the elements of a single row as one
-     * flat stream, use {@link #rowMajorStream(int, int) rowMajorStream(rowIndex, rowIndex + 1)}.</p>
-     *
-     * <p>Each nonempty inner stream stays attached to the row selected when the outer stream
-     * produces it. Later row swaps leave that choice unchanged. Updates to unconsumed cells
-     * in the selected row remain visible. A collected inner stream can keep its array alive even
-     * after a terminal operation. To retain only a summary per row, map each stream to its
-     * summary before collecting.</p>
+     * <p>For a single row as a flat stream, use
+     * {@link #rowMajorStream(int, int) rowMajorStream(rowIndex, rowIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5272,10 +5148,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.empty().rowStreams().count();     // returns 0 (no rows)
      * }</pre>
      *
-     * @return a Stream of DoubleStream objects, one for each row in the matrix,
-     *         or an empty stream when there are no rows (an {@code N x 0} matrix still yields one
-     *         empty stream per row)
+     * @return one stream per row, with empty inner streams when there are no columns
      * @see #rowMajorStream(int, int)
+     * @see #rowStreams(int, int)
+     * @see #rowPoints()
      */
     @Override
     public Stream<DoubleStream> rowStreams() {
@@ -5283,17 +5159,16 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a stream of DoubleStream objects for a range of rows.
-     * Each DoubleStream in the result represents a complete row within the specified range.
+     * Returns one stream per row in {@code [fromRowIndex, toRowIndex)}, from top to bottom.
+     * Each inner stream reads its row from left to right.
      *
-     * <p>This method allows for processing a subset of rows while maintaining the
-     * ability to work with complete rows as individual streams.</p>
+     * <p>Each inner stream stays attached to the row array selected when the outer stream
+     * produces it, even after {@link #flipVerticallyInPlace()}. Changes to unread cells
+     * in that array remain visible. A retained stream can keep the array alive after a
+     * terminal operation. To keep only summaries, reduce each row before collecting.</p>
      *
-     * <p>Each nonempty inner stream stays attached to the row selected when the outer stream
-     * produces it. Later row swaps leave that choice unchanged. Updates to unconsumed cells
-     * in the selected row remain visible. A collected inner stream can keep its array alive even
-     * after a terminal operation. To retain only a summary per row, map each stream to its
-     * summary before collecting.</p>
+     * <p>For a single row as a flat stream, use
+     * {@link #rowMajorStream(int, int) rowMajorStream(rowIndex, rowIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5307,10 +5182,12 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      *
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
-     * @return a Stream of DoubleStream objects, one per selected row; empty only when the range
-     *         is empty, with an empty inner stream for each row of an {@code N x 0} matrix
+     * @return one stream per selected row, with empty inner streams when there are no columns
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
      *         or {@code fromRowIndex > toRowIndex}
+     * @see #rowMajorStream(int, int)
+     * @see #rowStreams()
+     * @see #rowPoints(int, int)
      */
     @Override
     public Stream<DoubleStream> rowStreams(final int fromRowIndex, final int toRowIndex) throws IndexOutOfBoundsException {
@@ -5328,18 +5205,14 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a stream of DoubleStream objects, where each DoubleStream represents a complete column.
-     * This creates a stream of streams, allowing for column-by-column processing of the matrix.
+     * Returns one stream per column, from left to right.
+     * Each inner stream reads its column from top to bottom.
      *
-     * <p>This method is useful for operations that need to process
-     * entire columns as units, such as column-wise statistics, transformations, or filtering
-     * columns based on conditions.</p>
+     * <p>Each inner stream reads its column from the matrix as it goes. Changes to unread
+     * cells and changes to row order, including {@link #flipVerticallyInPlace()}, remain visible.</p>
      *
-     * <p>This yields one stream per column. To instead stream the elements of a single column as one
-     * flat stream, use {@link #columnMajorStream(int, int) columnMajorStream(columnIndex, columnIndex + 1)}.</p>
-     *
-     * <p>Each inner stream reads its column from this matrix as it is consumed, so cell changes
-     * and row swaps made before an element is read are visible. No cell values are snapshotted.</p>
+     * <p>For a single column as a flat stream, use
+     * {@link #columnMajorStream(int, int) columnMajorStream(columnIndex, columnIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5351,10 +5224,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.empty().columnStreams().count();  // returns 0 (no columns)
      * }</pre>
      *
-     * @return a Stream of DoubleStream objects, one for each column in the matrix,
-     *         or an empty stream when there are no columns (a {@code 0 x N} matrix still yields one
-     *         empty stream per column)
+     * @return one stream per column, with empty inner streams when there are no rows
      * @see #columnMajorStream(int, int)
+     * @see #columnStreams(int, int)
+     * @see #columnPoints()
      */
     @Override
     public Stream<DoubleStream> columnStreams() {
@@ -5362,14 +5235,14 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a stream of DoubleStream objects for a range of columns.
-     * Each DoubleStream in the result represents a complete column within the specified range.
+     * Returns one stream per column in {@code [fromColumnIndex, toColumnIndex)}, from left to right.
+     * Each inner stream reads its column from top to bottom.
      *
-     * <p>This method allows for processing a subset of columns
-     * while maintaining the ability to work with complete columns as individual streams.</p>
+     * <p>Each inner stream reads its column from the matrix as it goes. Changes to unread
+     * cells and changes to row order, including {@link #flipVerticallyInPlace()}, remain visible.</p>
      *
-     * <p>Each inner stream reads its column from this matrix as it is consumed, so cell changes
-     * and row swaps made before an element is read are visible. No cell values are snapshotted.</p>
+     * <p>For a single column as a flat stream, use
+     * {@link #columnMajorStream(int, int) columnMajorStream(columnIndex, columnIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5383,10 +5256,12 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      *
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @return a Stream of DoubleStream objects, one per selected column; empty only when the range
-     *         is empty, with an empty inner stream for each column of a {@code 0 x N} matrix
+     * @return one stream per selected column, with empty inner streams when there are no rows
      * @throws IndexOutOfBoundsException if {@code fromColumnIndex < 0}, {@code toColumnIndex > columnCount},
      *         or {@code fromColumnIndex > toColumnIndex}
+     * @see #columnMajorStream(int, int)
+     * @see #columnStreams()
+     * @see #columnPoints(int, int)
      */
     @Override
     public Stream<DoubleStream> columnStreams(final int fromColumnIndex, final int toColumnIndex) throws IndexOutOfBoundsException {
@@ -5422,18 +5297,13 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Performs the specified action for each element in this matrix.
-     * Elements are processed in row-major order (row by row, left to right) when executed sequentially.
+     * Calls {@code action} with the cell value
+     * for each cell in this matrix.
      *
-     * <p>The operation may be parallelized internally for large matrices to improve performance,
-     * based on internal heuristics. If parallelized, the order of execution is not guaranteed,
-     * but each element is processed exactly once when this method completes normally.
-     * If the action throws, processing may stop before all elements are visited. If parallelized,
-     * {@code action} must be thread-safe.</p>
-     *
-     * <p><b>Note:</b> This method is for side-effect operations only (like printing, collecting,
-     * or accumulating). Use {@link #map(Throwables.DoubleUnaryOperator)} to create a transformed matrix,
-     * or {@link #updateAll(Throwables.DoubleUnaryOperator)} to modify this matrix in place.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code action} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5449,25 +5319,26 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * count.get();                       // still returns 4 (no elements)
      * }</pre>
      *
-     * @param <E> the type of exception that the action may throw
-     * @param action the action to perform on each element; must not be {@code null}
+     * @param <E> the type of exception the action may throw
+     * @param action the action to perform for each cell
      * @throws IllegalArgumentException if {@code action} is {@code null}
-     * @throws E if {@code action} throws while processing a matrix element
+     * @throws E if {@code action} throws while processing a cell
      * @see #forEach(int, int, int, int, Throwables.DoubleConsumer)
+     * @see #map(Throwables.DoubleUnaryOperator)
+     * @see #updateAll(Throwables.DoubleUnaryOperator)
      */
     public <E extends Exception> void forEach(final Throwables.DoubleConsumer<E> action) throws IllegalArgumentException, E {
         forEach(0, rowCount, 0, columnCount, action);
     }
 
     /**
-     * Performs the specified action for each element in the specified sub-matrix region.
-     * Elements are processed in row-major order within the specified bounds when executed sequentially.
+     * Calls {@code action} with the cell value
+     * for each cell in the specified rectangular region.
      *
-     * <p>This method allows for processing a rectangular subset of the matrix.
-     * The operation may be parallelized internally if the sub-matrix is large enough
-     * to benefit from parallel processing; if parallelized, the order in which elements are
-     * visited is unspecified and the action must be thread-safe. Each selected element is visited
-     * exactly once when this method completes normally; an exception can leave some elements unvisited.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code action} must be thread-safe.
+     * On normal completion, each selected cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5484,17 +5355,18 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * matrix.forEach(0, 5, 0, 2, value -> {}); // throws IndexOutOfBoundsException (toRowIndex > rowCount)
      * }</pre>
      *
-     * @param <E> the type of exception that the action may throw
+     * @param <E> the type of exception the action may throw
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @param action the action to perform on each element; must not be {@code null}
+     * @param action the action to perform for each selected cell
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
      *         {@code fromRowIndex > toRowIndex}, {@code fromColumnIndex < 0},
      *         {@code toColumnIndex > columnCount}, or {@code fromColumnIndex > toColumnIndex}
      * @throws IllegalArgumentException if {@code action} is {@code null}
-     * @throws E if {@code action} throws while processing an element in the selected region
+     * @throws E if {@code action} throws while processing a cell
+     * @see #forEach(Throwables.DoubleConsumer)
      */
     public <E extends Exception> void forEach(final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex,
             final Throwables.DoubleConsumer<E> action) throws IndexOutOfBoundsException, IllegalArgumentException, E {
@@ -5539,15 +5411,11 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a hash code value for this matrix.
-     * The hash code is computed from the deep contents of the internal two-dimensional array using
-     * {@link Double#doubleToLongBits(double)} semantics (the same rule used by
-     * {@link java.util.Arrays#hashCode(double[])}), so all {@code NaN} bit patterns hash identically
-     * while {@code +0.0} and {@code -0.0} hash differently, matching {@link #equals(Object)}. A matrix
-     * with no rows but some columns has no contents to hash, so its column count participates instead, keeping
-     * {@code 0 x 3} and {@code 0 x 5} -- which {@code equals} distinguishes -- apart.
-     * Matrices with the same dimensions and element values will have equal hash codes,
-     * consistent with the {@link #equals(Object)} method.
+     * Returns a hash code based on the shape and values of this matrix.
+     * For a matrix with zero rows, the hash includes the logical column count.
+     * Hashing follows {@link Double#doubleToLongBits(double)}. All NaNs hash alike, and
+     * positive and negative zero contribute different values.
+     * Changing a cell can change the hash code.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5560,7 +5428,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.empty().hashCode();                                                // returns 1 (stable hash of the empty matrix)
      * }</pre>
      *
-     * @return a hash code value for this matrix
+     * @return a hash code consistent with {@link #equals(Object)}
      */
     @Override
     public int hashCode() {
@@ -5584,14 +5452,11 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Compares this matrix to the specified object for equality.
-     * Returns {@code true} if the given object is also a {@code DoubleMatrix} with the same dimensions
-     * (same {@code rowCount} and {@code columnCount}) and all corresponding elements are equal.
-     *
-     * <p>Element comparison uses {@link Double#doubleToLongBits(double)} semantics
-     * (the same rule used by {@link java.util.Arrays#equals(double[], double[])}):
-     * {@code NaN} <em>is</em> considered equal to {@code NaN}, and {@code +0.0} is
-     * <em>not</em> considered equal to {@code -0.0}.</p>
+     * Compares this matrix with the specified object by type, shape and cell values.
+     * Only another {@code DoubleMatrix} with the same dimensions and equal corresponding cells
+     * can be equal to this matrix. Both dimensions matter even when the matrices are empty.
+     * Comparison follows {@link Double#doubleToLongBits(double)}. All NaNs compare equal, and
+     * positive and negative zero compare unequal.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5607,8 +5472,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * m1.equals("not a matrix");                                                                             // returns false
      * }</pre>
      *
-     * @param obj the object to compare with (may be {@code null})
-     * @return {@code true} if {@code obj} is a {@code DoubleMatrix} of the same shape and content, {@code false} otherwise
+     * @param obj the object to compare with this matrix, possibly {@code null}
+     * @return {@code true} if the types, dimensions and corresponding values match
+     * @see #hashCode()
      */
     @Override
     public boolean equals(final Object obj) {
@@ -5638,14 +5504,12 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Returns a string representation of this matrix in a compact two-dimensional array format.
-     * The output shows all matrix elements with rows enclosed in brackets and
-     * elements separated by commas and spaces. Any zero-row matrix (including {@code 0 x N})
-     * renders as {@code "[]"}, while an {@code N x 0} matrix renders {@code N} empty bracket pairs
-     * (for example {@code "[[], []]"} for {@code 2 x 0}).
+     * Returns a compact representation of this matrix in two-dimensional array format.
+     * Each row is enclosed in brackets, with elements separated by a comma and a space.
+     * A matrix with no rows renders as {@code "[]"}. A matrix with no columns shows each
+     * empty row, for example {@code "[[], []]"} for a {@code 2 x 0} matrix.
      *
-     * <p>The format is suitable for debugging and logging. For pretty-printed output
-     * with each row on a separate line, use {@link #println()} instead.</p>
+     * <p>Use {@link #println()} to print each row on a separate line.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5656,7 +5520,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * DoubleMatrix.wrap(new double[][] {{Double.NaN, Double.NEGATIVE_INFINITY}}).toString(); // returns "[[NaN, -Infinity]]"
      * }</pre>
      *
-     * @return a string representation of this matrix in two-dimensional array format
+     * @return the formatted matrix
      * @see #println()
      */
     @Override

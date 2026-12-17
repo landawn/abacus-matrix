@@ -48,9 +48,14 @@ import com.landawn.abacus.util.stream.Stream;
  * {@link #copyOf(Class, Object[][])} copies each row separately, even when a row appears
  * more than once. Both {@code copyOf} and {@link #copy()} share the referenced objects.</p>
  *
- * <p>Row and column indexes start at zero. {@link #resize(int, int)} and
- * {@link #reshapeAndPad(int, int)} fill new cells with {@code null}. {@link #reshape(int, int)}
- * preserves the cell count. Maps and conversions preserve both dimensions, including
+ * <p>Row and column indexes start at zero. Row and column ranges include the start and
+ * exclude the end. {@link #rowView(int)} shares a row with the matrix.
+ * {@link #rowCopy(int)} and {@link #columnCopy(int)} return independent arrays.</p>
+ *
+ * <p>{@link #resize(int, int)} and {@link #reshapeAndPad(int, int)} fill new cells with
+ * {@code null}. {@link #reshape(int, int)} preserves the cell count.</p>
+ *
+ * <p>Maps and conversions allocate independent rows and preserve both dimensions, including
  * {@code 0 x N} and {@code N x 0}. Use {@link #empty(Class, int)} to specify the width
  * of a matrix with no rows.</p>
  *
@@ -135,19 +140,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     private final Class<T[]> arrayType;
 
     /**
-     * Constructs a {@code Matrix} using the supplied arrays' runtime component type.
+     * Constructs a matrix that shares the supplied row arrays.
+     * The outer array is copied. Replacing a row in {@code a} leaves the matrix unchanged.
+     * Changes to a shared row are visible to both the caller and the matrix.
      *
-     * <p>The outer array is shallow-copied; its row arrays remain live. Cell changes are visible
-     * in both directions, while replacing an entry in the caller's outer array is not.</p>
-     *
-     * <p><b>Runtime-type constraint:</b> Java's covariant arrays permit the static {@code T} to be
-     * broader than the rows' runtime component type. Such a matrix may reject an otherwise legal
-     * {@code T} value with {@link ArrayStoreException}. Prefer
-     * {@link #Matrix(Class, Object[][])} when the matrix is writable.</p>
-     *
-     * <p>The array must be rectangular (all rows must have the same length). Empty arrays are allowed
-     * (for example {@code new String[0][0]} or {@code new String[5][0]}). Call {@link #copy()} if
-     * you need an independently owned matrix.</p>
+     * <p>The outer array determines the runtime element type. Individual rows can have
+     * a narrower component type, so a write allowed by {@code T} can throw
+     * {@link ArrayStoreException}. Use {@link #Matrix(Class, Object[][])} to specify the
+     * writable type or {@link #copyOf(Class, Object[][])} for independent rows.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -162,9 +162,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * new Matrix<>(new Integer[][] {{1, 2}, {3}}); // throws IllegalArgumentException (not rectangular)
      * }</pre>
      *
-     * @param a the two-dimensional array of elements (must not be {@code null})
-     * @throws IllegalArgumentException if the array is {@code null}, if any row is {@code null}, if rows have different lengths, or if two
-     *         entries are the same row array
+     * @param a the rectangular array of distinct rows to share
+     * @throws IllegalArgumentException if {@code a} or any row is {@code null}, the rows have different lengths,
+     *         or two positions reference the same row array
      * @deprecated Prefer {@link #Matrix(Class, Object[][])} so the writable runtime element type is explicit.
      */
     @Deprecated
@@ -177,13 +177,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Constructs a writable matrix whose rows have exactly the normalized runtime component
-     * type represented by {@code elementType}. For example, {@code Number.class} requires a
-     * {@code Number[][]} containing only {@code Number[]} rows. The outer array is shallow-copied
-     * and the row arrays remain live.
+     * Constructs a matrix that shares the supplied row arrays.
+     * The outer array is copied. Replacing a row in {@code a} leaves the matrix unchanged.
+     * Changes to a shared row are visible to both the caller and the matrix.
      *
-     * <p>This zero-copy row contract intentionally rejects covariant or heterogeneous row
-     * storage. Use {@link #copyOf(Class, Object[][])} to widen and copy such input.</p>
+     * <p>The outer array and each row must have the exact normalized element type.
+     * For example, {@code Number.class} requires a {@code Number[][]} containing only
+     * {@code Number[]} rows. Use {@link #copyOf(Class, Object[][])} to copy compatible
+     * values into wider rows.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -197,13 +198,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * new Matrix<>(Number.class, new Integer[][] {{1}});       // throws IllegalArgumentException (covariant array)
      * }</pre>
      *
-     * @param elementType the exact runtime element type; primitive scalar classes are normalized to
-     *        their wrapper classes
-     * @param a the rectangular rows to wrap
-     * @throws IllegalArgumentException if {@code elementType} is {@code null} or {@code void.class}, if adding two array dimensions to
-     *         {@code elementType} would exceed the JVM limit of 255, if {@code a} is {@code null}, if the runtime element type of {@code a} is
-     *         not exactly {@code elementType} (after primitive scalar normalization), if any row is {@code null} or its runtime component type
-     *         is not exactly {@code elementType}, if rows have different lengths, or if two entries are the same row array
+     * @param elementType the runtime element type, with primitive scalar types normalized to their wrapper classes
+     * @param a the rectangular array of distinct rows to share
+     * @throws IllegalArgumentException if {@code elementType} is {@code null}, {@code void.class} or an array type
+     *         with at least 254 dimensions, if {@code a} or any row is {@code null}, if the rows have different lengths,
+     *         if two positions reference the same row array, if any row has a component
+     *         type other than the normalized element type, or if the outer array's element type
+     *         differs from the normalized element type
+     * @see #wrap(Class, Object[][])
      */
     public Matrix(final Class<T> elementType, final T[][] a) throws IllegalArgumentException {
         // requireExactStorage normalizes elementType and returns a freshly allocated outer array whose
@@ -526,25 +528,18 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Wraps the supplied two-dimensional array as a {@code Matrix}.
+     * Wraps the supplied rows in a matrix.
+     * The outer array is copied. Replacing a row in {@code a} leaves the matrix unchanged.
+     * Changes to a shared row are visible to both the caller and the matrix.
      *
-     * <p>The matrix retains the provided row arrays but snapshots the outer array. Cell mutations
-     * remain visible in both directions; replacing or reordering entries in the caller's outer
-     * array does not affect the matrix.</p>
+     * <p>The outer array determines the runtime element type. Individual rows may have
+     * narrower component types, so a write allowed by {@code T} can throw
+     * {@link ArrayStoreException}.</p>
      *
-     * <p><b>Runtime-type constraint:</b> the writable type is the supplied arrays' runtime
-     * component type, which Java array covariance may make narrower than {@code T}. Prefer
-     * {@link #wrap(Class, Object[][])} for writable matrices.</p>
-     *
-     * <p>Conversely, when this method is called through a generic varargs parameter, the compiler
-     * creates the outer array from the erasure of {@code T} (for example an {@code Object[][]}), and
-     * that erasure becomes this matrix's element type. Arrays the matrix later allocates and returns as
-     * {@code T[]} (for example from {@link #columnCopy(int)} or {@code copy().rowView(int)}) are then
-     * {@code Object[]}, so assigning one to, say, a {@code String[]} throws {@link ClassCastException}
-     * at the call site. {@link #wrap(Class, Object[][])} re-homes such rows into exactly typed storage.</p>
-     *
-     * <p>All rows must have the same length as the first row (rectangular array required).
-     * The array must not be {@code null}.</p>
+     * <p>Generic varargs can produce an erased outer array such as {@code Object[][]}.
+     * In that case, assigning a result of {@link #columnCopy(int)} to {@code String[]} can
+     * throw {@link ClassCastException}. Use {@link #wrap(Class, Object[][])} to specify
+     * the element type when each row already has that type.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -564,11 +559,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * }</pre>
      *
      * @param <T> the type of elements in the matrix
-     * @param a the two-dimensional array to wrap (must not be {@code null})
-     * @return a new {@code Matrix} backed by the provided row arrays
-     * @throws IllegalArgumentException if the array is {@code null}, if any row is {@code null}, if rows have different lengths, or if two
-     *         entries are the same row array
+     * @param a the rectangular array of distinct rows to share
+     * @return a matrix sharing the supplied rows
+     * @throws IllegalArgumentException if {@code a} or any row is {@code null}, the rows have different lengths,
+     *         or two positions reference the same row array
      * @deprecated Prefer {@link #wrap(Class, Object[][])} so the writable runtime element type is explicit.
+     * @see #copyOf(Object[][])
      */
     @Deprecated
     // Deliberately not @SafeVarargs: the varargs array's runtime type becomes the element type (see the
@@ -579,13 +575,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Wraps rows whose runtime component type is exactly {@code elementType}. The outer array is
-     * shallow-copied; the rows remain live.
+     * Wraps the supplied rows in a matrix with the specified element type.
+     * The outer array is copied. Replacing a row in {@code a} leaves the matrix unchanged.
+     * Changes to a shared row are visible to both the caller and the matrix.
      *
-     * <p>Only the rows must be exact. An outer array whose element type is a proper supertype of
-     * {@code elementType}, such as the {@code Object[][]} a generic varargs call creates for
-     * {@code String[]} rows, is accepted and copied into exactly typed storage. A narrower outer array
-     * (for example an {@code Integer[][]} for {@code Number.class}) is rejected.</p>
+     * <p>Each row must have the exact normalized element type. The outer array may have
+     * a broader type. For example, a generic varargs call can supply an {@code Object[][]}
+     * containing only {@code String[]} rows for {@code String.class}. A narrower outer array
+     * such as {@code Integer[][]} for {@code Number.class} is rejected.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -600,14 +597,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * }</pre>
      *
      * @param <T> the element type
-     * @param elementType the exact runtime element type; primitive scalar classes are normalized to
-     *        their wrapper classes
-     * @param a the rectangular, identity-distinct rows to wrap
-     * @return a matrix with uniform exact row storage
-     * @throws IllegalArgumentException if {@code elementType} is {@code null} or {@code void.class}, if {@code a} is {@code null}, if the
-     *         runtime element type of {@code a} is not {@code elementType} or a supertype of it, if the runtime component type of any row differs
-     *         from {@code elementType} after primitive scalar normalization, if any row is {@code null}, if rows have different lengths, if two
-     *         entries are the same row array, or if adding two array dimensions to {@code elementType} would exceed the JVM limit of 255
+     * @param elementType the runtime element type, with primitive scalar types normalized to their wrapper classes
+     * @param a the rectangular array of distinct rows to share
+     * @return a matrix sharing the supplied rows
+     * @throws IllegalArgumentException if {@code elementType} is {@code null}, {@code void.class} or an array type
+     *         with at least 254 dimensions, if {@code a} or any row is {@code null}, if the rows have different lengths,
+     *         if two positions reference the same row array, if any row has a component
+     *         type other than the normalized element type, or if the outer array's element type
+     *         is neither that type nor a supertype of it
      * @see #copyOf(Class, Object[][])
      */
     @SafeVarargs
@@ -617,17 +614,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Creates a {@code Matrix} that owns a defensive copy of the supplied two-dimensional array structure.
+     * Copies the supplied rows into a matrix with independent storage.
+     * Each row is copied separately, so the same input array can appear in multiple positions.
+     * The matrix shares the referenced objects with the input.
      *
-     * <p>Unlike {@link #wrap(Object[][])}, which retains the caller's row arrays, this factory copies
-     * every row into freshly allocated, uniform row storage. Subsequent modifications to {@code a} (or its rows)
-     * are therefore <b>not</b> visible through the returned matrix, and vice versa. The element references
-     * themselves are not cloned (each row is shallow-copied, like {@link #copy()}). The result row type is
-     * the input outer array's runtime element type; array covariance can make that narrower than static
-     * {@code T}, which is why the explicit-token overload is preferred. When this method is called through a
-     * generic varargs parameter, that type is instead the erasure of {@code T} (for example {@code Object}),
-     * so every result row, and every {@code T[]} the matrix later returns, is an {@code Object[]}; assigning
-     * one to, say, a {@code String[]} throws {@link ClassCastException} at the call site.</p>
+     * <p>The outer array determines the runtime component type of every result row. This
+     * type can be narrower than {@code T}. Generic varargs can also produce an erased
+     * outer array such as {@code Object[][]}. In that case, assigning an array returned
+     * by {@link #rowCopy(int)} to {@code String[]} can throw {@link ClassCastException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -639,9 +633,6 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * Matrix.copyOf((String[][]) null);                           // throws IllegalArgumentException
      * Matrix.copyOf(new String[] {"a"}, new String[] {"b", "c"}); // throws IllegalArgumentException (not rectangular)
      * }</pre>
-     *
-     * <p>Because every row is copied independently, an input that repeats the same row array is accepted here,
-     * while {@code wrap(...)} would reject it.</p>
      *
      * @param <T> the type of elements in the matrix
      * @param a the two-dimensional array to copy (must not be {@code null})
@@ -664,9 +655,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Copies the supplied rectangular data into newly allocated rows whose runtime component type
-     * is exactly {@code elementType}. Covariant and heterogeneous source rows are widened safely;
-     * repeated source-row identities become independent result rows.
+     * Copies the supplied rows into a matrix with independent storage and the specified element type.
+     * Each row is copied separately, so the same input array can appear in multiple positions.
+     * The matrix shares the referenced objects with the input. Source rows can have different
+     * component types if all values fit the normalized result element type.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -677,14 +669,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * }</pre>
      *
      * @param <T> the element type
-     * @param elementType the exact runtime element type for every result row; primitive scalar classes
-     *        are normalized to their wrapper classes
-     * @param a the rectangular source rows
-     * @return an independently stored matrix with uniform exact row storage
-     * @throws IllegalArgumentException if {@code elementType} is {@code null} or {@code void.class}, if {@code a} is {@code null}, if any row of
-     *         {@code a} is {@code null}, if rows have different lengths, or if adding two array dimensions to {@code elementType} would exceed
-     *         the JVM limit of 255
-     * @throws ArrayStoreException if a source value is not assignable to {@code elementType}
+     * @param elementType the runtime element type, with primitive scalar types normalized to their wrapper classes
+     * @param a the rectangular array of rows to copy
+     * @return a matrix with independent rows and shared element references
+     * @throws IllegalArgumentException if {@code elementType} is {@code null}, {@code void.class} or an array type
+     *         with at least 254 dimensions, if {@code a} or any row is {@code null}, or if the rows have different lengths
+     * @throws ArrayStoreException if a value is incompatible with the normalized result element type
+     * @see #wrap(Class, Object[][])
+     * @see #copy()
      */
     @SafeVarargs
     @SuppressWarnings("unchecked")
@@ -715,9 +707,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Creates a square diagonal matrix with the given values on the main diagonal (upper-left to lower-right).
-     * All other elements are {@code null}. The resulting matrix is always square with size {@code n×n},
-     * where {@code n} is the length of the diagonal array.
+     * Creates a square matrix by copying {@code mainDiagonal} onto the main diagonal.
+     * The values run from top to bottom starting at the upper-left corner.
+     * All other cells contain {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -756,8 +748,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Creates a square matrix with the supplied main diagonal and exact runtime element type.
-     * All off-diagonal cells are {@code null}; an empty diagonal produces a typed {@code 0 x 0} matrix.
+     * Creates a square matrix by copying {@code mainDiagonal} onto the main diagonal.
+     * The values run from top to bottom starting at the upper-left corner.
+     * All other cells contain {@code null}. An empty diagonal produces a typed {@code 0 x 0} matrix.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -785,10 +778,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Creates a square diagonal matrix with the given values on the anti-diagonal (upper-right to lower-left).
-     * All other elements are {@code null}. The resulting matrix is always square with size {@code n×n},
-     * where {@code n} is the length of the diagonal array. The first element in the array goes to the
-     * top-right corner, and subsequent elements move diagonally down-left.
+     * Creates a square matrix by copying {@code antiDiagonal} onto the anti-diagonal.
+     * The values run from top to bottom starting at the upper-right corner.
+     * All other cells contain {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -827,9 +819,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Creates a square matrix with the supplied anti-diagonal and exact runtime element type.
-     * Values run from the upper-right corner down and left. All other cells are {@code null}; an
-     * empty diagonal produces a typed {@code 0 x 0} matrix.
+     * Creates a square matrix by copying {@code antiDiagonal} onto the anti-diagonal.
+     * The values run from top to bottom starting at the upper-right corner.
+     * All other cells contain {@code null}. An empty diagonal produces a typed {@code 0 x 0} matrix.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -857,12 +849,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Creates a square matrix with values on both diagonals.
-     * The main diagonal runs from upper-left to lower-right, and the anti-diagonal
-     * runs from upper-right to lower-left. If diagonals intersect (odd dimension),
-     * the main diagonal value takes precedence even when it is {@code null}. At least
-     * one diagonal must be non-{@code null}. Two non-empty diagonals must have the same
-     * length. If only one is non-empty, it alone supplies the values.
+     * Creates a square matrix by copying each diagonal from top to bottom. The main diagonal
+     * starts at the upper left and the anti-diagonal starts at the upper right. All other cells
+     * contain {@code null}.
+     *
+     * <p>At least one array must be non-{@code null}. A {@code null} or empty array leaves
+     * that diagonal unspecified. If both arrays contain elements, they must have equal length
+     * and the main diagonal takes precedence at the center of an odd-sized matrix, even
+     * when its center value is {@code null}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -906,13 +900,17 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Creates a square matrix with values on one or both diagonals and exact, uniform runtime
-     * element storage. The main diagonal runs from upper-left to lower-right, and the anti-diagonal
-     * runs from upper-right to lower-left. All off-diagonal cells are {@code null}. If the diagonals
-     * intersect (odd dimension), the main-diagonal value takes precedence even when it is
-     * {@code null}. At least one diagonal must be non-{@code null}. Two non-empty diagonals
-     * must have the same length. If only one is non-empty, it alone supplies the values.
-     * If neither contains any entries, the result is a typed {@code 0 x 0} matrix.
+     * Creates a square matrix by copying each diagonal from top to bottom. The main diagonal
+     * starts at the upper left and the anti-diagonal starts at the upper right. All other cells
+     * contain {@code null}.
+     *
+     * <p>At least one array must be non-{@code null}. A {@code null} or empty array leaves
+     * that diagonal unspecified. If both arrays contain elements, they must have equal length
+     * and the main diagonal takes precedence at the center of an odd-sized matrix, even
+     * when its center value is {@code null}.</p>
+     *
+     * <p>All rows have the specified runtime element type after normalization. If neither
+     * array contains elements, the result is a typed {@code 0 x 0} matrix.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1022,8 +1020,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns the element at the specified row and column indices.
-     * Row and column indices are 0-based.
+     * Returns the element at {@code (rowIndex, columnIndex)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1038,10 +1035,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      *
      * @param rowIndex the row index (0-based)
      * @param columnIndex the column index (0-based)
-     * @return the element at position ({@code rowIndex}, {@code columnIndex}); may be {@code null}
-     *         since {@code null} elements are permitted
-     * @throws ArrayIndexOutOfBoundsException if {@code rowIndex < 0 || rowIndex >= rowCount}, or {@code columnIndex < 0 || columnIndex >=
-     *         columnCount}
+     * @return the element at {@code (rowIndex, columnIndex)}, which may be {@code null}
+     * @throws ArrayIndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #get(Point)
      */
     @MayReturnNull
     public T get(final int rowIndex, final int columnIndex) throws ArrayIndexOutOfBoundsException {
@@ -1050,7 +1047,6 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
 
     /**
      * Returns the element at the specified point.
-     * This is a convenience method that accepts a Point object instead of separate row and column indices.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1061,12 +1057,11 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.get(Point.of(5, 0));   // throws ArrayIndexOutOfBoundsException
      * }</pre>
      *
-     * @param point the point containing row and column indices (must not be {@code null})
-     * @return the element at the specified point; may be {@code null} since {@code null} elements
-     *         are permitted
+     * @param point the zero-based row and column indexes
+     * @return the element at the specified point, which may be {@code null}
      * @throws IllegalArgumentException if {@code point} is {@code null}
-     * @throws ArrayIndexOutOfBoundsException if the point's row index is outside {@code [0, rowCount)} or its column index is outside {@code [0,
-     *         columnCount)}
+     * @throws ArrayIndexOutOfBoundsException if {@code point.rowIndex()} is outside {@code [0, rowCount)}
+     *         or {@code point.columnIndex()} is outside {@code [0, columnCount)}
      * @see #get(int, int)
      */
     @MayReturnNull
@@ -1077,8 +1072,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Sets the element at the specified row and column indices.
-     * Row and column indices are 0-based.
+     * Sets the element at {@code (rowIndex, columnIndex)} to {@code value}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1092,18 +1086,18 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      *
      * @param rowIndex the row index (0-based)
      * @param columnIndex the column index (0-based)
-     * @param value the value to set; may be {@code null}
-     * @throws ArrayIndexOutOfBoundsException if {@code rowIndex < 0 || rowIndex >= rowCount}, or {@code columnIndex < 0 || columnIndex >=
-     *         columnCount}
-     * @throws ArrayStoreException if {@code value} is non-{@code null} and not assignable to the row's runtime storage component type
+     * @param value the value to store, which may be {@code null}
+     * @throws ArrayIndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @throws ArrayStoreException if {@code value} is incompatible with the row's runtime component type
+     * @see #set(Point, Object)
      */
     public void set(final int rowIndex, final int columnIndex, final T value) throws ArrayIndexOutOfBoundsException, ArrayStoreException {
         a[rowIndex][columnIndex] = value;
     }
 
     /**
-     * Sets the element at the specified point.
-     * This is a convenience method that takes a Point object instead of separate indices.
+     * Sets the element at the specified point to {@code value}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1114,12 +1108,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.set(Point.of(5, 0), "x");   // throws ArrayIndexOutOfBoundsException
      * }</pre>
      *
-     * @param point the point containing row and column indices (must not be {@code null})
-     * @param value the value to set; may be {@code null}
+     * @param point the zero-based row and column indexes
+     * @param value the value to store, which may be {@code null}
      * @throws IllegalArgumentException if {@code point} is {@code null}
-     * @throws ArrayIndexOutOfBoundsException if the point's row index is outside {@code [0, rowCount)} or its column index is outside {@code [0,
-     *         columnCount)}
-     * @throws ArrayStoreException if {@code value} is non-{@code null} and not assignable to the row's runtime storage component type
+     * @throws ArrayIndexOutOfBoundsException if {@code point.rowIndex()} is outside {@code [0, rowCount)}
+     *         or {@code point.columnIndex()} is outside {@code [0, columnCount)}
+     * @throws ArrayStoreException if {@code value} is incompatible with the row's runtime component type
      * @see #set(int, int, Object)
      */
     public void set(final Point point, final T value) throws IllegalArgumentException, ArrayIndexOutOfBoundsException, ArrayStoreException {
@@ -1129,8 +1123,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns the element directly above the specified position, if it exists.
-     * This method provides safe access without throwing an exception when at the top edge of the matrix.
+     * Returns the element directly above the specified cell, if present.
+     * The specified cell must be within the matrix.
+     * A neighbor whose value is {@code null} produces a present {@link Nullable} containing {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1141,13 +1136,13 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.valueAbove(5, 0);              // throws IndexOutOfBoundsException (row out of range)
      * }</pre>
      *
-     * @param rowIndex the row index of the reference cell (0-based)
-     * @param columnIndex the column index of the reference cell (0-based)
-     * @return a {@link Nullable} containing the element at position {@code (rowIndex - 1, columnIndex)},
-     *         or {@link Nullable#empty()} if {@code rowIndex == 0}. Note that a non-empty {@code Nullable}
-     *         may itself contain {@code null} since {@code null} elements are permitted in the matrix.
-     * @throws IndexOutOfBoundsException if {@code rowIndex < 0 || rowIndex >= rowCount}, or {@code columnIndex < 0 || columnIndex >=
-     *         columnCount}
+     * @param rowIndex the row index (0-based)
+     * @param columnIndex the column index (0-based)
+     * @return a {@link Nullable} containing the value at {@code (rowIndex - 1, columnIndex)},
+     *         or an empty result if the specified cell is on the top edge
+     * @throws IndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #adjacent4Points(int, int)
      */
     public Nullable<T> valueAbove(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowColumnIndex(rowIndex, columnIndex);
@@ -1156,8 +1151,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns the element directly below the specified position, if it exists.
-     * This method provides safe access without throwing an exception when at the bottom edge of the matrix.
+     * Returns the element directly below the specified cell, if present.
+     * The specified cell must be within the matrix.
+     * A neighbor whose value is {@code null} produces a present {@link Nullable} containing {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1168,14 +1164,13 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.valueBelow(0, 5);              // throws IndexOutOfBoundsException (column out of range)
      * }</pre>
      *
-     * @param rowIndex the row index of the reference cell (0-based)
-     * @param columnIndex the column index of the reference cell (0-based)
-     * @return a {@link Nullable} containing the element at position {@code (rowIndex + 1, columnIndex)},
-     *         or {@link Nullable#empty()} if {@code rowIndex == rowCount - 1}. Note that a non-empty
-     *         {@code Nullable} may itself contain {@code null} since {@code null} elements are permitted
-     *         in the matrix.
-     * @throws IndexOutOfBoundsException if {@code rowIndex < 0 || rowIndex >= rowCount}, or {@code columnIndex < 0 || columnIndex >=
-     *         columnCount}
+     * @param rowIndex the row index (0-based)
+     * @param columnIndex the column index (0-based)
+     * @return a {@link Nullable} containing the value at {@code (rowIndex + 1, columnIndex)},
+     *         or an empty result if the specified cell is on the bottom edge
+     * @throws IndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #adjacent4Points(int, int)
      */
     public Nullable<T> valueBelow(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowColumnIndex(rowIndex, columnIndex);
@@ -1184,8 +1179,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns the element directly to the left of the specified position, if it exists.
-     * This method provides safe access without throwing an exception when at the leftmost edge of the matrix.
+     * Returns the element directly to the left of the specified cell, if present.
+     * The specified cell must be within the matrix.
+     * A neighbor whose value is {@code null} produces a present {@link Nullable} containing {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1196,14 +1192,13 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.valueLeft(5, 0);              // throws IndexOutOfBoundsException (row out of range)
      * }</pre>
      *
-     * @param rowIndex the row index of the reference cell (0-based)
-     * @param columnIndex the column index of the reference cell (0-based)
-     * @return a {@link Nullable} containing the element at position {@code (rowIndex, columnIndex - 1)},
-     *         or {@link Nullable#empty()} if {@code columnIndex == 0}. Note that a non-empty
-     *         {@code Nullable} may itself contain {@code null} since {@code null} elements are permitted
-     *         in the matrix.
-     * @throws IndexOutOfBoundsException if {@code rowIndex < 0 || rowIndex >= rowCount}, or {@code columnIndex < 0 || columnIndex >=
-     *         columnCount}
+     * @param rowIndex the row index (0-based)
+     * @param columnIndex the column index (0-based)
+     * @return a {@link Nullable} containing the value at {@code (rowIndex, columnIndex - 1)},
+     *         or an empty result if the specified cell is on the left edge
+     * @throws IndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #adjacent4Points(int, int)
      */
     public Nullable<T> valueLeft(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowColumnIndex(rowIndex, columnIndex);
@@ -1212,8 +1207,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns the element directly to the right of the specified position, if it exists.
-     * This method provides safe access without throwing an exception when at the rightmost edge of the matrix.
+     * Returns the element directly to the right of the specified cell, if present.
+     * The specified cell must be within the matrix.
+     * A neighbor whose value is {@code null} produces a present {@link Nullable} containing {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1224,14 +1220,13 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.valueRight(0, 5);              // throws IndexOutOfBoundsException (column out of range)
      * }</pre>
      *
-     * @param rowIndex the row index of the reference cell (0-based)
-     * @param columnIndex the column index of the reference cell (0-based)
-     * @return a {@link Nullable} containing the element at position {@code (rowIndex, columnIndex + 1)},
-     *         or {@link Nullable#empty()} if {@code columnIndex == columnCount - 1}. Note that a non-empty
-     *         {@code Nullable} may itself contain {@code null} since {@code null} elements are permitted
-     *         in the matrix.
-     * @throws IndexOutOfBoundsException if {@code rowIndex < 0 || rowIndex >= rowCount}, or {@code columnIndex < 0 || columnIndex >=
-     *         columnCount}
+     * @param rowIndex the row index (0-based)
+     * @param columnIndex the column index (0-based)
+     * @return a {@link Nullable} containing the value at {@code (rowIndex, columnIndex + 1)},
+     *         or an empty result if the specified cell is on the right edge
+     * @throws IndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #adjacent4Points(int, int)
      */
     public Nullable<T> valueRight(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowColumnIndex(rowIndex, columnIndex);
@@ -1240,19 +1235,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns the specified row as an array.
+     * Returns the live array backing the specified row.
+     * Changes to the array are visible through the matrix and vice versa. After
+     * {@link #flipVerticallyInPlace()}, the array backs the row at the reflected index.
+     * Use {@link #rowCopy(int)} for an independent array.
      *
-     * <p><b>&#9888;&#65039; Live view:</b> The returned array is the live internal row, so subsequent modifications
-     * are mirrored in the matrix. If you need an independent copy, use {@link #rowCopy(int)}
-     * or call {@code .clone()} on the returned array.</p>
-     *
-     * <p><b>&#9888;&#65039; Runtime component type:</b> the returned array is the row exactly as it is
-     * stored internally, with no conversion performed. For matrices created through explicit-type
-     * constructors or factories such as {@link #ofDiagonals(Class, Object[], Object[])}, every row has
-     * the normalized runtime component type {@link #elementType()}. For example, {@code String.class}
-     * gives a {@code String[]} row. For matrices created through legacy wrapping overloads, an individual backing
-     * row may have an even narrower runtime component type than {@link #elementType()}, so writing an
-     * otherwise valid {@code T} into it can throw {@link ArrayStoreException}.</p>
+     * <p>The array retains its runtime component type. For explicitly typed storage, this is
+     * {@link #elementType()}. A row wrapped without a type token can have a narrower component
+     * type, so storing a value of type {@code T} can throw {@link ArrayStoreException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1270,10 +1260,11 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.rowView(-1);        // throws IndexOutOfBoundsException (negative index)
      * }</pre>
      *
-     * @param rowIndex the index of the row to retrieve (0-based)
-     * @return the live internal row array
-     * @throws IndexOutOfBoundsException if {@code rowIndex} is negative or greater than or equal to {@code rowCount}
+     * @param rowIndex the row index (0-based)
+     * @return the live row array of length {@code columnCount}
+     * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount}
      * @see #rowCopy(int)
+     * @see #unsafeBackingArray()
      */
     @Override
     public T[] rowView(final int rowIndex) throws IndexOutOfBoundsException {
@@ -1283,11 +1274,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns a defensive (shallow) copy of the specified row.
-     * The returned array is a new array with runtime component type {@link #elementType()}, so
-     * replacing its slots does not affect this matrix; however, the element references themselves
-     * are shared with the matrix. Contrast with {@link #rowView(int)}, which returns the live
-     * internal row array.
+     * Returns a copy of the specified row in left-to-right order.
+     * Replacing an entry in the returned array leaves the matrix unchanged.
+     * The array has component type {@link #elementType()} and shares the referenced objects.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1300,9 +1289,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.rowCopy(-1);   // throws IndexOutOfBoundsException (negative index)
      * }</pre>
      *
-     * @param rowIndex the index of the row to retrieve (0-based)
-     * @return a new array containing the values from the specified row
-     * @throws IndexOutOfBoundsException if {@code rowIndex} is negative or greater than or equal to {@code rowCount}
+     * @param rowIndex the row index (0-based)
+     * @return a new array of length {@code columnCount}, empty when there are no columns
+     * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount}
      * @see #rowView(int)
      * @see #columnCopy(int)
      */
@@ -1314,12 +1303,13 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns a defensive (shallow) copy of the specified column as a new array.
+     * Returns a copy of the specified column in top-to-bottom order.
+     * Replacing an entry in the returned array leaves the matrix unchanged.
+     * The array has component type {@link #elementType()} and shares the referenced objects.
      *
-     * <p>Unlike {@link #rowView(int)}, this method always returns a new array because columns are not
-     * stored contiguously. Replacing slots in the returned array does not affect this matrix;
-     * however, the element references themselves are shared with the matrix (same shallow-copy
-     * semantics as {@link #rowCopy(int)}).</p>
+     * <p>Each row has its own array, so a column spans multiple arrays. To traverse a single
+     * column without copying it, use
+     * {@link #columnMajorStream(int, int) columnMajorStream(columnIndex, columnIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1332,9 +1322,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.columnCopy(-1);   // throws IndexOutOfBoundsException (negative index)
      * }</pre>
      *
-     * @param columnIndex the index of the column to retrieve (0-based)
-     * @return a new array containing the values from the specified column, including a fresh empty array when there are no rows
-     * @throws IndexOutOfBoundsException if {@code columnIndex} is negative or greater than or equal to {@code columnCount}
+     * @param columnIndex the column index (0-based)
+     * @return a new array of length {@code rowCount}, empty when there are no rows
+     * @throws IndexOutOfBoundsException if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
      * @see #rowCopy(int)
      * @see #rowView(int)
      */
@@ -1352,10 +1342,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Copies the references in {@code row} into the existing backing row. Its length
-     * must match the number of columns. The destination keeps its identity, so a
-     * previously obtained {@link #rowView(int)} still observes subsequent writes.
-     * Passing the destination itself has no effect.
+     * Copies the values of {@code row} into the specified row.
+     * The existing backing array stays in place, so a previously obtained {@link #rowView(int)}
+     * reflects the new values.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1369,12 +1358,13 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.setRow(5, new String[] {"X", "Y"});    // throws IndexOutOfBoundsException (row index out of bounds)
      * }</pre>
      *
-     * @param rowIndex the row index to replace (0-based)
-     * @param row the new row data (must have exactly {@code columnCount} elements)
-     * @throws IndexOutOfBoundsException if {@code rowIndex} is negative or greater than or equal to {@code rowCount}
-     * @throws IllegalArgumentException if {@code row} is {@code null} or if {@code row.length} does not equal {@code columnCount}
-     * @throws ArrayStoreException if any element of {@code row} is not assignable to the row's runtime storage component type. If this is
-     *         thrown, the matrix may be left partially modified: writes performed before the offending element are not rolled back.
+     * @param rowIndex the row index (0-based)
+     * @param row the values to copy, in an array of length {@code columnCount}
+     * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount}
+     * @throws IllegalArgumentException if {@code row} is {@code null} or {@code row.length != columnCount}
+     * @throws ArrayStoreException if a value is incompatible with the destination row's runtime component type.
+     *         Earlier writes remain in effect.
+     * @see #rowCopy(int)
      */
     public void setRow(final int rowIndex, final T[] row) throws IndexOutOfBoundsException, IllegalArgumentException, ArrayStoreException {
         checkRowIndex(rowIndex);
@@ -1389,14 +1379,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Replaces an entire column with values from the given array.
-     * The array must have the same length as the number of rows in this matrix.
-     * Each element is copied to the corresponding row in the specified column.
-     *
-     * <p>This method modifies the matrix in-place.</p>
-     *
-     * <p>The supplied array may be one of this matrix's live backing rows (for example a value returned
-     * by {@link #rowView(int)}); the values read are still the ones in place when this method was called.</p>
+     * Copies {@code column} into the specified column from top to bottom.
+     * If {@code column} is a {@link #rowView(int)} of this matrix, the operation uses the
+     * original values even when a write changes an entry that will be read later.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1410,12 +1395,13 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.setColumn(5, new String[] {"X", "Y"});    // throws IndexOutOfBoundsException (column index out of bounds)
      * }</pre>
      *
-     * @param columnIndex the column index to replace (0-based)
-     * @param column the new column data (must have exactly {@code rowCount} elements)
-     * @throws IndexOutOfBoundsException if {@code columnIndex} is negative or greater than or equal to {@code columnCount}
-     * @throws IllegalArgumentException if {@code column} is {@code null} or if {@code column.length} does not equal {@code rowCount}
-     * @throws ArrayStoreException if any element of {@code column} is not assignable to the corresponding row's runtime storage component type.
-     *         If this is thrown, the matrix may be left partially modified: writes performed before the offending element are not rolled back.
+     * @param columnIndex the column index (0-based)
+     * @param column the values to copy, in an array of length {@code rowCount}
+     * @throws IndexOutOfBoundsException if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
+     * @throws IllegalArgumentException if {@code column} is {@code null} or {@code column.length != rowCount}
+     * @throws ArrayStoreException if a value is incompatible with the destination row's runtime component type.
+     *         Earlier writes remain in effect.
+     * @see #columnCopy(int)
      */
     public void setColumn(final int columnIndex, final T[] column) throws IndexOutOfBoundsException, IllegalArgumentException, ArrayStoreException {
         checkColumnIndex(columnIndex);
@@ -1442,9 +1428,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Updates all elements in the specified row sequentially from left to right by applying the given operator.
-     * The operator is applied to each element in the row, and the result
-     * replaces the original value. The matrix is modified in-place.
+     * Updates the specified row in place by applying {@code operator} to each element.
+     * The operator runs sequentially from left to right. If an update fails, earlier
+     * updates remain in effect.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1460,15 +1446,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.updateRow(0, (Throwables.UnaryOperator<String, RuntimeException>) null);   // throws IllegalArgumentException (null operator)
      * }</pre>
      *
-     * @param <E> the type of exception that might be thrown by the operator
-     * @param rowIndex the row index to update (0-based)
-     * @param operator the operator to apply to each element (must not be {@code null})
-     * @throws IndexOutOfBoundsException if {@code rowIndex} is negative or greater than or equal to {@code rowCount}
+     * @param <E> the type of exception the operator may throw
+     * @param rowIndex the row index (0-based)
+     * @param operator the function that maps each current value to its replacement
+     * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount}
      * @throws IllegalArgumentException if {@code operator} is {@code null}
-     * @throws E if {@code operator} throws while processing an element of the specified row. If this is thrown, the matrix may be left partially
-     *         modified: writes performed before the failing element are not rolled back.
-     * @throws ArrayStoreException if the operator returns a value that is not assignable to the row's runtime storage component type. If this is
-     *         thrown, the matrix may be left partially modified: writes performed before the offending element are not rolled back.
+     * @throws E if {@code operator} throws while updating the row
+     * @throws ArrayStoreException if a value is incompatible with the destination row's runtime component type.
+     *         Earlier writes remain in effect.
      */
     public <E extends Exception> void updateRow(final int rowIndex, final Throwables.UnaryOperator<T, E> operator)
             throws IndexOutOfBoundsException, IllegalArgumentException, E, ArrayStoreException {
@@ -1483,9 +1468,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Updates all elements in the specified column sequentially from top to bottom by applying the given operator.
-     * The operator is applied to each element in the column, and the result
-     * replaces the original value. The matrix is modified in-place.
+     * Updates the specified column in place by applying {@code operator} to each element.
+     * The operator runs sequentially from top to bottom. If an update fails, earlier
+     * updates remain in effect.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1501,16 +1486,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.updateColumn(0, (Throwables.UnaryOperator<String, RuntimeException>) null); // throws IllegalArgumentException (null operator)
      * }</pre>
      *
-     * @param <E> the type of exception that might be thrown by the operator
-     * @param columnIndex the column index to update (0-based)
-     * @param operator the operator to apply to each element (must not be {@code null})
-     * @throws IndexOutOfBoundsException if {@code columnIndex} is negative or greater than or equal to {@code columnCount}
+     * @param <E> the type of exception the operator may throw
+     * @param columnIndex the column index (0-based)
+     * @param operator the function that maps each current value to its replacement
+     * @throws IndexOutOfBoundsException if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
      * @throws IllegalArgumentException if {@code operator} is {@code null}
-     * @throws E if {@code operator} throws while processing an element of the specified column. If this is thrown, the matrix may be left partially
-     *         modified: writes performed before the failing element are not rolled back.
-     * @throws ArrayStoreException if the operator returns a value that is not assignable to the corresponding row's runtime storage component
-     *         type. If this is thrown, the matrix may be left partially modified: writes performed before the offending element are not rolled
-     *         back.
+     * @throws E if {@code operator} throws while updating the column
+     * @throws ArrayStoreException if a value is incompatible with the destination row's runtime component type.
+     *         Earlier writes remain in effect.
      */
     public <E extends Exception> void updateColumn(final int columnIndex, final Throwables.UnaryOperator<T, E> operator)
             throws IndexOutOfBoundsException, IllegalArgumentException, E, ArrayStoreException {
@@ -1523,10 +1506,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns a defensive (shallow) copy of the main diagonal elements (upper-left to lower-right).
-     * A rectangular matrix contributes {@code min(rowCount, columnCount)} elements.
-     * The returned array is new, so replacing its slots does not affect this matrix; element
-     * references themselves are shared with the matrix.
+     * Returns a copy of the main diagonal in top-to-bottom order.
+     * The diagonal starts at the upper-left corner and follows {@code (i, i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
+     * The array has component type {@link #elementType()} and shares the referenced objects.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1540,7 +1523,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * rectangular.mainDiagonalCopy();   // returns [1, 5]
      * }</pre>
      *
-     * @return a new array containing the diagonal elements from top-left to bottom-right, including a fresh empty array when either dimension is zero
+     * @return a new array of length {@code min(rowCount, columnCount)}, empty if either dimension is zero
+     * @see #mainDiagonalStream()
+     * @see #mainDiagonalPoints()
      */
     @Override
     public T[] mainDiagonalCopy() {
@@ -1555,13 +1540,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Sets the elements on the main diagonal (upper-left to lower-right). The diagonal array must
-     * have exactly {@code min(rowCount, columnCount)} elements.
-     *
-     * <p>This method sets the main diagonal elements at positions (0,0), (1,1), (2,2), etc.</p>
-     *
-     * <p>The supplied array may be one of this matrix's live backing rows (for example a value returned
-     * by {@link #rowView(int)}); the values read are still the ones in place when this method was called.</p>
+     * Copies {@code mainDiagonal} onto the main diagonal from top to bottom.
+     * Entry {@code i} supplies the value at {@code (i, i)}.
+     * If the input is a {@link #rowView(int)} of this matrix, the operation uses the
+     * original values of that row.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1575,11 +1557,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * m.setMainDiagonal(new Integer[] {1, 2});            // throws IllegalArgumentException (wrong length)
      * }</pre>
      *
-     * @param mainDiagonal the new values; length must equal {@code min(rowCount, columnCount)}
-     * @throws IllegalArgumentException if {@code mainDiagonal} is {@code null} or its length differs from {@code Math.min(rowCount,
-     *         columnCount)}
-     * @throws ArrayStoreException if any element is not assignable to the row's runtime storage component type. If this is thrown, the matrix
-     *         may be left partially modified: writes performed before the offending element are not rolled back.
+     * @param mainDiagonal the values to copy, in an array of length {@code min(rowCount, columnCount)}
+     * @throws IllegalArgumentException if {@code mainDiagonal} is {@code null} or its length differs from
+     *         {@code min(rowCount, columnCount)}
+     * @throws ArrayStoreException if a value is incompatible with the destination row's
+     *         runtime component type. Earlier writes remain in effect.
+     * @see #mainDiagonalCopy()
      */
     @Override
     public void setMainDiagonal(final T[] mainDiagonal) throws IllegalArgumentException, ArrayStoreException {
@@ -1593,10 +1576,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Updates the {@code min(rowCount, columnCount)} main-diagonal elements sequentially from upper-left
-     * to lower-right by applying the given operator.
-     * Each diagonal element is replaced by the result of the operator.
-     * The matrix is modified in-place.
+     * Updates the main diagonal in place by applying {@code operator} from top to bottom.
+     * The diagonal starts at the upper-left corner and follows {@code (i, i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
+     * The operator runs sequentially. If an update fails, earlier updates remain in effect.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1612,14 +1595,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.updateMainDiagonal((Throwables.UnaryOperator<Integer, RuntimeException>) null); // throws IllegalArgumentException (null operator)
      * }</pre>
      *
-     * @param <E> the type of exception that might be thrown by the operator
-     * @param operator the operator to apply to each diagonal element (must not be {@code null})
+     * @param <E> the type of exception the operator may throw
+     * @param operator the function that maps each current value to its replacement
      * @throws IllegalArgumentException if {@code operator} is {@code null}
-     * @throws E if {@code operator} throws while processing a main-diagonal element. If this is thrown, the matrix may be left partially modified:
-     *         writes performed before the failing element are not rolled back.
-     * @throws ArrayStoreException if the operator returns a value that is not assignable to the corresponding row's runtime storage component
-     *         type. If this is thrown, the matrix may be left partially modified: writes performed before the offending element are not rolled
-     *         back.
+     * @throws E if {@code operator} throws while updating the main diagonal
+     * @throws ArrayStoreException if a result is incompatible with the destination row's runtime component type
+     * @see #mainDiagonalCopy()
      */
     public <E extends Exception> void updateMainDiagonal(final Throwables.UnaryOperator<T, E> operator)
             throws IllegalArgumentException, E, ArrayStoreException {
@@ -1634,12 +1615,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns a defensive (shallow) copy of the anti-diagonal elements (upper-right to lower-left).
-     * A rectangular matrix contributes {@code min(rowCount, columnCount)} elements.
-     * The first element is from the top-right corner; subsequent elements move one row down and
-     * one column left until either edge is reached.
-     * The returned array is new, so replacing its slots does not affect this matrix; element
-     * references themselves are shared with the matrix.
+     * Returns a copy of the anti-diagonal in top-to-bottom order.
+     * The diagonal starts at the upper-right corner and follows {@code (i, columnCount - 1 - i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
+     * The array has component type {@link #elementType()} and shares the referenced objects.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1653,7 +1632,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * rectangular.antiDiagonalCopy();   // returns [3, 5]
      * }</pre>
      *
-     * @return a new array containing the anti-diagonal elements from top-right to bottom-left, including a fresh empty array when either dimension is zero
+     * @return a new array of length {@code min(rowCount, columnCount)}, empty if either dimension is zero
+     * @see #antiDiagonalStream()
+     * @see #antiDiagonalPoints()
      */
     @Override
     public T[] antiDiagonalCopy() {
@@ -1668,15 +1649,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Sets the elements on the anti-diagonal (upper-right to lower-left). The diagonal array must
-     * have exactly {@code min(rowCount, columnCount)} elements.
-     *
-     * <p>This method sets the anti-diagonal (secondary diagonal) elements from
-     * the top-right corner down and left, at positions {@code (0, columnCount - 1)},
-     * {@code (1, columnCount - 2)}, and so on until either edge is reached.</p>
-     *
-     * <p>The supplied array may be one of this matrix's live backing rows (for example a value returned
-     * by {@link #rowView(int)}); the values read are still the ones in place when this method was called.</p>
+     * Copies {@code antiDiagonal} onto the anti-diagonal from top to bottom.
+     * Entry {@code i} supplies the value at {@code (i, columnCount - 1 - i)}.
+     * If the input is a {@link #rowView(int)} of this matrix, the operation uses the
+     * original values of that row.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1691,11 +1667,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * m.setAntiDiagonal(new Integer[] {1, 2});            // throws IllegalArgumentException (wrong length)
      * }</pre>
      *
-     * @param antiDiagonal the new values; length must equal {@code min(rowCount, columnCount)}
-     * @throws IllegalArgumentException if {@code antiDiagonal} is {@code null} or its length differs from {@code Math.min(rowCount,
-     *         columnCount)}
-     * @throws ArrayStoreException if any element is not assignable to the row's runtime storage component type. If this is thrown, the matrix
-     *         may be left partially modified: writes performed before the offending element are not rolled back.
+     * @param antiDiagonal the values to copy, in an array of length {@code min(rowCount, columnCount)}
+     * @throws IllegalArgumentException if {@code antiDiagonal} is {@code null} or its length differs from
+     *         {@code min(rowCount, columnCount)}
+     * @throws ArrayStoreException if a value is incompatible with the destination row's
+     *         runtime component type. Earlier writes remain in effect.
+     * @see #antiDiagonalCopy()
      */
     @Override
     public void setAntiDiagonal(final T[] antiDiagonal) throws IllegalArgumentException, ArrayStoreException {
@@ -1726,10 +1703,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Updates the {@code min(rowCount, columnCount)} anti-diagonal elements sequentially from upper-right
-     * to lower-left by applying the given operator.
-     * Each anti-diagonal element is replaced by the result of the operator.
-     * The matrix is modified in-place.
+     * Updates the anti-diagonal in place by applying {@code operator} from top to bottom.
+     * The diagonal starts at the upper-right corner and follows {@code (i, columnCount - 1 - i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
+     * The operator runs sequentially. If an update fails, earlier updates remain in effect.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1746,14 +1723,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.updateAntiDiagonal((Throwables.UnaryOperator<Integer, RuntimeException>) null); // throws IllegalArgumentException (null operator)
      * }</pre>
      *
-     * @param <E> the type of exception that might be thrown by the operator
-     * @param operator the operator to apply to each anti-diagonal element (must not be {@code null})
+     * @param <E> the type of exception the operator may throw
+     * @param operator the function that maps each current value to its replacement
      * @throws IllegalArgumentException if {@code operator} is {@code null}
-     * @throws E if {@code operator} throws while processing an anti-diagonal element. If this is thrown, the matrix may be left partially modified:
-     *         writes performed before the failing element are not rolled back.
-     * @throws ArrayStoreException if the operator returns a value that is not assignable to the corresponding row's runtime storage component
-     *         type. If this is thrown, the matrix may be left partially modified: writes performed before the offending element are not rolled
-     *         back.
+     * @throws E if {@code operator} throws while updating the anti-diagonal
+     * @throws ArrayStoreException if a result is incompatible with the destination row's runtime component type
+     * @see #antiDiagonalCopy()
      */
     public <E extends Exception> void updateAntiDiagonal(final Throwables.UnaryOperator<T, E> operator)
             throws IllegalArgumentException, E, ArrayStoreException {
@@ -1768,15 +1743,13 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Updates all elements in the matrix by applying the given operator.
-     * Each element is replaced by the result of applying the operator.
-     * The matrix is modified in-place.
+     * Updates every cell in place by applying {@code operator} to the current cell value, which may be {@code null}.
      *
-     * <p>The operation may be performed in parallel for large matrices. If parallelized, the supplied
-     * function must be thread-safe. When this operation is not parallelized, elements are processed in
-     * row-major order; when it is parallelized, the encounter order is unspecified. On successful completion,
-     * every logical cell is visited exactly once. If the operator throws, some cells may not be visited and
-     * earlier writes are not rolled back.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code operator} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.
+     * Completed updates remain in effect.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1793,13 +1766,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * numMatrix.updateAll((Throwables.UnaryOperator<Integer, RuntimeException>) null);   // throws IllegalArgumentException
      * }</pre>
      *
-     * @param <E> the type of exception that might be thrown by the operator
-     * @param operator the operator to apply to each element (must not be {@code null})
+     * @param <E> the type of exception the operator may throw
+     * @param operator the function that supplies the replacement for each cell
      * @throws IllegalArgumentException if {@code operator} is {@code null}
-     * @throws E if {@code operator} throws while processing a visited cell
-     * @throws ArrayStoreException if the operator returns a value that is not assignable to the corresponding row's runtime storage component
-     *         type. If this is thrown, the matrix may be left partially modified: writes performed before the offending element are not rolled
-     *         back, and when the operation is parallelized it is unspecified which elements were written.
+     * @throws E if {@code operator} throws while computing a replacement
+     * @throws ArrayStoreException if a replacement is incompatible with the destination row's runtime component type
+     * @see #map(Throwables.UnaryOperator)
      */
     public <E extends Exception> void updateAll(final Throwables.UnaryOperator<T, E> operator) throws IllegalArgumentException, E, ArrayStoreException {
         N.checkArgNotNull(operator, cs.operator);
@@ -1830,15 +1802,13 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Updates all elements in the matrix based on their position.
-     * The mapper receives the row and column indices (both 0-based) and returns the new value.
-     * This is useful for position-dependent transformations. The matrix is modified in-place.
+     * Updates every cell in place by applying {@code mapper} to the zero-based row and column indexes.
      *
-     * <p>The operation may be performed in parallel for large matrices. If parallelized, the supplied
-     * function must be thread-safe. When this operation is not parallelized, elements are processed in
-     * row-major order; when it is parallelized, the encounter order is unspecified. On successful completion,
-     * every logical coordinate is visited exactly once. If the function throws, some coordinates may not be
-     * visited and earlier writes are not rolled back.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.
+     * Completed updates remain in effect.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1856,13 +1826,11 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * numMatrix.updateAll((Throwables.IntBiFunction<Integer, RuntimeException>) null);   // throws IllegalArgumentException
      * }</pre>
      *
-     * @param <E> the type of exception that might be thrown by the mapper
-     * @param mapper the function that takes row and column indices and returns the new value (must not be {@code null})
+     * @param <E> the type of exception the mapper may throw
+     * @param mapper the function that supplies the replacement for each cell
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
-     * @throws E if {@code mapper} throws while processing a visited cell
-     * @throws ArrayStoreException if the mapper returns a value that is not assignable to the corresponding row's runtime storage component
-     *         type. If this is thrown, the matrix may be left partially modified: writes performed before the offending element are not rolled
-     *         back, and when the operation is parallelized it is unspecified which elements were written.
+     * @throws E if {@code mapper} throws while computing a replacement
+     * @throws ArrayStoreException if a replacement is incompatible with the destination row's runtime component type
      */
     public <E extends Exception> void updateAll(final Throwables.IntBiFunction<? extends T, E> mapper) throws IllegalArgumentException, E, ArrayStoreException {
         N.checkArgNotNull(mapper, cs.mapper);
@@ -1895,15 +1863,15 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Replaces all elements that match the predicate with the new value.
-     * The predicate is tested against each element's value, not its position.
-     * The matrix is modified in-place.
+     * Replaces each matching cell in place with {@code newValue}.
+     * The predicate tests the current cell value, which may be {@code null}.
+     * Nonmatching cells are left unchanged.
      *
-     * <p>The operation may be performed in parallel for large matrices. If parallelized, the supplied
-     * function must be thread-safe. When this operation is not parallelized, elements are processed in
-     * row-major order; when it is parallelized, the encounter order is unspecified. On successful completion,
-     * the predicate is evaluated once per logical cell. If the predicate throws, some cells may not be tested
-     * and earlier replacements are not rolled back.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code predicate} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.
+     * Completed updates remain in effect.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1921,14 +1889,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * numMatrix.replaceIf((Throwables.Predicate<Integer, RuntimeException>) null, 0);   // throws IllegalArgumentException
      * }</pre>
      *
-     * @param <E> the type of exception that might be thrown by the predicate
-     * @param predicate the condition to test each element (must not be {@code null})
-     * @param newValue the value to use as replacement (may be {@code null})
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate the test that selects cells to replace
+     * @param newValue the replacement value, which may be {@code null}
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
-     * @throws E if {@code predicate} throws while processing a visited cell
-     * @throws ArrayStoreException if the predicate selects a cell and {@code newValue} is non-{@code null} and not assignable to that row's
-     *         runtime storage component type. If this is thrown, the matrix may be left partially modified: writes performed before the
-     *         offending element are not rolled back, and when the operation is parallelized it is unspecified which elements were written.
+     * @throws E if {@code predicate} throws while testing a cell
+     * @throws ArrayStoreException if a replacement is incompatible with the destination row's runtime component type
      */
     public <E extends Exception> void replaceIf(final Throwables.Predicate<? super T, E> predicate, final T newValue)
             throws IllegalArgumentException, E, ArrayStoreException {
@@ -1964,15 +1930,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Replaces elements based on their position using a predicate.
-     * The predicate receives row and column indices (both 0-based), not the element value.
-     * This is useful for position-based replacements. The matrix is modified in-place.
+     * Replaces each matching cell in place with {@code newValue}.
+     * The predicate tests the zero-based row and column indexes. Nonmatching cells are left unchanged.
      *
-     * <p>The operation may be performed in parallel for large matrices. If parallelized, the supplied
-     * function must be thread-safe. When this operation is not parallelized, elements are processed in
-     * row-major order; when it is parallelized, the encounter order is unspecified. On successful completion,
-     * every logical coordinate is tested exactly once. If the predicate throws, some coordinates may not be
-     * tested and earlier replacements are not rolled back.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code predicate} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.
+     * Completed updates remain in effect.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1987,14 +1952,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.replaceIf((Throwables.IntBiPredicate<RuntimeException>) null, 0);   // throws IllegalArgumentException
      * }</pre>
      *
-     * @param <E> the type of exception that might be thrown by the predicate
-     * @param predicate the condition based on position (must not be {@code null})
-     * @param newValue the value to use as replacement (may be {@code null})
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate the test that selects cells to replace
+     * @param newValue the replacement value, which may be {@code null}
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
-     * @throws E if {@code predicate} throws while processing a visited cell
-     * @throws ArrayStoreException if the predicate selects a cell and {@code newValue} is non-{@code null} and not assignable to that row's
-     *         runtime storage component type. If this is thrown, the matrix may be left partially modified: writes performed before the
-     *         offending element are not rolled back, and when the operation is parallelized it is unspecified which elements were written.
+     * @throws E if {@code predicate} throws while testing a cell
+     * @throws ArrayStoreException if a replacement is incompatible with the destination row's runtime component type
      */
     public <E extends Exception> void replaceIf(final Throwables.IntBiPredicate<E> predicate, final T newValue)
             throws IllegalArgumentException, E, ArrayStoreException {
@@ -2032,15 +1995,16 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Creates a new matrix by applying a transformation function to each element.
-     * The result matrix has the same element type as the original.
-     * This is a convenience method that uses the same element type for input and output.
-     * The operation may be performed in parallel for large matrices. If parallelized, the supplied function must be thread-safe.
-     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
+     * Returns a matrix obtained by applying {@code mapper} to each cell value.
+     * The result has the same shape as this matrix and independent rows.
+     * The result uses this matrix's runtime element type. To choose another type, use
+     * {@link #map(Throwables.Function, Class)}.
+     * A {@code null} result is stored as a {@code null} cell.
      *
-     * <p><b>&#9888;&#65039; Runtime element type:</b> because the result reuses this matrix's runtime element type, an {@link ArrayStoreException}
-     * is thrown if {@code mapper} returns a value that is not assignable to that type. Use
-     * {@link #map(Throwables.Function, Class)} with an explicit target type to map to a wider or different type.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2057,12 +2021,13 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * numMatrix.map((Throwables.UnaryOperator<Integer, RuntimeException>) null);   // throws IllegalArgumentException
      * }</pre>
      *
-     * @param <E> the type of exception that might be thrown
-     * @param mapper the transformation function (must not be {@code null})
-     * @return a new matrix with transformed elements
+     * @param <E> the type of exception the mapper may throw
+     * @param mapper the function to apply to each cell value, which may be {@code null}
+     * @return a matrix of the mapped values with the same shape as this matrix
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
-     * @throws E if {@code mapper} throws while processing a visited cell
-     * @throws ArrayStoreException if {@code mapper} returns a value that is not assignable to this matrix's runtime element type
+     * @throws E if {@code mapper} throws while mapping a cell
+     * @throws ArrayStoreException if a mapped value is incompatible with this matrix's runtime element type
+     * @see #updateAll(Throwables.UnaryOperator)
      */
     public <E extends Exception> Matrix<T> map(final Throwables.UnaryOperator<T, E> mapper) throws IllegalArgumentException, E, ArrayStoreException {
         N.checkArgNotNull(mapper, cs.mapper);
@@ -2071,11 +2036,15 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Creates a new matrix by applying a transformation function to each element.
-     * The result matrix can have a different element type than the original.
-     * The target element type must be explicitly specified.
-     * The operation may be performed in parallel for large matrices. If parallelized, the supplied function must be thread-safe.
-     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
+     * Returns a {@link Matrix} obtained by applying {@code mapper} to each cell value.
+     * The result has the same shape as this matrix and independent rows.
+     * The result retains the normalized {@code targetElementType} even when empty.
+     * A {@code null} result is stored as a {@code null} cell.
+     *
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2095,17 +2064,16 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * numMatrix.map(Object::toString, null);   // throws IllegalArgumentException (null target type)
      * }</pre>
      *
-     * @param <R> the type of elements in the result matrix
-     * @param <E> the type of exception that might be thrown
-     * @param mapper the transformation function (must not be {@code null})
-     * @param targetElementType the class of the result element type (must not be {@code null}); primitive scalar classes are normalized to their
-     *        wrapper classes
-     * @return a new matrix with transformed elements
-     * @throws IllegalArgumentException if {@code mapper} is {@code null}, if {@code targetElementType} is {@code null} or {@code void.class}, or
-     *         if adding two array dimensions to {@code targetElementType} would exceed the JVM limit of 255
-     * @throws E if {@code mapper} throws while processing a visited cell
-     * @throws ArrayStoreException if the {@code mapper} result for a visited cell is not assignable to {@code targetElementType} after primitive
-     *         scalar normalization
+     * @param <R> the element type of the result
+     * @param <E> the type of exception the mapper may throw
+     * @param mapper the function to apply to each cell value, which may be {@code null}
+     * @param targetElementType the runtime element type for the result, with primitive scalar types
+     *        normalized to their wrapper classes
+     * @return a matrix of the mapped values with the same shape as this matrix
+     * @throws IllegalArgumentException if {@code mapper} or {@code targetElementType} is {@code null},
+     *         or if {@code targetElementType} is {@code void.class} or an array type with at least 254 dimensions
+     * @throws E if {@code mapper} throws while mapping a cell
+     * @throws ArrayStoreException if a mapped value is incompatible with the normalized result element type
      */
     public <R, E extends Exception> Matrix<R> map(final Throwables.Function<? super T, ? extends R, E> mapper, final Class<R> targetElementType)
             throws IllegalArgumentException, E, ArrayStoreException {
@@ -2177,10 +2145,13 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Creates a {@link BooleanMatrix} by applying a boolean-valued function to each element.
-     * This is useful for creating masks or performing element-wise comparisons.
-     * The operation may be performed in parallel for large matrices. If parallelized, the supplied function must be thread-safe.
-     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
+     * Returns a {@link BooleanMatrix} obtained by applying {@code mapper} to each cell value.
+     * The result has the same shape as this matrix and independent rows.
+     *
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2197,12 +2168,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * numMatrix.mapToBoolean((Throwables.ToBooleanFunction<Integer, RuntimeException>) null);   // throws IllegalArgumentException (null mapper)
      * }</pre>
      *
-     * @param <E> the type of exception that might be thrown
-     * @param mapper the function that returns a boolean for each element (must not be {@code null})
-     * @return a new {@link BooleanMatrix} with the same dimensions as this matrix (for a {@code 0 x 0} matrix, the shared
-     *         {@link BooleanMatrix#empty()} instance)
+     * @param <E> the type of exception the mapper may throw
+     * @param mapper the function to apply to each cell value, which may be {@code null}
+     * @return a matrix of the mapped values with the same shape as this matrix,
+     *         or {@link BooleanMatrix#empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
-     * @throws E if {@code mapper} throws while processing a visited cell
+     * @throws E if {@code mapper} throws while mapping a cell
      */
     public <E extends Exception> BooleanMatrix mapToBoolean(final Throwables.ToBooleanFunction<? super T, E> mapper) throws IllegalArgumentException, E {
         N.checkArgNotNull(mapper, cs.mapper);
@@ -2253,10 +2224,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Creates a byte matrix by applying a byte-valued function to each element.
-     * Any narrowing conversion behavior depends on the mapper implementation.
-     * The operation may be performed in parallel for large matrices. If parallelized, the supplied function must be thread-safe.
-     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
+     * Returns a {@link ByteMatrix} obtained by applying {@code mapper} to each cell value.
+     * The result has the same shape as this matrix and independent rows.
+     * The mapper determines how to handle {@code null} cells and any loss of precision during conversion.
+     *
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2271,12 +2246,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.mapToByte((Throwables.ToByteFunction<Integer, RuntimeException>) null);   // throws IllegalArgumentException (null mapper)
      * }</pre>
      *
-     * @param <E> the type of exception that might be thrown
-     * @param mapper the function that returns a byte for each element (must not be {@code null})
-     * @return a new {@link ByteMatrix} with the same dimensions as this matrix (for a {@code 0 x 0} matrix, the shared
-     *         {@link ByteMatrix#empty()} instance)
+     * @param <E> the type of exception the mapper may throw
+     * @param mapper the function to apply to each cell value, which may be {@code null}
+     * @return a matrix of the mapped values with the same shape as this matrix,
+     *         or {@link ByteMatrix#empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
-     * @throws E if {@code mapper} throws while processing a visited cell
+     * @throws E if {@code mapper} throws while mapping a cell
      */
     public <E extends Exception> ByteMatrix mapToByte(final Throwables.ToByteFunction<? super T, E> mapper) throws IllegalArgumentException, E {
         N.checkArgNotNull(mapper, cs.mapper);
@@ -2327,10 +2302,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Creates a char matrix by applying a char-valued function to each element.
-     * This is useful for character-based transformations.
-     * The operation may be performed in parallel for large matrices. If parallelized, the supplied function must be thread-safe.
-     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
+     * Returns a {@link CharMatrix} obtained by applying {@code mapper} to each cell value.
+     * The result has the same shape as this matrix and independent rows.
+     * The mapper determines how to handle {@code null} cells and any loss of precision during conversion.
+     *
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2347,12 +2326,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * scores.mapToChar((Throwables.ToCharFunction<Integer, RuntimeException>) null);   // throws IllegalArgumentException (null mapper)
      * }</pre>
      *
-     * @param <E> the type of exception that might be thrown
-     * @param mapper the function that returns a char for each element (must not be {@code null})
-     * @return a new {@link CharMatrix} with the same dimensions as this matrix (for a {@code 0 x 0} matrix, the shared
-     *         {@link CharMatrix#empty()} instance)
+     * @param <E> the type of exception the mapper may throw
+     * @param mapper the function to apply to each cell value, which may be {@code null}
+     * @return a matrix of the mapped values with the same shape as this matrix,
+     *         or {@link CharMatrix#empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
-     * @throws E if {@code mapper} throws while processing a visited cell
+     * @throws E if {@code mapper} throws while mapping a cell
      */
     public <E extends Exception> CharMatrix mapToChar(final Throwables.ToCharFunction<? super T, E> mapper) throws IllegalArgumentException, E {
         N.checkArgNotNull(mapper, cs.mapper);
@@ -2403,10 +2382,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Creates a short matrix by applying a short-valued function to each element.
-     * Any narrowing conversion behavior depends on the mapper implementation.
-     * The operation may be performed in parallel for large matrices. If parallelized, the supplied function must be thread-safe.
-     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
+     * Returns a {@link ShortMatrix} obtained by applying {@code mapper} to each cell value.
+     * The result has the same shape as this matrix and independent rows.
+     * The mapper determines how to handle {@code null} cells and any loss of precision during conversion.
+     *
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2421,12 +2404,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.mapToShort((Throwables.ToShortFunction<Integer, RuntimeException>) null);   // throws IllegalArgumentException (null mapper)
      * }</pre>
      *
-     * @param <E> the type of exception that might be thrown
-     * @param mapper the function that returns a short for each element (must not be {@code null})
-     * @return a new {@link ShortMatrix} with the same dimensions as this matrix (for a {@code 0 x 0} matrix, the shared
-     *         {@link ShortMatrix#empty()} instance)
+     * @param <E> the type of exception the mapper may throw
+     * @param mapper the function to apply to each cell value, which may be {@code null}
+     * @return a matrix of the mapped values with the same shape as this matrix,
+     *         or {@link ShortMatrix#empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
-     * @throws E if {@code mapper} throws while processing a visited cell
+     * @throws E if {@code mapper} throws while mapping a cell
      */
     public <E extends Exception> ShortMatrix mapToShort(final Throwables.ToShortFunction<? super T, E> mapper) throws IllegalArgumentException, E {
         N.checkArgNotNull(mapper, cs.mapper);
@@ -2477,11 +2460,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Creates an int matrix by applying an int-valued function to each element.
-     * The mapper also receives {@code null} cells. For example, {@code s -> s == null ? 0 : s.length()}
-     * maps missing strings to zero.
-     * The operation may be performed in parallel for large matrices. If parallelized, the supplied function must be thread-safe.
-     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
+     * Returns an {@link IntMatrix} obtained by applying {@code mapper} to each cell value.
+     * The result has the same shape as this matrix and independent rows.
+     * The mapper determines how to handle {@code null} cells and any loss of precision during conversion.
+     *
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2497,12 +2483,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.mapToInt((Throwables.ToIntFunction<Integer, RuntimeException>) null);   // throws IllegalArgumentException (null mapper)
      * }</pre>
      *
-     * @param <E> the type of exception that might be thrown
-     * @param mapper the function that returns an int for each element (must not be {@code null})
-     * @return a new {@link IntMatrix} with the same dimensions as this matrix (for a {@code 0 x 0} matrix, the shared
-     *         {@link IntMatrix#empty()} instance)
+     * @param <E> the type of exception the mapper may throw
+     * @param mapper the function to apply to each cell value, which may be {@code null}
+     * @return a matrix of the mapped values with the same shape as this matrix,
+     *         or {@link IntMatrix#empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
-     * @throws E if {@code mapper} throws while processing a visited cell
+     * @throws E if {@code mapper} throws while mapping a cell
      */
     public <E extends Exception> IntMatrix mapToInt(final Throwables.ToIntFunction<? super T, E> mapper) throws IllegalArgumentException, E {
         N.checkArgNotNull(mapper, cs.mapper);
@@ -2553,10 +2539,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Creates a long matrix by applying a long-valued function to each element.
-     * Useful for operations that require 64-bit integer precision.
-     * The operation may be performed in parallel for large matrices. If parallelized, the supplied function must be thread-safe.
-     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
+     * Returns a {@link LongMatrix} obtained by applying {@code mapper} to each cell value.
+     * The result has the same shape as this matrix and independent rows.
+     * The mapper determines how to handle {@code null} cells and any loss of precision during conversion.
+     *
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2571,12 +2561,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.mapToLong((Throwables.ToLongFunction<Integer, RuntimeException>) null);   // throws IllegalArgumentException (null mapper)
      * }</pre>
      *
-     * @param <E> the type of exception that might be thrown
-     * @param mapper the function that returns a long for each element (must not be {@code null})
-     * @return a new {@link LongMatrix} with the same dimensions as this matrix (for a {@code 0 x 0} matrix, the shared
-     *         {@link LongMatrix#empty()} instance)
+     * @param <E> the type of exception the mapper may throw
+     * @param mapper the function to apply to each cell value, which may be {@code null}
+     * @return a matrix of the mapped values with the same shape as this matrix,
+     *         or {@link LongMatrix#empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
-     * @throws E if {@code mapper} throws while processing a visited cell
+     * @throws E if {@code mapper} throws while mapping a cell
      */
     public <E extends Exception> LongMatrix mapToLong(final Throwables.ToLongFunction<? super T, E> mapper) throws IllegalArgumentException, E {
         N.checkArgNotNull(mapper, cs.mapper);
@@ -2627,10 +2617,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Creates a float matrix by applying a float-valued function to each element.
-     * Useful for single-precision floating-point operations.
-     * The operation may be performed in parallel for large matrices. If parallelized, the supplied function must be thread-safe.
-     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
+     * Returns a {@link FloatMatrix} obtained by applying {@code mapper} to each cell value.
+     * The result has the same shape as this matrix and independent rows.
+     * The mapper determines how to handle {@code null} cells and any loss of precision during conversion.
+     *
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2645,12 +2639,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.mapToFloat((Throwables.ToFloatFunction<Integer, RuntimeException>) null);   // throws IllegalArgumentException (null mapper)
      * }</pre>
      *
-     * @param <E> the type of exception that might be thrown
-     * @param mapper the function that returns a float for each element (must not be {@code null})
-     * @return a new {@link FloatMatrix} with the same dimensions as this matrix (for a {@code 0 x 0} matrix, the shared
-     *         {@link FloatMatrix#empty()} instance)
+     * @param <E> the type of exception the mapper may throw
+     * @param mapper the function to apply to each cell value, which may be {@code null}
+     * @return a matrix of the mapped values with the same shape as this matrix,
+     *         or {@link FloatMatrix#empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
-     * @throws E if {@code mapper} throws while processing a visited cell
+     * @throws E if {@code mapper} throws while mapping a cell
      */
     public <E extends Exception> FloatMatrix mapToFloat(final Throwables.ToFloatFunction<? super T, E> mapper) throws IllegalArgumentException, E {
         N.checkArgNotNull(mapper, cs.mapper);
@@ -2701,10 +2695,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Creates a double matrix by applying a double-valued function to each element.
-     * Useful for double-precision floating-point operations.
-     * The operation may be performed in parallel for large matrices. If parallelized, the supplied function must be thread-safe.
-     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
+     * Returns a {@link DoubleMatrix} obtained by applying {@code mapper} to each cell value.
+     * The result has the same shape as this matrix and independent rows.
+     * The mapper determines how to handle {@code null} cells and any loss of precision during conversion.
+     *
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2720,12 +2718,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.mapToDouble((Throwables.ToDoubleFunction<Integer, RuntimeException>) null);   // throws IllegalArgumentException (null mapper)
      * }</pre>
      *
-     * @param <E> the type of exception that might be thrown
-     * @param mapper the function that returns a double for each element (must not be {@code null})
-     * @return a new {@link DoubleMatrix} with the same dimensions as this matrix (for a {@code 0 x 0} matrix, the shared
-     *         {@link DoubleMatrix#empty()} instance)
+     * @param <E> the type of exception the mapper may throw
+     * @param mapper the function to apply to each cell value, which may be {@code null}
+     * @return a matrix of the mapped values with the same shape as this matrix,
+     *         or {@link DoubleMatrix#empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
-     * @throws E if {@code mapper} throws while processing a visited cell
+     * @throws E if {@code mapper} throws while mapping a cell
      */
     public <E extends Exception> DoubleMatrix mapToDouble(final Throwables.ToDoubleFunction<? super T, E> mapper) throws IllegalArgumentException, E {
         N.checkArgNotNull(mapper, cs.mapper);
@@ -2776,10 +2774,8 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Fills all elements in the matrix with the specified value.
-     * This replaces every element with the same value.
-     *
-     * <p>This method modifies the matrix in-place.</p>
+     * Sets every cell of this matrix to {@code value} in place.
+     * All cells receive the same reference.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2792,10 +2788,8 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.get(0, 0);          // returns null (null values are permitted)
      * }</pre>
      *
-     * @param value the value to fill the matrix with (may be {@code null})
-     * @throws ArrayStoreException if a cell is visited and {@code value} is non-{@code null} and not assignable to the corresponding row's
-     *         runtime storage component type. If this is thrown, the matrix may be left partially modified: writes performed before the
-     *         offending element are not rolled back.
+     * @param value the value to store, which may be {@code null}
+     * @throws ArrayStoreException if a row cannot store {@code value}. Earlier writes remain in effect.
      */
     public void fill(final T value) throws ArrayStoreException {
         if (columnCount == 0) {
@@ -2808,16 +2802,13 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Copies values into the matrix from another two-dimensional array.
-     * Copies as much data as will fit, starting from the top-left corner (position 0,0).
-     * If the source array is larger than this matrix, extra data is ignored.
-     * If the source array is smaller than this matrix, the remaining cells are unchanged.
-     * Source rows that are {@code null} are skipped (the corresponding destination row is left untouched).
-     * Source rows may be live backing rows returned by {@link #rowView(int)}. With covariant arrays,
-     * the outer {@code source} array can itself be a backing row. In both cases the copy uses the
-     * row references and cell values in place when the call began.
+     * Copies values from {@code source} into this matrix starting at {@code (0, 0)}.
+     * Each source row can have a different length. Only cells that fit are copied.
+     * A {@code null} row leaves the corresponding destination row unchanged.
      *
-     * <p>This method modifies the matrix in-place.</p>
+     * <p>Source rows may be live arrays returned by {@link #rowView(int)}. With covariant arrays,
+     * the outer {@code source} array can itself be a backing row.
+     * Overlapping copies use the row references and values in place when the call began.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2834,11 +2825,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.copyFrom((String[][]) null);   // throws IllegalArgumentException
      * }</pre>
      *
-     * @param source the source two-dimensional array to copy values from (must not be {@code null})
+     * @param source the array of rows to copy
      * @throws IllegalArgumentException if {@code source} is {@code null}
-     * @throws ArrayStoreException if any copied element of {@code source} is not assignable to the corresponding row's runtime storage component
-     *         type. If this is thrown, the matrix may be left partially modified: writes performed before the offending element are not rolled
-     *         back.
+     * @throws ArrayStoreException if a value is incompatible with its destination row's runtime component type.
+     *         Earlier writes remain in effect.
      * @see #copyFrom(int, int, Object[][])
      */
     public void copyFrom(final T[][] source) throws IllegalArgumentException, ArrayStoreException {
@@ -2846,15 +2836,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Copies values into the matrix from another two-dimensional array starting at the specified position.
-     * Copies as much data as will fit from the starting position.
-     * If the source data extends beyond the matrix bounds, it is truncated.
-     * Source rows that are {@code null} are skipped, leaving the corresponding destination row unchanged.
-     * Source rows may be live backing rows returned by {@link #rowView(int)}. With covariant arrays,
-     * the outer {@code source} array can itself be a backing row. In both cases the copy uses the
-     * row references and cell values in place when the call began.
+     * Copies values from {@code source} into this matrix starting at {@code (destRowIndex, destColumnIndex)}.
+     * Each source row can have a different length. Only cells that fit are copied.
+     * A {@code null} row leaves the corresponding destination row unchanged.
+     * Starting at {@code rowCount} or {@code columnCount} copies no cells.
      *
-     * <p>This method modifies the matrix in-place.</p>
+     * <p>Source rows may be live arrays returned by {@link #rowView(int)}. With covariant arrays,
+     * the outer {@code source} array can itself be a backing row.
+     * Overlapping copies use the row references and values in place when the call began.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2868,15 +2857,15 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.copyFrom(5, 0, new String[][] {{"X"}});       // throws IndexOutOfBoundsException (destRowIndex out of range)
      * }</pre>
      *
-     * @param destRowIndex the target row index (0-based, must be between 0 and rowCount inclusive)
-     * @param destColumnIndex the target column index (0-based, must be between 0 and columnCount inclusive)
-     * @param source the source two-dimensional array to copy values from (must not be {@code null})
-     * @throws IndexOutOfBoundsException if {@code destRowIndex < 0} or {@code destRowIndex > rowCount}, or if {@code destColumnIndex < 0} or
-     *         {@code destColumnIndex > columnCount}
+     * @param destRowIndex the starting row index in {@code [0, rowCount]}
+     * @param destColumnIndex the starting column index in {@code [0, columnCount]}
+     * @param source the array of rows to copy
+     * @throws IndexOutOfBoundsException if {@code destRowIndex} is outside {@code [0, rowCount]}
+     *         or {@code destColumnIndex} is outside {@code [0, columnCount]}
      * @throws IllegalArgumentException if {@code source} is {@code null}
-     * @throws ArrayStoreException if any copied element of {@code source} is not assignable to the corresponding row's runtime storage component
-     *         type. If this is thrown, the matrix may be left partially modified: writes performed before the offending element are not rolled
-     *         back.
+     * @throws ArrayStoreException if a value is incompatible with its destination row's runtime component type.
+     *         Earlier writes remain in effect.
+     * @see #copyFrom(Object[][])
      */
     public void copyFrom(final int destRowIndex, final int destColumnIndex, final T[][] source)
             throws IndexOutOfBoundsException, IllegalArgumentException, ArrayStoreException {
@@ -2901,10 +2890,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns a structural copy of this matrix.
-     * The returned matrix has independent row storage, so replacing elements in one matrix
-     * does not affect the other. Element object references are copied, not cloned; mutable
-     * element objects remain shared.
+     * Returns a copy of this matrix with independent rows.
+     * Replacing a cell in one matrix leaves the other matrix unchanged.
+     * The copy shares the referenced objects.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2916,7 +2904,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * copy.equals(original); // returns false (after the edit)
      * }</pre>
      *
-     * @return a new matrix with independent row storage and the same element references
+     * @return a matrix with the same shape and values as this matrix
+     * @see #copyRows(int, int)
+     * @see #copyColumns(int, int)
+     * @see #copyRegion(int, int, int, int)
      */
     @Override
     public Matrix<T> copy() {
@@ -2924,10 +2915,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Creates a structural copy of a row range from this matrix.
-     * The returned matrix contains only the specified rows and has independent row storage.
-     * Element object references are copied, not cloned; mutable element objects remain shared
-     * with the original matrix.
+     * Returns a copy of the rows in {@code [fromRowIndex, toRowIndex)}.
+     * The result has independent rows and retains the column count even when the range is empty.
+     * The copy shares the referenced objects.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2943,9 +2933,11 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      *
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
-     * @return a new Matrix containing the specified rows
-     * @throws IndexOutOfBoundsException if {@code fromRowIndex} or {@code toRowIndex} is out of range ({@code fromRowIndex < 0 || toRowIndex >
-     *         rowCount || fromRowIndex > toRowIndex})
+     * @return a matrix of shape {@code (toRowIndex - fromRowIndex) x columnCount}
+     * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
+     *         or {@code fromRowIndex > toRowIndex}
+     * @see #copyColumns(int, int)
+     * @see #copyRegion(int, int, int, int)
      */
     @Override
     public Matrix<T> copyRows(final int fromRowIndex, final int toRowIndex) throws IndexOutOfBoundsException {
@@ -2963,9 +2955,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Creates a structural copy of a submatrix defined by row and column ranges.
-     * The returned matrix has independent row storage. Element object references are copied,
-     * not cloned; mutable element objects remain shared with the original matrix.
+     * Returns a copy of the rectangular region defined by the given row and column ranges.
+     * The result has independent rows. An empty range sets only its own dimension to zero.
+     * The copy shares the referenced objects.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2983,9 +2975,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * @param toRowIndex the ending row index (exclusive)
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @return a new Matrix containing the specified submatrix
-     * @throws IndexOutOfBoundsException if any range is invalid ({@code fromRowIndex < 0 || toRowIndex > rowCount || fromRowIndex > toRowIndex},
-     *         or the analogous conditions for the column range)
+     * @return a matrix of shape {@code (toRowIndex - fromRowIndex) x (toColumnIndex - fromColumnIndex)}
+     * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
+     *         {@code fromRowIndex > toRowIndex}, {@code fromColumnIndex < 0},
+     *         {@code toColumnIndex > columnCount}, or {@code fromColumnIndex > toColumnIndex}
+     * @see #copyRows(int, int)
+     * @see #copyColumns(int, int)
      */
     @Override
     public Matrix<T> copyRegion(final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex)
@@ -3014,23 +3009,11 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns a new matrix whose dimensions are exactly {@code newRowCount × newColumnCount},
-     * anchored at the top-left corner of this matrix. New cells are filled with {@code null}.
+     * Returns a matrix of the requested shape, keeping overlapping cells at their original coordinates.
+     * Rows and columns can grow or shrink independently. Excess rows are removed from the bottom
+     * and excess columns from the right. New cells are filled with {@code null}.
      *
-     * <ul>
-     *   <li><b>If a dimension shrinks</b> — elements beyond the new boundary are discarded
-     *       (excess rows removed from the bottom, excess columns removed from the right).</li>
-     *   <li><b>If a dimension grows</b> — new cells are filled with {@code null}.</li>
-     *   <li><b>Mixed case</b> — each dimension is treated independently, so it is valid
-     *       to grow rows while truncating columns, or vice versa.</li>
-     * </ul>
-     *
-     * <p>The original matrix is never modified; a new matrix is always returned.</p>
-     *
-     * <p><b>Comparison with {@link #pad(int, int, int, int)}:</b>
-     * {@code resize} takes <em>absolute</em> target dimensions and may truncate existing content.
-     * {@code pad} takes <em>relative</em> padding amounts per edge and <em>never truncates</em>.
-     * Use {@code pad} when the entire original content must be preserved.</p>
+     * <p>Use {@link #pad(int, int, int, int)} to add a border without discarding any cells.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3055,12 +3038,13 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.resize(-1, 2);   // throws IllegalArgumentException (negative dimension)
      * }</pre>
      *
-     * @param newRowCount the row count of the returned matrix; must be {@code >= 0}
-     * @param newColumnCount the column count of the returned matrix; must be {@code >= 0}
-     * @return a new Matrix with the specified dimensions
-     * @throws IllegalArgumentException if {@code newRowCount} or {@code newColumnCount} is negative
+     * @param newRowCount the non-negative number of rows in the result
+     * @param newColumnCount the non-negative number of columns in the result
+     * @return a matrix of shape {@code newRowCount x newColumnCount} with independent rows
+     * @throws IllegalArgumentException if either dimension is negative
      * @see #resize(int, int, Object)
      * @see #pad(int, int, int, int)
+     * @see #reshape(int, int)
      */
     @Override
     public Matrix<T> resize(final int newRowCount, final int newColumnCount) throws IllegalArgumentException {
@@ -3068,23 +3052,11 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns a new matrix whose dimensions are exactly {@code newRowCount × newColumnCount},
-     * anchored at the top-left corner of this matrix. New cells are filled with {@code defaultValue}.
+     * Returns a matrix of the requested shape, keeping overlapping cells at their original coordinates.
+     * Rows and columns can grow or shrink independently. Excess rows are removed from the bottom
+     * and excess columns from the right. New cells are filled with {@code defaultValue}.
      *
-     * <ul>
-     *   <li><b>If a dimension shrinks</b> — elements beyond the new boundary are discarded
-     *       (excess rows removed from the bottom, excess columns removed from the right).</li>
-     *   <li><b>If a dimension grows</b> — new cells are filled with {@code defaultValue}.</li>
-     *   <li><b>Mixed case</b> — each dimension is treated independently, so it is valid
-     *       to grow rows while truncating columns, or vice versa.</li>
-     * </ul>
-     *
-     * <p>The original matrix is never modified; a new matrix is always returned.</p>
-     *
-     * <p><b>Comparison with {@link #pad(int, int, int, int, Object)}:</b>
-     * {@code resize} takes <em>absolute</em> target dimensions and may truncate existing content.
-     * {@code pad} takes <em>relative</em> padding amounts per edge and <em>never truncates</em>.
-     * Use {@code pad} when the entire original content must be preserved.</p>
+     * <p>Use {@link #pad(int, int, int, int)} to add a border without discarding any cells.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3108,12 +3080,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.resize(-1, 2, "x");   // throws IllegalArgumentException (negative dimension)
      * }</pre>
      *
-     * @param newRowCount the row count of the returned matrix; must be {@code >= 0}
-     * @param newColumnCount the column count of the returned matrix; must be {@code >= 0}
-     * @param defaultValue the value used to fill any newly created cells; may be {@code null}
-     * @return a new Matrix with the specified dimensions
-     * @throws IllegalArgumentException if {@code newRowCount} or {@code newColumnCount} is negative
-     * @throws ArrayStoreException if the operation adds one or more cells and {@code defaultValue} is non-{@code null} and not assignable to
+     * @param newRowCount the non-negative number of rows in the result
+     * @param newColumnCount the non-negative number of columns in the result
+     * @param defaultValue the value for new cells, which may be {@code null}
+     * @return a matrix of shape {@code newRowCount x newColumnCount} with independent rows
+     * @throws IllegalArgumentException if either dimension is negative
+     * @throws ArrayStoreException if the result adds cells and {@code defaultValue} is incompatible with
      *         this matrix's runtime element type
      * @see #resize(int, int)
      * @see #pad(int, int, int, int, Object)
@@ -3129,22 +3101,11 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns a new matrix formed by adding {@code null}-filled padding around every edge of this matrix.
-     * The original content is preserved in its entirety at the interior of the result.
+     * Returns a copy of this matrix with padding on the four edges.
+     * The original cell at {@code (i, j)} appears at {@code (padTop + i, padLeft + j)}.
+     * All original cells are preserved. New cells are filled with {@code null}.
      *
-     * <p>The result dimensions are:
-     * <ul>
-     *   <li>Rows: {@code padTop + this.rowCount + padBottom}</li>
-     *   <li>Columns: {@code padLeft + this.columnCount + padRight}</li>
-     * </ul>
-     *
-     * <p><b>Unlike {@link #resize(int, int)}, this method never truncates existing content.</b>
-     * All elements of the original matrix appear unchanged in the result.</p>
-     *
-     * <p><b>Comparison with {@link #resize(int, int)}:</b>
-     * {@code pad} takes <em>relative</em> padding amounts per edge and never truncates.
-     * {@code resize} takes <em>absolute</em> target dimensions and may discard content.
-     * Use {@code resize} when you need exact output dimensions regardless of the original size.</p>
+     * <p>Use {@link #resize(int, int)} to specify the dimensions of the result directly.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3164,13 +3125,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.pad(-1, 0, 0, 0);   // throws IllegalArgumentException (negative padding)
      * }</pre>
      *
-     * @param padTop number of rows to add above; must be {@code >= 0}
-     * @param padBottom number of rows to add below; must be {@code >= 0}
-     * @param padLeft number of columns to add to the left; must be {@code >= 0}
-     * @param padRight number of columns to add to the right; must be {@code >= 0}
-     * @return a new Matrix with dimensions {@code (padTop+rowCount+padBottom) × (padLeft+columnCount+padRight)}
-     * @throws IllegalArgumentException if any padding parameter is negative or if either resulting dimension would overflow {@code
-     *         Integer.MAX_VALUE}
+     * @param padTop the non-negative number of rows to add above the matrix
+     * @param padBottom the non-negative number of rows to add below the matrix
+     * @param padLeft the non-negative number of columns to add on the left
+     * @param padRight the non-negative number of columns to add on the right
+     * @return a matrix of shape {@code (padTop + rowCount + padBottom) x (padLeft + columnCount + padRight)}
+     *         with independent rows
+     * @throws IllegalArgumentException if any padding width is negative or a resulting dimension exceeds
+     *         {@code Integer.MAX_VALUE}
      * @see #pad(int, int, int, int, Object)
      * @see #resize(int, int)
      */
@@ -3180,20 +3142,11 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns a new matrix formed by adding {@code defaultValue}-filled padding around every edge
-     * of this matrix. The original content is preserved in its entirety at the interior of the result.
+     * Returns a copy of this matrix with padding on the four edges.
+     * The original cell at {@code (i, j)} appears at {@code (padTop + i, padLeft + j)}.
+     * All original cells are preserved. New cells are filled with {@code defaultValue}.
      *
-     * <p>The result dimensions are:
-     * <ul>
-     *   <li>Rows: {@code padTop + this.rowCount + padBottom}</li>
-     *   <li>Columns: {@code padLeft + this.columnCount + padRight}</li>
-     * </ul>
-     *
-     * <p><b>Unlike {@link #resize(int, int, Object)}, this method never truncates existing content.</b>
-     * All elements of the original matrix appear unchanged in the result.</p>
-     *
-     * <p><b>Typical uses:</b> adding sentinel borders, creating asymmetric margins, or embedding a smaller
-     * matrix into a larger frame (e.g. more padding on one side than another).</p>
+     * <p>Use {@link #resize(int, int)} to specify the dimensions of the result directly.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3218,15 +3171,16 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.pad(-1, 0, 0, 0, "x");   // throws IllegalArgumentException (negative padding)
      * }</pre>
      *
-     * @param padTop number of rows to add above; must be {@code >= 0}
-     * @param padBottom number of rows to add below; must be {@code >= 0}
-     * @param padLeft number of columns to add to the left; must be {@code >= 0}
-     * @param padRight number of columns to add to the right; must be {@code >= 0}
-     * @param defaultValue the value used to fill all newly added cells; may be {@code null}
-     * @return a new Matrix with dimensions {@code (padTop+rowCount+padBottom) × (padLeft+columnCount+padRight)}
-     * @throws IllegalArgumentException if any padding parameter is negative or if either resulting dimension would overflow {@code
-     *         Integer.MAX_VALUE}
-     * @throws ArrayStoreException if the operation adds one or more cells and {@code defaultValue} is non-{@code null} and not assignable to
+     * @param padTop the non-negative number of rows to add above the matrix
+     * @param padBottom the non-negative number of rows to add below the matrix
+     * @param padLeft the non-negative number of columns to add on the left
+     * @param padRight the non-negative number of columns to add on the right
+     * @param defaultValue the value for new cells, which may be {@code null}
+     * @return a matrix of shape {@code (padTop + rowCount + padBottom) x (padLeft + columnCount + padRight)}
+     *         with independent rows
+     * @throws IllegalArgumentException if any padding width is negative or a resulting dimension exceeds
+     *         {@code Integer.MAX_VALUE}
+     * @throws ArrayStoreException if the result adds cells and {@code defaultValue} is incompatible with
      *         this matrix's runtime element type
      * @see #pad(int, int, int, int)
      * @see #resize(int, int, Object)
@@ -3303,9 +3257,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Reverses the order of elements in each row (horizontal flip).
-     *
-     * <p>This method modifies the matrix in-place and reverses each logical row once.</p>
+     * Reverses the elements of each row in place.
+     * The element at {@code (i, j)} moves to {@code (i, columnCount - 1 - j)}.
+     * Existing {@linkplain #rowView(int) row views} reflect the reversed order.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3334,9 +3288,8 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Creates a horizontally flipped copy of this matrix.
-     * Each row is reversed left-to-right (the leftmost element becomes rightmost).
-     * Creates a new matrix; the original matrix is not modified.
+     * Returns a copy of this matrix with the elements of each row in reverse order.
+     * The element at {@code (i, j)} appears at {@code (i, columnCount - 1 - j)} in the result.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3349,7 +3302,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * empty.flipHorizontally().isEmpty();   // returns true
      * }</pre>
      *
-     * @return a new horizontally flipped matrix
+     * @return a matrix of shape {@code rowCount x columnCount} with independent rows
      * @see #flipHorizontallyInPlace()
      * @see #flipVertically()
      * @see <a href="https://www.mathworks.com/help/matlab/ref/flip.html#btz149s-1">MATLAB flip function</a>
@@ -3360,9 +3313,8 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Creates a vertically flipped copy of this matrix.
-     * The rows are reversed top-to-bottom (the topmost row becomes bottommost).
-     * Creates a new matrix; the original matrix is not modified.
+     * Returns a copy of this matrix with the rows in reverse order.
+     * The element at {@code (i, j)} appears at {@code (rowCount - 1 - i, j)} in the result.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3375,7 +3327,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * empty.flipVertically().isEmpty();   // returns true
      * }</pre>
      *
-     * @return a new vertically flipped matrix
+     * @return a matrix of shape {@code rowCount x columnCount} with independent rows
      * @see #flipVerticallyInPlace()
      * @see #flipHorizontally()
      * @see <a href="https://www.mathworks.com/help/matlab/ref/flip.html#btz149s-1">MATLAB flip function</a>
@@ -3392,10 +3344,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns a new matrix that is this matrix rotated 90 degrees clockwise.
-     * The resulting matrix has dimensions swapped (rows become columns), with the first
-     * column of the result being the last row of the original, read from left to right.
-     * The original matrix is not modified.
+     * Returns a copy of this matrix rotated 90 degrees clockwise.
+     * The element at {@code (i, j)} appears at {@code (j, rowCount - 1 - i)} in the result.
+     * The dimensions swap even for empty matrices, so {@code 0 x N} becomes {@code N x 0} and vice versa.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3412,9 +3363,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * empty.rotate90().isEmpty();   // returns true
      * }</pre>
      *
-     * @return a new matrix that is this matrix rotated 90 degrees clockwise, with dimensions
-     *         {@code columnCount × rowCount}; an {@code N x 0} matrix becomes {@code 0 x N}
-     *         (retaining {@code N} as the column count), and a {@code 0 x N} matrix becomes {@code N x 0}
+     * @return a matrix of shape {@code columnCount x rowCount} with independent rows
      * @see #rotate180()
      * @see #rotate270()
      * @see #transpose()
@@ -3425,10 +3374,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns a new matrix that is this matrix rotated 180 degrees.
-     * This is equivalent to flipping both horizontally and vertically, reversing the
-     * order of all elements. The resulting matrix has the same dimensions as the original.
-     * The original matrix is not modified.
+     * Returns a copy of this matrix rotated 180 degrees.
+     * The element at {@code (i, j)} appears at {@code (rowCount - 1 - i, columnCount - 1 - j)} in the result.
+     * This is equivalent to {@code rotate90().rotate90()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3444,7 +3392,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * empty.rotate180().isEmpty();   // returns true
      * }</pre>
      *
-     * @return a new matrix that is this matrix rotated 180 degrees
+     * @return a matrix of shape {@code rowCount x columnCount} with independent rows
      * @see #rotate90()
      * @see #rotate270()
      */
@@ -3475,11 +3423,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns a new matrix that is this matrix rotated 270 degrees clockwise.
-     * This is equivalent to rotating 90 degrees counter-clockwise.
-     * The resulting matrix has dimensions swapped (rows become columns), with the first
-     * column of the result being the first row of the original, read from right to left.
-     * The original matrix is not modified.
+     * Returns a copy of this matrix rotated 270 degrees clockwise (90 degrees counterclockwise).
+     * The element at {@code (i, j)} appears at {@code (columnCount - 1 - j, i)} in the result.
+     * The dimensions swap even for empty matrices, so {@code 0 x N} becomes {@code N x 0} and vice versa.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3496,9 +3442,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * empty.rotate270().isEmpty();   // returns true
      * }</pre>
      *
-     * @return a new matrix that is this matrix rotated 270 degrees clockwise, with dimensions
-     *         {@code columnCount × rowCount}; an {@code N x 0} matrix becomes {@code 0 x N}
-     *         (retaining {@code N} as the column count), and a {@code 0 x N} matrix becomes {@code N x 0}
+     * @return a matrix of shape {@code columnCount x rowCount} with independent rows
      * @see #rotate90()
      * @see #rotate180()
      * @see #transpose()
@@ -3509,9 +3453,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns a new matrix that is the transpose of this matrix.
-     * The element at position {@code (i, j)} in this matrix appears at position {@code (j, i)}
-     * in the result. The resulting matrix has dimensions swapped: {@code columnCount x rowCount}.
+     * Returns the transpose of this matrix.
+     * The element at {@code (i, j)} appears at {@code (j, i)} in the result.
+     * The dimensions swap even for empty matrices, so {@code 0 x N} becomes {@code N x 0} and vice versa.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3530,9 +3474,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * empty.transpose().isEmpty();   // returns true
      * }</pre>
      *
-     * @return a new matrix that is the transpose of this matrix, with dimensions
-     *         {@code columnCount × rowCount}; an {@code N x 0} matrix becomes {@code 0 x N}
-     *         (retaining {@code N} as the column count), and a {@code 0 x N} matrix becomes {@code N x 0}
+     * @return a matrix of shape {@code columnCount x rowCount} with independent rows
+     * @see #rotate90()
+     * @see #rotate270()
      */
     @Override
     public Matrix<T> transpose() {
@@ -3620,12 +3564,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Reshapes this matrix to the specified dimensions and pads any extra trailing cells.
-     * Elements are taken in row-major order from the original matrix and placed into the
-     * new shape. The new shape must have at least as many total elements as the original
-     * ({@code (long) newRowCount * newColumnCount >= elementCount()}).
-     * If the new shape has more elements, the extra positions are filled with
-     * {@code null}. Creates a new matrix; the original matrix is not modified.
+     * Returns a matrix with the requested shape, preserving all elements in row-major order.
+     * The requested shape must satisfy {@code (long) newRowCount * newColumnCount >= elementCount()}.
+     * Trailing cells are filled with {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3641,10 +3582,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.reshapeAndPad(1, 2);   // throws IllegalArgumentException (new shape too small for 6 elements)
      * }</pre>
      *
-     * @param newRowCount the number of rows in the reshaped matrix (must be non-negative)
-     * @param newColumnCount the number of columns in the reshaped matrix (must be non-negative)
-     * @return a new Matrix with the specified dimensions
-     * @throws IllegalArgumentException if a dimension is negative or the new shape is too small to hold every existing element
+     * @param newRowCount the non-negative number of rows in the result
+     * @param newColumnCount the non-negative number of columns in the result
+     * @return a matrix of shape {@code newRowCount x newColumnCount} with independent rows
+     * @throws IllegalArgumentException if either dimension is negative or the requested shape is too small
+     *         to hold all existing elements
+     * @see #reshape(int, int)
+     * @see #reshapeAndPadToColumnCount(int)
+     * @see #resize(int, int)
      */
     @Override
     public Matrix<T> reshapeAndPad(final int newRowCount, final int newColumnCount) throws IllegalArgumentException {
@@ -3722,8 +3667,8 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Repeats each element in the matrix by the specified number of times in both directions.
-     * Each element is expanded into a block of rowRepeats×columnRepeats identical elements.
+     * Returns a matrix in which each element expands into a {@code rowRepeats x columnRepeats} block.
+     * Each dimension scales independently, even when the other dimension is zero.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3739,10 +3684,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.repeatElements(1, 0);   // throws IllegalArgumentException (columnRepeats < 1)
      * }</pre>
      *
-     * @param rowRepeats number of times to repeat each element in the row direction (must be {@code >= 1})
-     * @param columnRepeats number of times to repeat each element in the column direction (must be {@code >= 1})
-     * @return a new matrix with repeated elements, with dimensions {@code (rowCount * rowRepeats) × (columnCount * columnRepeats)}
-     * @throws IllegalArgumentException if {@code rowRepeats < 1} or {@code columnRepeats < 1}, or if the resulting dimensions would overflow
+     * @param rowRepeats the positive number of rows in each block
+     * @param columnRepeats the positive number of columns in each block
+     * @return a matrix of shape {@code (rowCount * rowRepeats) x (columnCount * columnRepeats)} with independent rows
+     * @throws IllegalArgumentException if either repeat count is less than one or a resulting dimension exceeds
      *         {@code Integer.MAX_VALUE}
      * @see #repeatMatrix(int, int)
      * @see <a href="https://www.mathworks.com/help/matlab/ref/repelem.html">MATLAB repelem function</a>
@@ -3809,9 +3754,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Repeats the entire matrix as a repeated pattern by the specified number of times.
-     * The matrix is repeated as a whole block rowRepeats times vertically and columnRepeats times horizontally.
-     * An empty dimension remains zero, while the other dimension is multiplied by its repeat count.
+     * Returns a matrix formed by tiling this entire matrix {@code rowRepeats} times vertically
+     * and {@code columnRepeats} times horizontally.
+     * Each dimension scales independently, even when the other dimension is zero.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3827,10 +3772,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.repeatMatrix(1, 0);   // throws IllegalArgumentException (columnRepeats < 1)
      * }</pre>
      *
-     * @param rowRepeats number of times to repeat the matrix in the row direction (must be {@code >= 1})
-     * @param columnRepeats number of times to repeat the matrix in the column direction (must be {@code >= 1})
-     * @return a new matrix with the original matrix repeated, with dimensions {@code (rowCount * rowRepeats) × (columnCount * columnRepeats)}
-     * @throws IllegalArgumentException if {@code rowRepeats < 1} or {@code columnRepeats < 1}, or if the resulting dimensions would overflow
+     * @param rowRepeats the positive number of times to repeat the matrix vertically
+     * @param columnRepeats the positive number of times to repeat the matrix horizontally
+     * @return a matrix of shape {@code (rowCount * rowRepeats) x (columnCount * columnRepeats)} with independent rows
+     * @throws IllegalArgumentException if either repeat count is less than one or a resulting dimension exceeds
      *         {@code Integer.MAX_VALUE}
      * @see #repeatElements(int, int)
      * @see <a href="https://www.mathworks.com/help/matlab/ref/repmat.html">MATLAB repmat function</a>
@@ -3877,10 +3822,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns a list containing all matrix elements in row-major order.
-     * The list is independent of this matrix's row storage (replacing a list slot or a matrix cell
-     * does not affect the other), but element object references are shared; mutating a mutable
-     * element object is visible through both.
+     * Returns a list of all elements in row-major order.
+     * The list has independent storage. Replacing an entry in the list leaves the matrix unchanged.
+     * The list and the matrix share the referenced objects.
+     *
+     * <p>For a single pass over the elements, {@link #rowMajorStream()} avoids allocating
+     * storage for the entire list.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3892,9 +3839,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * empty.flatten().isEmpty(); // returns true
      * }</pre>
      *
-     * @return a list of all elements in row-major order, with size equal to {@code rowCount * columnCount}
-     * @throws IllegalStateException if the matrix is too large to flatten ({@code rowCount * columnCount > Integer.MAX_VALUE})
+     * @return a list of {@link #elementCount()} elements in row-major order
+     * @throws IllegalStateException if {@code elementCount()} exceeds {@link Integer#MAX_VALUE}
      * @see #rowMajorStream()
+     * @see #mutateViaFlatArray(Throwables.Consumer)
      */
     @Override
     public List<T> flatten() throws IllegalStateException {
@@ -3950,18 +3898,15 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Applies an operation to a temporary flattened (row-major order) representation of this matrix.
-     * The operation receives a single one-dimensional array containing all elements in row-major order. If the
-     * operation returns normally, the array is copied back into the matrix in row-major order; if the operation
-     * throws, copy-back is not started.
+     * Passes a temporary array of all elements in row-major order to {@code action}.
+     * If the action returns normally, the matrix copies the values back in the same order.
+     * If the action throws, the matrix skips this step. Changes made directly through other
+     * references to the matrix remain in effect.
+     * The temporary array shares the referenced objects, so changes to
+     * those objects remain visible even if the action throws.
      *
-     * <p><b>&#9888;&#65039; Unsafe API boundary:</b> the supplied action can replace matrix state through the temporary
-     * array. Prefer {@link #copy()} or other defensive APIs unless in-place mutation is intentional.</p>
-     *
-     * <p>A zero-row matrix does not invoke {@code action}. A matrix with one or more rows but zero columns invokes
-     * {@code action} once with a zero-length array. Copy-back can also be partial if an earlier row is stored
-     * successfully before a later row throws {@link ArrayStoreException} because it has a narrower runtime component
-     * type.</p>
+     * <p>A matrix with no rows skips the action. A matrix with at least one row and no columns
+     * calls the action once with a zero-length array.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3975,15 +3920,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * reversible.rowCopy(0);   // returns [4, 3]
      * }</pre>
      *
-     * @param <E> the type of exception that the operation may throw
-     * @param action the operation to apply to the flattened array
+     * @param <E> the type of exception the action may throw
+     * @param action the action to perform on the temporary array
      * @throws IllegalArgumentException if {@code action} is {@code null}
-     * @throws IllegalStateException if {@code elementCount()} exceeds {@code Integer.MAX_VALUE} and therefore cannot be represented by one Java
-     *         array
-     * @throws E if {@code action} throws while modifying the temporary flat array
-     * @throws ArrayStoreException if {@code action} stores a value incompatible with the temporary array, or a modified value cannot be stored
-     *         in the corresponding backing row's runtime component type; rows copied before the failing row remain modified, as do the elements
-     *         stored before the offending element inside that row
+     * @throws IllegalStateException if {@code elementCount()} exceeds {@link Integer#MAX_VALUE}
+     * @throws E if {@code action} throws while processing the array
+     * @throws ArrayStoreException if a value is incompatible with the temporary array or
+     *         its destination row. If copying back fails, cells already written remain updated.
+     * @see #flatten()
      * @see Arrays.ff#mutateViaFlatArray(Object[][], Throwables.Consumer)
      */
     @Override
@@ -4029,17 +3973,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Vertically stacks this matrix with another matrix, inferring the result's runtime element
-     * type from the two operands. The matrices must have the same number of columns. The result
-     * has rows from this matrix followed by rows from the other matrix. A new matrix is always
-     * created; neither input matrix is modified.
+     * Returns a matrix formed by placing {@code other} below this matrix.
+     * The matrices must have the same column count. The result has independent rows.
      *
-     * <p><b>Runtime-type constraint:</b> inference deterministically ranks types assignable from both
-     * operands' runtime element types; it need not select the most specific possible type. With legacy
-     * covariant construction, the selected type can be
-     * narrower than the static {@code T}, so a later, statically valid write can throw
-     * {@link ArrayStoreException}. Use {@link #stackVertically(Matrix, Class)} to choose the
-     * writable result type explicitly:</p>
+     * <p>The result's runtime element type is inferred from both operands. Inference ranks
+     * the types that can store both operands' values and may select a type narrower than
+     * {@code T}. A later write can then throw {@link ArrayStoreException}. Use
+     * {@link #stackVertically(Matrix, Class)} to choose the writable type explicitly.</p>
+     *
      * <pre>{@code
      * Number[][] integers = new Integer[][] {{1, 2}};
      * Matrix<Number> legacy = Matrix.wrap(integers);
@@ -4060,10 +4001,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * m1.stackVertically((Matrix<Integer>) null);   // throws IllegalArgumentException (null other)
      * }</pre>
      *
-     * @param other the matrix to stack below this matrix (must not be {@code null})
-     * @return a new vertically stacked matrix with dimensions (this.rowCount + other.rowCount) × columnCount
-     * @throws IllegalArgumentException if {@code other} is {@code null}, the matrices have different column counts, or the merged row count
-     *         would overflow {@code Integer.MAX_VALUE}
+     * @param other the matrix to place below this matrix
+     * @return a matrix of shape {@code (rowCount + other.rowCount) x columnCount}
+     * @throws IllegalArgumentException if {@code other} is {@code null}, has a different column count,
+     *         or the combined row count exceeds {@code Integer.MAX_VALUE}
      * @throws SecurityException if a security manager denies access to type metadata while inferring the common runtime element type
      * @deprecated Use {@link #stackVertically(Matrix, Class)} to make the writable runtime element
      *             type explicit.
@@ -4082,9 +4023,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Vertically stacks this matrix with another matrix into rows whose runtime component type is
-     * exactly {@code targetElementType}. The matrices must have the same number of columns. Empty
-     * operands retain their explicit type constraints and are validated like non-empty operands.
+     * Returns a matrix formed by placing {@code other} below this matrix.
+     * The matrices must have the same column count. The result has independent rows.
+     * Their runtime component type is {@code targetElementType} after normalization.
+     * Both operands must have compatible element types, even when empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4099,7 +4041,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * @param other the matrix to stack below this matrix
      * @param targetElementType the exact runtime element type for every result row; primitive scalar
      *        classes are normalized to their wrapper classes
-     * @return a new vertically stacked matrix with dimensions (this.rowCount + other.rowCount) × columnCount
+     * @return a matrix of shape {@code (rowCount + other.rowCount) x columnCount}
      * @throws IllegalArgumentException if {@code other} is {@code null}, has a different column count, or would make the merged row count
      *         overflow {@code int}, or if {@code targetElementType} is {@code null}, {@code void.class}, has more than 253 array dimensions, or
      *         cannot safely store either operand's runtime element type
@@ -4165,17 +4107,13 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Horizontally stacks this matrix with another matrix, inferring the result's runtime element
-     * type from the two operands. The matrices must have the same number of rows. The result has
-     * columns from this matrix followed by columns from the other matrix. A new matrix is always
-     * created; neither input matrix is modified.
+     * Returns a matrix formed by placing {@code other} to the right of this matrix.
+     * The matrices must have the same row count. The result has independent rows.
      *
-     * <p><b>Runtime-type constraint:</b> inference deterministically ranks types assignable from both
-     * operands' runtime element types; it need not select the most specific possible type. With legacy
-     * covariant construction, the selected type can be
-     * narrower than the static {@code T}, so a later, statically valid write can throw
-     * {@link ArrayStoreException}. Use {@link #stackHorizontally(Matrix, Class)} to choose the
-     * writable result type explicitly.</p>
+     * <p>The result's runtime element type is inferred from both operands. Inference ranks
+     * the types that can store both operands' values and may select a type narrower than
+     * {@code T}. A later write can then throw {@link ArrayStoreException}. Use
+     * {@link #stackHorizontally(Matrix, Class)} to choose the writable type explicitly.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4191,10 +4129,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * m1.stackHorizontally((Matrix<Integer>) null);   // throws IllegalArgumentException (null other)
      * }</pre>
      *
-     * @param other the matrix to stack to the right of this matrix (must not be {@code null})
-     * @return a new horizontally stacked matrix with dimensions rowCount × (this.columnCount + other.columnCount)
-     * @throws IllegalArgumentException if {@code other} is {@code null}, the matrices have different row counts, or the merged column count
-     *         would overflow {@code Integer.MAX_VALUE}
+     * @param other the matrix to place to the right of this matrix
+     * @return a matrix of shape {@code rowCount x (columnCount + other.columnCount)}
+     * @throws IllegalArgumentException if {@code other} is {@code null}, has a different row count,
+     *         or the combined column count exceeds {@code Integer.MAX_VALUE}
      * @throws SecurityException if a security manager denies access to type metadata while inferring the common runtime element type
      * @deprecated Use {@link #stackHorizontally(Matrix, Class)} to make the writable runtime element
      *             type explicit.
@@ -4213,9 +4151,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Horizontally stacks this matrix with another matrix into rows whose runtime component type
-     * is exactly {@code targetElementType}. The matrices must have the same number of rows. Empty
-     * operands retain their explicit type constraints and are validated like non-empty operands.
+     * Returns a matrix formed by placing {@code other} to the right of this matrix.
+     * The matrices must have the same row count. The result has independent rows.
+     * Their runtime component type is {@code targetElementType} after normalization.
+     * Both operands must have compatible element types, even when empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4230,7 +4169,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * @param other the matrix to stack to the right of this matrix
      * @param targetElementType the exact runtime element type for every result row; primitive scalar
      *        classes are normalized to their wrapper classes
-     * @return a new horizontally stacked matrix with dimensions rowCount × (this.columnCount + other.columnCount)
+     * @return a matrix of shape {@code rowCount x (columnCount + other.columnCount)}
      * @throws IllegalArgumentException if {@code other} is {@code null}, has a different row count, or would make the merged column count
      *         overflow {@code int}, or if {@code targetElementType} is {@code null}, {@code void.class}, has more than 253 array dimensions, or
      *         cannot safely store either operand's runtime element type
@@ -4311,15 +4250,17 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Combines this matrix with another matrix element-wise using the specified function.
-     * The function is applied to corresponding elements at the same positions (i, j) in both matrices.
-     * Both matrices must have the same dimensions. The result matrix has the same element type as this matrix.
-     * The operation may be performed in parallel for large matrices. If parallelized, the supplied function must be thread-safe.
-     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
+     * Combines corresponding cells of two matrices of the same shape.
+     * At each position, {@code zipFunction} receives the values from
+     * this matrix and {@code other}, in that order. The result has independent rows.
+     * The result uses this matrix's runtime element type. To choose another type, use
+     * {@link #zipWith(Matrix, Throwables.BiFunction, Class)}.
+     * The function receives {@code null} cells unchanged and may return {@code null}.
      *
-     * <p><b>&#9888;&#65039; Runtime element type:</b> because the result reuses this matrix's runtime element type, an {@link ArrayStoreException}
-     * is thrown if {@code zipFunction} returns a value that is not assignable to that type. Use
-     * {@link #zipWith(Matrix, Throwables.BiFunction, Class)} with an explicit target type to produce a wider or different type.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code zipFunction} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4333,15 +4274,15 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * m1.zipWith(mismatched, (a, b) -> a + b);   // throws IllegalArgumentException (different shapes)
      * }</pre>
      *
-     * @param <B> the element type of the other matrix
-     * @param <E> the type of exception that the zip function may throw
-     * @param other the other matrix to zip with (must have the same dimensions, must not be {@code null})
-     * @param zipFunction the binary function to apply to corresponding elements (must not be {@code null})
-     * @return a new matrix with the results of the zip function
-     * @throws IllegalArgumentException if {@code other} is {@code null} or its shape differs from this matrix's shape, or if {@code zipFunction}
-     *         is {@code null}
-     * @throws E if {@code zipFunction} throws while processing a visited cell
-     * @throws ArrayStoreException if {@code zipFunction} returns a value that is not assignable to this matrix's runtime element type
+     * @param <B> the element type of the second matrix
+     * @param <E> the type of exception the zip function may throw
+     * @param other the second matrix
+     * @param zipFunction the function to apply to corresponding values
+     * @return a matrix of the combined values with the same shape as the inputs
+     * @throws IllegalArgumentException if an input matrix or {@code zipFunction} is {@code null} or the shapes differ
+     * @throws E if {@code zipFunction} throws while combining values
+     * @throws ArrayStoreException if a combined value is incompatible with the result's runtime element type
+     * @see #zipWith(Matrix, Throwables.BiFunction, Class)
      */
     public <B, E extends Exception> Matrix<T> zipWith(final Matrix<B> other, final Throwables.BiFunction<? super T, ? super B, ? extends T, E> zipFunction)
             throws IllegalArgumentException, E, ArrayStoreException {
@@ -4352,11 +4293,16 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Combines this matrix with another matrix element-wise using the specified function.
-     * The function can return elements of a different type than the input matrices.
-     * The matrices must have the same dimensions. The operation may be performed
-     * in parallel for large matrices. If parallelized, the supplied function must be thread-safe.
-     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
+     * Combines corresponding cells of two matrices of the same shape.
+     * At each position, {@code zipFunction} receives the values from
+     * this matrix and {@code other}, in that order. The result has independent rows.
+     * The result retains the normalized {@code targetElementType} even when empty.
+     * The function receives {@code null} cells unchanged and may return {@code null}.
+     *
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code zipFunction} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4370,20 +4316,19 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * m1.zipWith(mismatched, (a, b) -> a + ":" + b, String.class);   // throws IllegalArgumentException (different shapes)
      * }</pre>
      *
-     * @param <B> the element type of the other matrix
-     * @param <R> the element type of the result matrix
-     * @param <E> the type of exception that the zip function may throw
-     * @param other the other matrix to zip with (must have the same dimensions, must not be {@code null})
-     * @param zipFunction the function to apply to corresponding elements (must not be {@code null})
-     * @param targetElementType the class of the result element type (must not be {@code null}); primitive scalar classes are normalized to their
-     *        wrapper classes
-     * @return a new matrix with the results of the zip function
-     * @throws IllegalArgumentException if {@code other} is {@code null} or its shape differs from this matrix's shape, if {@code zipFunction} is
-     *         {@code null}, if {@code targetElementType} is {@code null} or {@code void.class}, or if adding two array dimensions to
-     *         {@code targetElementType} would exceed the JVM limit of 255
-     * @throws E if {@code zipFunction} throws while processing a visited cell
-     * @throws ArrayStoreException if the {@code zipFunction} result for a visited cell is not assignable to {@code targetElementType} after
-     *         primitive scalar normalization
+     * @param <B> the element type of the second matrix
+     * @param <R> the element type of the result
+     * @param <E> the type of exception the zip function may throw
+     * @param other the second matrix
+     * @param zipFunction the function to apply to corresponding values
+     * @param targetElementType the runtime element type for the result, with primitive scalar types
+     *        normalized to their wrapper classes
+     * @return a matrix of the combined values with the same shape as the inputs
+     * @throws IllegalArgumentException if an input matrix or {@code zipFunction} is {@code null} or the shapes differ,
+     *         or if {@code targetElementType} is {@code null}, {@code void.class} or an array type with at least 254 dimensions
+     * @throws E if {@code zipFunction} throws while combining values
+     * @throws ArrayStoreException if a combined value is incompatible with the result's runtime element type
+     * @see #zipWith(Matrix, Throwables.BiFunction)
      */
     public <B, R, E extends Exception> Matrix<R> zipWith(final Matrix<B> other, final Throwables.BiFunction<? super T, ? super B, ? extends R, E> zipFunction,
             final Class<R> targetElementType) throws IllegalArgumentException, E, ArrayStoreException {
@@ -4461,15 +4406,17 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Combines three matrices element-wise using the specified ternary function.
-     * The function is applied to corresponding elements from all three matrices.
-     * All matrices must have the same dimensions. The operation may be performed
-     * in parallel for large matrices. If parallelized, the supplied function must be thread-safe.
-     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
+     * Combines corresponding cells of three matrices of the same shape.
+     * At each position, {@code zipFunction} receives the values from
+     * this matrix, {@code other} and {@code third}, in that order. The result has independent rows.
+     * The result uses this matrix's runtime element type. To choose another type, use
+     * {@link #zipWith(Matrix, Matrix, Throwables.TriFunction, Class)}.
+     * The function receives {@code null} cells unchanged and may return {@code null}.
      *
-     * <p><b>&#9888;&#65039; Runtime element type:</b> because the result reuses this matrix's runtime element type, an {@link ArrayStoreException}
-     * is thrown if {@code zipFunction} returns a value that is not assignable to that type. Use
-     * {@link #zipWith(Matrix, Matrix, Throwables.TriFunction, Class)} with an explicit target type to produce a wider or different type.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code zipFunction} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4486,16 +4433,15 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      *
      * @param <B> the element type of the second matrix
      * @param <C> the element type of the third matrix
-     * @param <E> the type of exception that the zip function may throw
-     * @param other the second matrix to zip with (must have the same dimensions, must not be {@code null})
-     * @param third the third matrix to zip with (must have the same dimensions, must not be {@code null})
-     * @param zipFunction the function to apply to corresponding elements (must not be {@code null})
-     * @return a new matrix with the results of the zip function
-     * @throws IllegalArgumentException if {@code other} is {@code null} or its shape differs from this matrix's shape, if {@code third} is
-     *         {@code null} or its shape differs from this matrix's shape, or if {@code zipFunction} is {@code null}
-     * @throws E if {@code zipFunction} throws while processing a visited cell
-     * @throws ArrayStoreException if {@code zipFunction} returns a value that is not assignable to this matrix's runtime element type (use
-     *         {@link #zipWith(Matrix, Matrix, Throwables.TriFunction, Class)} with an explicit target type to avoid this)
+     * @param <E> the type of exception the zip function may throw
+     * @param other the second matrix
+     * @param third the third matrix
+     * @param zipFunction the function to apply to corresponding values
+     * @return a matrix of the combined values with the same shape as the inputs
+     * @throws IllegalArgumentException if an input matrix or {@code zipFunction} is {@code null} or the shapes differ
+     * @throws E if {@code zipFunction} throws while combining values
+     * @throws ArrayStoreException if a combined value is incompatible with the result's runtime element type
+     * @see #zipWith(Matrix, Matrix, Throwables.TriFunction, Class)
      */
     public <B, C, E extends Exception> Matrix<T> zipWith(final Matrix<B> other, final Matrix<C> third,
             final Throwables.TriFunction<? super T, ? super B, ? super C, ? extends T, E> zipFunction) throws IllegalArgumentException, E, ArrayStoreException {
@@ -4506,11 +4452,16 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Combines three matrices element-wise using the specified ternary function.
-     * The function can return elements of a different type than the input matrices.
-     * All matrices must have the same dimensions. The operation may be performed
-     * in parallel for large matrices. If parallelized, the supplied function must be thread-safe.
-     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
+     * Combines corresponding cells of three matrices of the same shape.
+     * At each position, {@code zipFunction} receives the values from
+     * this matrix, {@code other} and {@code third}, in that order. The result has independent rows.
+     * The result retains the normalized {@code targetElementType} even when empty.
+     * The function receives {@code null} cells unchanged and may return {@code null}.
+     *
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code zipFunction} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4527,20 +4478,19 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      *
      * @param <B> the element type of the second matrix
      * @param <C> the element type of the third matrix
-     * @param <R> the element type of the result matrix
-     * @param <E> the type of exception that the zip function may throw
-     * @param other the second matrix to zip with (must have the same dimensions, must not be {@code null})
-     * @param third the third matrix to zip with (must have the same dimensions, must not be {@code null})
-     * @param zipFunction the function to apply to corresponding elements (must not be {@code null})
-     * @param targetElementType the class of the result element type (must not be {@code null}); primitive scalar classes are normalized to their
-     *        wrapper classes
-     * @return a new matrix with the results of the zip function
-     * @throws IllegalArgumentException if {@code other} is {@code null} or its shape differs from this matrix's shape, if {@code third} is
-     *         {@code null} or its shape differs from this matrix's shape, if {@code zipFunction} is {@code null}, if {@code targetElementType} is
-     *         {@code null} or {@code void.class}, or if adding two array dimensions to {@code targetElementType} would exceed the JVM limit of 255
-     * @throws E if {@code zipFunction} throws while processing a visited cell
-     * @throws ArrayStoreException if the {@code zipFunction} result for a visited cell is not assignable to {@code targetElementType} after
-     *         primitive scalar normalization
+     * @param <R> the element type of the result
+     * @param <E> the type of exception the zip function may throw
+     * @param other the second matrix
+     * @param third the third matrix
+     * @param zipFunction the function to apply to corresponding values
+     * @param targetElementType the runtime element type for the result, with primitive scalar types
+     *        normalized to their wrapper classes
+     * @return a matrix of the combined values with the same shape as the inputs
+     * @throws IllegalArgumentException if an input matrix or {@code zipFunction} is {@code null} or the shapes differ,
+     *         or if {@code targetElementType} is {@code null}, {@code void.class} or an array type with at least 254 dimensions
+     * @throws E if {@code zipFunction} throws while combining values
+     * @throws ArrayStoreException if a combined value is incompatible with the result's runtime element type
+     * @see #zipWith(Matrix, Matrix, Throwables.TriFunction)
      */
     public <B, C, R, E extends Exception> Matrix<R> zipWith(final Matrix<B> other, final Matrix<C> third,
             final Throwables.TriFunction<? super T, ? super B, ? super C, ? extends R, E> zipFunction, final Class<R> targetElementType)
@@ -4625,10 +4575,11 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns the {@code min(rowCount, columnCount)} elements on the main diagonal.
-     *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does
-     * not snapshot cell values. Changes made before an element is read are visible in the traversal.</p>
+     * Returns a stream of the main diagonal elements in top-to-bottom order.
+     * The diagonal starts at the upper-left corner and follows {@code (i, i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4642,7 +4593,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * rectangular.mainDiagonalStream().toList(); // returns [1, 5]
      * }</pre>
      *
-     * @return a {@link Stream} of diagonal elements from top-left to bottom-right, or an empty stream if the matrix is empty
+     * @return a stream of {@code min(rowCount, columnCount)} elements, empty if either dimension is zero
+     * @see #mainDiagonalCopy()
+     * @see #mainDiagonalPoints()
      */
     @Override
     public Stream<T> mainDiagonalStream() {
@@ -4650,11 +4603,11 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns the {@code min(rowCount, columnCount)} elements on the anti-diagonal,
-     * starting at the upper-right corner.
-     *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does
-     * not snapshot cell values. Changes made before an element is read are visible in the traversal.</p>
+     * Returns a stream of the anti-diagonal elements in top-to-bottom order.
+     * The diagonal starts at the upper-right corner and follows {@code (i, columnCount - 1 - i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4668,7 +4621,9 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * rectangular.antiDiagonalStream().toList(); // returns [3, 5]
      * }</pre>
      *
-     * @return a {@link Stream} of anti-diagonal elements from top-right to bottom-left, or an empty stream if the matrix is empty
+     * @return a stream of {@code min(rowCount, columnCount)} elements, empty if either dimension is zero
+     * @see #antiDiagonalCopy()
+     * @see #antiDiagonalPoints()
      */
     @Override
     public Stream<T> antiDiagonalStream() {
@@ -4790,12 +4745,11 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
 
     /**
      * Returns a stream of all elements in row-major order.
-     * Elements are streamed row by row from left to right, starting from the
-     * top-left corner and proceeding to the bottom-right corner.
+     * The stream visits rows from top to bottom and reads each row from left to right.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does
-     * not snapshot cell values. Changes made before an element is read are visible in the traversal.
-     * Terminal array or list materialization (such as {@code toList()} or {@code toArray(...)}) throws
+     * <p>Calling {@code toArray(...)} or {@code toList()} directly on this stream throws
      * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -4807,7 +4761,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * empty.rowMajorStream().count();      // returns 0 (empty stream)
      * }</pre>
      *
-     * @return a {@link Stream} of all elements in row-major order, or an empty stream if the matrix is empty
+     * @return a stream of the elements, empty if the matrix is empty
+     * @see #rowMajorStream(int, int)
+     * @see #rowStreams()
+     * @see #rowMajorPoints()
      */
     @Override
     public Stream<T> rowMajorStream() {
@@ -4815,12 +4772,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns a stream of elements from a range of rows in row-major order.
-     * Elements are streamed row by row from left to right within the specified row range.
+     * Returns a stream of elements from the rows in {@code [fromRowIndex, toRowIndex)} in row-major order.
+     * The stream visits rows from top to bottom and reads each row from left to right.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does
-     * not snapshot cell values. Changes made before an element is read are visible in the traversal.
-     * Terminal array or list materialization (such as {@code toList()} or {@code toArray(...)}) throws
+     * <p>Calling {@code toArray(...)} or {@code toList()} directly on this stream throws
      * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -4833,8 +4790,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      *
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
-     * @return a {@link Stream} of elements from the specified row range, or an empty stream if the matrix is empty or the range is empty
-     * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount}, or {@code fromRowIndex > toRowIndex}
+     * @return a stream of the selected elements, empty if the range or the matrix is empty
+     * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
+     *         or {@code fromRowIndex > toRowIndex}
+     * @see #rowMajorStream()
+     * @see #rowStreams(int, int)
+     * @see #rowMajorPoints(int, int)
      */
     @Override
     public Stream<T> rowMajorStream(final int fromRowIndex, final int toRowIndex) throws IndexOutOfBoundsException {
@@ -5052,12 +5013,11 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
 
     /**
      * Returns a stream of all elements in column-major order.
-     * Elements are streamed column by column from top to bottom, starting from
-     * the leftmost column and proceeding to the rightmost column.
+     * The stream visits columns from left to right and reads each column from top to bottom.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does
-     * not snapshot cell values. Changes made before an element is read are visible in the traversal.
-     * Terminal array or list materialization (such as {@code toList()} or {@code toArray(...)}) throws
+     * <p>Calling {@code toArray(...)} or {@code toList()} directly on this stream throws
      * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -5069,7 +5029,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * empty.columnMajorStream().count();      // returns 0 (empty stream)
      * }</pre>
      *
-     * @return a {@link Stream} of all elements in column-major order, or an empty stream if the matrix is empty
+     * @return a stream of the elements, empty if the matrix is empty
+     * @see #columnMajorStream(int, int)
+     * @see #columnStreams()
+     * @see #columnMajorPoints()
      */
     @Override
     public Stream<T> columnMajorStream() {
@@ -5077,12 +5040,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns a stream of elements from a range of columns in column-major order.
-     * Elements are streamed column by column from top to bottom within the specified column range.
+     * Returns a stream of elements from the columns in {@code [fromColumnIndex, toColumnIndex)} in column-major order.
+     * The stream visits columns from left to right and reads each column from top to bottom.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does
-     * not snapshot cell values. Changes made before an element is read are visible in the traversal.
-     * Terminal array or list materialization (such as {@code toList()} or {@code toArray(...)}) throws
+     * <p>Calling {@code toArray(...)} or {@code toList()} directly on this stream throws
      * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -5095,9 +5058,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      *
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @return a {@link Stream} of elements from the specified column range, or an empty stream if the matrix is empty or the range is empty
-     * @throws IndexOutOfBoundsException if {@code fromColumnIndex < 0}, {@code toColumnIndex > columnCount}, or {@code fromColumnIndex >
-     *         toColumnIndex}
+     * @return a stream of the selected elements, empty if the range or the matrix is empty
+     * @throws IndexOutOfBoundsException if {@code fromColumnIndex < 0}, {@code toColumnIndex > columnCount},
+     *         or {@code fromColumnIndex > toColumnIndex}
+     * @see #columnMajorStream()
+     * @see #columnStreams(int, int)
+     * @see #columnMajorPoints(int, int)
      */
     @Override
     public Stream<T> columnMajorStream(final int fromColumnIndex, final int toColumnIndex) throws IndexOutOfBoundsException {
@@ -5413,16 +5379,15 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns a stream of streams, where each inner stream represents a row.
-     * The outer stream iterates over rows from top to bottom, and each inner stream
-     * provides the elements of that row from left to right.
+     * Returns one stream per row, from top to bottom.
+     * Each inner stream reads its row from left to right.
      *
-     * <p>This yields one stream per row. To instead stream the elements of a single row as one
-     * flat stream, use {@link #rowMajorStream(int, int) rowMajorStream(rowIndex, rowIndex + 1)}.</p>
+     * <p>Each inner stream stays attached to the row array selected when the outer stream
+     * produces it, even after {@link #flipVerticallyInPlace()}. Changes to unread cells
+     * in that array remain visible.</p>
      *
-     * <p>Each nonempty inner stream stays attached to the row selected when the outer stream
-     * produces it. Later row swaps leave that choice unchanged. Updates to unconsumed cells
-     * in the selected row remain visible.</p>
+     * <p>For a single row as a flat stream, use
+     * {@link #rowMajorStream(int, int) rowMajorStream(rowIndex, rowIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5434,9 +5399,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * empty.rowStreams().count();                              // returns 0
      * }</pre>
      *
-     * @return one inner stream per logical row; an {@code N x 0} matrix therefore returns
-     *         {@code N} empty inner streams
+     * @return one stream per row, with empty inner streams when there are no columns
      * @see #rowMajorStream(int, int)
+     * @see #rowStreams(int, int)
+     * @see #rowPoints()
      */
     @Override
     public Stream<Stream<T>> rowStreams() {
@@ -5444,13 +5410,15 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns a stream of streams for a range of rows.
-     * The outer stream iterates over rows in the specified range, and each inner stream
-     * provides the elements of that row from left to right.
+     * Returns one stream per row in {@code [fromRowIndex, toRowIndex)}, from top to bottom.
+     * Each inner stream reads its row from left to right.
      *
-     * <p>Each nonempty inner stream stays attached to the row selected when the outer stream
-     * produces it. Later row swaps leave that choice unchanged. Updates to unconsumed cells
-     * in the selected row remain visible.</p>
+     * <p>Each inner stream stays attached to the row array selected when the outer stream
+     * produces it, even after {@link #flipVerticallyInPlace()}. Changes to unread cells
+     * in that array remain visible.</p>
+     *
+     * <p>For a single row as a flat stream, use
+     * {@link #rowMajorStream(int, int) rowMajorStream(rowIndex, rowIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5462,8 +5430,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      *
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
-     * @return a {@link Stream} of row streams for the specified range, with one inner stream per row
-     * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount}, or {@code fromRowIndex > toRowIndex}
+     * @return one stream per selected row, with empty inner streams when there are no columns
+     * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
+     *         or {@code fromRowIndex > toRowIndex}
+     * @see #rowMajorStream(int, int)
+     * @see #rowStreams()
+     * @see #rowPoints(int, int)
      */
     @Override
     public Stream<Stream<T>> rowStreams(final int fromRowIndex, final int toRowIndex) throws IndexOutOfBoundsException {
@@ -5482,15 +5454,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns a stream of streams, where each inner stream represents a column.
-     * The outer stream iterates over columns from left to right, and each inner stream
-     * provides the elements of that column from top to bottom.
+     * Returns one stream per column, from left to right.
+     * Each inner stream reads its column from top to bottom.
      *
-     * <p>This yields one stream per column. To instead stream the elements of a single column as one
-     * flat stream, use {@link #columnMajorStream(int, int) columnMajorStream(columnIndex, columnIndex + 1)}.</p>
+     * <p>Each inner stream reads its column from the matrix as it goes. Changes to unread
+     * cells and changes to row order, including {@link #flipVerticallyInPlace()}, remain visible.</p>
      *
-     * <p>Each inner stream reads its column from this matrix as it is consumed, so cell changes
-     * and row swaps made before an element is read are visible. No cell values are snapshotted.</p>
+     * <p>For a single column as a flat stream, use
+     * {@link #columnMajorStream(int, int) columnMajorStream(columnIndex, columnIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5502,9 +5473,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * zeroByThree.columnStreams().count();                        // returns 3 (three empty inner streams)
      * }</pre>
      *
-     * @return one inner stream per logical column; a {@code 0 x N} matrix therefore returns
-     *         {@code N} empty inner streams
+     * @return one stream per column, with empty inner streams when there are no rows
      * @see #columnMajorStream(int, int)
+     * @see #columnStreams(int, int)
+     * @see #columnPoints()
      */
     @Override
     public Stream<Stream<T>> columnStreams() {
@@ -5512,12 +5484,14 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns a stream of streams for a range of columns.
-     * The outer stream iterates over columns in the specified range, and each inner stream
-     * provides the elements of that column from top to bottom.
+     * Returns one stream per column in {@code [fromColumnIndex, toColumnIndex)}, from left to right.
+     * Each inner stream reads its column from top to bottom.
      *
-     * <p>Each inner stream reads its column from this matrix as it is consumed, so cell changes
-     * and row swaps made before an element is read are visible. No cell values are snapshotted.</p>
+     * <p>Each inner stream reads its column from the matrix as it goes. Changes to unread
+     * cells and changes to row order, including {@link #flipVerticallyInPlace()}, remain visible.</p>
+     *
+     * <p>For a single column as a flat stream, use
+     * {@link #columnMajorStream(int, int) columnMajorStream(columnIndex, columnIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5529,10 +5503,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      *
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @return one inner stream per column in the specified range, including empty inner streams
-     *         when this matrix has zero rows
-     * @throws IndexOutOfBoundsException if {@code fromColumnIndex < 0}, {@code toColumnIndex > columnCount}, or {@code fromColumnIndex >
-     *         toColumnIndex}
+     * @return one stream per selected column, with empty inner streams when there are no rows
+     * @throws IndexOutOfBoundsException if {@code fromColumnIndex < 0}, {@code toColumnIndex > columnCount},
+     *         or {@code fromColumnIndex > toColumnIndex}
+     * @see #columnMajorStream(int, int)
+     * @see #columnStreams()
+     * @see #columnPoints(int, int)
      */
     @Override
     public Stream<Stream<T>> columnStreams(final int fromColumnIndex, final int toColumnIndex) throws IndexOutOfBoundsException {
@@ -5568,13 +5544,13 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Applies the given action to each element in the matrix.
-     * Elements are processed in row-major order (row by row, left to right) when executed sequentially.
+     * Calls {@code action} with the cell value, including {@code null}
+     * for each cell in this matrix.
      *
-     * <p>The operation may be parallelized internally for large matrices to improve performance,
-     * based on internal heuristics. If parallelized, the order of execution is not guaranteed and
-     * {@code action} must be thread-safe. On successful completion, all elements are processed exactly once.
-     * If the action throws, some elements may not be visited.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code action} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5592,25 +5568,26 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.forEach((Throwables.Consumer<Integer, RuntimeException>) null);   // throws IllegalArgumentException (null action)
      * }</pre>
      *
-     * @param <E> the type of exception that the action may throw
-     * @param action the action to be performed for each element; receives each element value
+     * @param <E> the type of exception the action may throw
+     * @param action the action to perform for each cell
      * @throws IllegalArgumentException if {@code action} is {@code null}
-     * @throws E if {@code action} throws while processing a visited cell
+     * @throws E if {@code action} throws while processing a cell
      * @see #forEach(int, int, int, int, Throwables.Consumer)
+     * @see #map(Throwables.UnaryOperator)
+     * @see #updateAll(Throwables.UnaryOperator)
      */
     public <E extends Exception> void forEach(final Throwables.Consumer<? super T, E> action) throws IllegalArgumentException, E {
         forEach(0, rowCount, 0, columnCount, action);
     }
 
     /**
-     * Applies the given action to each element in the specified sub-matrix region.
-     * Elements are processed in row-major order within the specified bounds when executed sequentially.
+     * Calls {@code action} with the cell value, including {@code null}
+     * for each cell in the specified rectangular region.
      *
-     * <p>This method allows for processing a rectangular subset of the matrix.
-     * The operation may be parallelized internally if the sub-matrix is large enough
-     * to benefit from parallel processing; if parallelized, the order in which elements are
-     * visited is unspecified and the action must be thread-safe. On successful completion, every element
-     * in the region is visited exactly once. If the action throws, some elements may not be visited.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code action} must be thread-safe.
+     * On normal completion, each selected cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5630,16 +5607,18 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * matrix.forEach(0, 5, 0, 2, value -> {});   // throws IndexOutOfBoundsException (toRowIndex out of range)
      * }</pre>
      *
-     * @param <E> the type of exception that the action may throw
+     * @param <E> the type of exception the action may throw
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @param action the action to be performed for each element; receives each element value
-     * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount}, or {@code fromRowIndex > toRowIndex}; if
-     *         {@code fromColumnIndex < 0}, {@code toColumnIndex > columnCount}, or {@code fromColumnIndex > toColumnIndex}
+     * @param action the action to perform for each selected cell
+     * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
+     *         {@code fromRowIndex > toRowIndex}, {@code fromColumnIndex < 0},
+     *         {@code toColumnIndex > columnCount}, or {@code fromColumnIndex > toColumnIndex}
      * @throws IllegalArgumentException if {@code action} is {@code null}
-     * @throws E if {@code action} throws while processing a visited cell
+     * @throws E if {@code action} throws while processing a cell
+     * @see #forEach(Throwables.Consumer)
      */
     public <E extends Exception> void forEach(final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex,
             final Throwables.Consumer<? super T, E> action) throws IndexOutOfBoundsException, IllegalArgumentException, E {

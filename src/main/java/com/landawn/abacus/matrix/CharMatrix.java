@@ -42,13 +42,16 @@ import com.landawn.abacus.util.stream.Stream;
  * directions. Replacing a row in the caller's outer array leaves the matrix unchanged.
  * {@link #copyOf(char[]...)} copies each row separately, even when a row appears more than once.</p>
  *
- * <p>Row and column indexes start at zero. {@link #resize(int, int)} and
- * {@link #reshapeAndPad(int, int)} fill new cells with {@code '\0'} (NUL). {@link #reshape(int, int)}
- * preserves the cell count.</p>
+ * <p>Row and column indexes start at zero. Row and column ranges include the start and
+ * exclude the end. {@link #rowView(int)} shares a row with the matrix.
+ * {@link #rowCopy(int)} and {@link #columnCopy(int)} return independent arrays.</p>
+ *
+ * <p>{@link #resize(int, int)} and {@link #reshapeAndPad(int, int)} fill new cells with
+ * {@code '\0'} (NUL). {@link #reshape(int, int)} preserves the cell count.</p>
  *
  * <p>Maps and conversions allocate independent rows and preserve both dimensions, including
  * {@code 0 x N} and {@code N x 0}. A {@code 0 x 0} primitive result uses the result type's
- * shared {@link #empty()} instance.</p>
+ * shared empty instance, such as {@link #empty()} for this type.</p>
  *
  * <h2>Arithmetic and reductions</h2>
  *
@@ -124,11 +127,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     private static final char[] HEX_DIGITS = "0123456789ABCDEF".toCharArray();
 
     /**
-     * Constructs a {@code CharMatrix} backed by the supplied two-dimensional array.
-     *
-     * <p><b>&#9888;&#65039; Shared rows:</b> The outer array is copied, but its row arrays are shared.
-     * Mutating a row element through either view is visible through the other; replacing a row in the
-     * caller's outer array is not. Call {@link #copy()} for independently owned rows.</p>
+     * Constructs a matrix that shares the supplied row arrays.
+     * The constructor copies the outer array. Replacing a row in {@code a} leaves the matrix
+     * unchanged. Changes to a shared row are visible to both the caller and the matrix.
+     * Use {@link #copyOf(char[]...)} for independent rows.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -142,9 +144,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * new CharMatrix(new char[][] {{'a', 'b'}, {'c'}}); // throws IllegalArgumentException (jagged rows)
      * }</pre>
      *
-     * @param a the two-dimensional char array whose rows are shared, must not be {@code null}
-     * @throws IllegalArgumentException if {@code a} is {@code null}, if any row of {@code a} is {@code null}, or if the rows have
-     *         different lengths (i.e. the array is not rectangular), or if two positions reference the same row array
+     * @param a the rectangular array of distinct rows to share
+     * @throws IllegalArgumentException if {@code a} or any row is {@code null}, the rows have different lengths,
+     *         or two positions reference the same row array
+     * @see #wrap(char[]...)
      */
     public CharMatrix(final char[][] a) throws IllegalArgumentException {
         super(a, char.class);
@@ -213,7 +216,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns the shared empty {@code 0x0} matrix instance.
+     * Returns the shared {@code 0 x 0} matrix.
+     * A matrix with only one zero dimension is also empty and retains its other dimension.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -224,19 +228,17 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * boolean sameSingleton = CharMatrix.empty() == CharMatrix.empty(); // true (shared singleton)
      * }</pre>
      *
-     * @return the shared empty {@code CharMatrix} singleton
+     * @return the shared {@code 0 x 0} matrix
+     * @see #isEmpty()
      */
     public static CharMatrix empty() {
         return EMPTY_CHAR_MATRIX;
     }
 
     /**
-     * Wraps the supplied two-dimensional char array as {@code CharMatrix}.
-     *
-     * <p><b>&#9888;&#65039; Shared rows:</b> For an input with at least one row (including {@code N x 0}),
-     * the outer array is copied while its row arrays remain shared. Cell changes are visible in both
-     * directions, but later row replacement in the caller's outer array is not. A zero-row input is
-     * canonicalized to the shared empty matrix.</p>
+     * Wraps the supplied rows in a matrix.
+     * The outer array is copied. Replacing a row in {@code a} leaves the matrix unchanged.
+     * Changes to a shared row are visible to both the caller and the matrix.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -248,10 +250,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.wrap(new char[0][0]).isEmpty(); // returns true
      * }</pre>
      *
-     * @param a the two-dimensional char array to wrap, or zero rows for an empty matrix; must not be {@code null}
-     * @return a new matrix sharing {@code a}'s rows, or the shared empty matrix if {@code a} has no rows ({@code a.length == 0})
-     * @throws IllegalArgumentException if {@code a} is {@code null}, if any row of {@code a} is {@code null}, or if the rows have
-     *         different lengths (i.e. the array is not rectangular), or if two positions reference the same row array
+     * @param a the rectangular array of distinct rows to share
+     * @return a matrix sharing the supplied rows, or {@link #empty()} if {@code a} has no rows
+     * @throws IllegalArgumentException if {@code a} or any row is {@code null}, the rows have different lengths,
+     *         or two positions reference the same row array
+     * @see #copyOf(char[]...)
      */
     public static CharMatrix wrap(final char[]... a) throws IllegalArgumentException {
         N.checkArgNotNull(a, cs.a);
@@ -259,13 +262,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Creates a {@code CharMatrix} that owns a defensive deep copy of the supplied two-dimensional array.
-     *
-     * <p>For an input with at least one row (including {@code N x 0}), unlike {@link #wrap(char[]...)},
-     * which copies the outer array but shares the caller's rows, this factory allocates a new outer array
-     * and clones every row. Subsequent modifications to {@code a} (or its rows) are therefore <b>not</b>
-     * visible through the returned matrix, and vice versa. A zero-row input is canonicalized to the shared
-     * empty matrix, so its outer-array identity is not retained.</p>
+     * Copies the supplied rows into a matrix with independent storage.
+     * Each row is copied separately, so the same input array can appear in multiple positions.
+     * Changing a cell in the input or the matrix leaves the other unchanged.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -278,13 +277,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.copyOf(new char[][] {{'a', 'b'}, {'c'}}); // throws IllegalArgumentException (non-rectangular)
      * }</pre>
      *
-     * <p>Because every row is cloned, an input that repeats the same row array is accepted here,
-     * while {@code wrap(...)} would reject it.</p>
-     *
-     * @param a the two-dimensional char array to copy, or zero rows for an empty matrix; must not be {@code null}
-     * @return a new {@code CharMatrix} backed by a deep copy of {@code a}, or the shared empty matrix if {@code a} has no rows ({@code a.length == 0})
-     * @throws IllegalArgumentException if {@code a} is {@code null}, if any row of {@code a} is {@code null}, or if the rows have
-     *         different lengths (i.e. the array is not rectangular)
+     * @param a the rectangular array of rows to copy
+     * @return a matrix with independent copies of the rows, or {@link #empty()} if {@code a} has no rows
+     * @throws IllegalArgumentException if {@code a} or any row is {@code null} or the rows have different lengths
      * @see #wrap(char[]...)
      * @see #copy()
      */
@@ -306,9 +301,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Creates a new {@code 1 x columnCount} matrix filled with random char values drawn uniformly from
-     * the full unsigned 16-bit range {@code [0, 65535]}. Values are not constrained to printable
-     * characters and may include surrogates and control codes.
+     * Creates a {@code 1 x columnCount} matrix of random {@code char} values.
+     * Values span the full UTF-16 range {@code [0, 65535]}, including control codes and surrogates.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -320,8 +314,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.randomRow(-1);              // throws IllegalArgumentException (negative columnCount)
      * }</pre>
      *
-     * @param columnCount the number of columns in the new matrix; must be {@code >= 0}
-     * @return a new {@code CharMatrix} of dimensions {@code 1 x columnCount} filled with random values
+     * @param columnCount the non-negative number of columns
+     * @return a matrix of shape {@code 1 x columnCount}, including {@code 1 x 0} when the row is empty
      * @throws IllegalArgumentException if {@code columnCount} is negative
      * @see #randomRow(int, RandomGenerator)
      * @see #random(int, int)
@@ -331,11 +325,13 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Creates a {@code 1 x columnCount} matrix filled with random char values drawn uniformly from
-     * the full unsigned 16-bit range {@code [0, 65535]} using the caller-supplied random source.
-     * Supplying the source makes generation reproducible when it has a fixed seed. Values are not
-     * constrained to printable characters and may include surrogates and control codes.
-     * A {@code columnCount} of {@code 0} produces a shape-preserving {@code 1 x 0} matrix.
+     * Creates a {@code 1 x columnCount} matrix of random {@code char} values using the supplied generator.
+     * Values span the full UTF-16 range {@code [0, 65535]}, including control codes and surrogates.
+     *
+     * <p>Each cell uses one call to {@link RandomGenerator#nextInt(int) nextInt(65536)}
+     * from left to right.
+     * An empty matrix consumes no random values. Use a deterministically seeded generator
+     * for reproducible results.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -347,11 +343,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.randomRow(5, null);                                    // throws IllegalArgumentException
      * }</pre>
      *
-     * @param columnCount the number of columns; must be non-negative
-     * @param randomGenerator the random source; must not be {@code null}
-     * @return a new {@code 1 x columnCount} matrix filled with random values, including a shape-preserving {@code 1 x 0} result
-     * @throws IllegalArgumentException if {@code columnCount} is negative, or if {@code randomGenerator} is {@code null}
-     * @throws RuntimeException if {@code randomGenerator.nextInt(int)} fails while generating a matrix element
+     * @param columnCount the non-negative number of columns
+     * @param randomGenerator the source of random values
+     * @return a matrix of shape {@code 1 x columnCount}, including {@code 1 x 0} when the row is empty
+     * @throws IllegalArgumentException if {@code columnCount} is negative or {@code randomGenerator} is {@code null}
+     * @throws RuntimeException if the generator throws while producing a value
      * @see #randomRow(int)
      * @see #random(int, int, RandomGenerator)
      */
@@ -360,9 +356,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Creates a new matrix of the specified dimensions filled with random char values drawn
-     * uniformly from the full unsigned 16-bit range {@code [0, 65535]}. Values are not
-     * constrained to printable characters and may include surrogates and control codes.
+     * Creates a {@code rowCount x columnCount} matrix of random {@code char} values.
+     * Values span the full UTF-16 range {@code [0, 65535]}, including control codes and surrogates.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -375,11 +370,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.random(0, 3).columnCount(); // returns 3 (shape is preserved)
      * }</pre>
      *
-     * @param rowCount the number of rows in the new matrix; must be {@code >= 0}
-     * @param columnCount the number of columns in the new matrix; must be {@code >= 0}
-     * @return a new {@code CharMatrix} of dimensions {@code rowCount x columnCount} filled with random values,
-     *         or the shared {@link #empty()} instance when both dimensions are zero
-     * @throws IllegalArgumentException if {@code rowCount} or {@code columnCount} is negative
+     * @param rowCount the non-negative number of rows
+     * @param columnCount the non-negative number of columns
+     * @return a matrix of shape {@code rowCount x columnCount}, or {@link #empty()} when both dimensions are zero
+     * @throws IllegalArgumentException if either dimension is negative
      * @see #random(int, int, RandomGenerator)
      * @see #randomRow(int)
      */
@@ -435,14 +429,13 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Creates a matrix of random UTF-16 code units drawn uniformly from the full unsigned 16-bit
-     * range {@code [0, 65535]} using the caller-supplied random source. Values are drawn in row-major
-     * order (row by row, left to right) via {@link RandomGenerator#nextInt(int)}, making generation
-     * reproducible when the source has a fixed seed. Values are not constrained to printable
-     * characters and may include surrogates and control codes.
+     * Creates a {@code rowCount x columnCount} matrix of random {@code char} values using the supplied generator.
+     * Values span the full UTF-16 range {@code [0, 65535]}, including control codes and surrogates.
      *
-     * <p>A {@code 0 x 0} shape returns the shared {@link #empty()} singleton, while {@code 0 x N}
-     * and {@code N x 0} shapes are preserved with independent row storage.</p>
+     * <p>Each cell uses one call to {@link RandomGenerator#nextInt(int) nextInt(65536)}
+     * in row-major order.
+     * An empty matrix consumes no random values. Use a deterministically seeded generator
+     * for reproducible results.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -456,13 +449,12 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.random(2, 3, null);                                            // throws IllegalArgumentException
      * }</pre>
      *
-     * @param rowCount the number of rows; must be non-negative
-     * @param columnCount the number of columns; must be non-negative
-     * @param randomGenerator the random source; must not be {@code null}
-     * @return a matrix with the requested shape: the shared {@link #empty()} singleton for {@code 0 x 0},
-     *         otherwise a new matrix (preserving {@code 0 x N} and {@code N x 0} shapes)
-     * @throws IllegalArgumentException if {@code rowCount} or {@code columnCount} is negative, or if {@code randomGenerator} is {@code null}
-     * @throws RuntimeException if {@code randomGenerator.nextInt(int)} fails while generating a matrix element
+     * @param rowCount the non-negative number of rows
+     * @param columnCount the non-negative number of columns
+     * @param randomGenerator the source of random values
+     * @return a matrix of shape {@code rowCount x columnCount}, or {@link #empty()} when both dimensions are zero
+     * @throws IllegalArgumentException if either dimension is negative or {@code randomGenerator} is {@code null}
+     * @throws RuntimeException if the generator throws while producing a value
      * @see #random(int, int)
      * @see #randomRow(int, RandomGenerator)
      */
@@ -496,9 +488,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Creates a single-row {@code CharMatrix} containing a half-open range of char values.
-     * The range is {@code [startInclusive, endExclusive)} with an implicit step of {@code +1}.
-     * If {@code endExclusive <= startInclusive}, a {@code 1x0} matrix is returned.
+     * Creates a single row of consecutive values starting at {@code startInclusive} with increment {@code 1}.
+     * The row excludes {@code endExclusive}.
+     * The result has shape {@code 1 x 0} if {@code startInclusive >= endExclusive}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -509,9 +501,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * int descendingBoundsLength = CharMatrix.range('e', 'a').rowView(0).length; // 0 (empty: end < start)
      * }</pre>
      *
-     * @param startInclusive the starting char value (inclusive)
-     * @param endExclusive the ending char value (exclusive)
-     * @return a single-row {@code CharMatrix} containing the range of values
+     * @param startInclusive the starting value (inclusive)
+     * @param endExclusive the ending value (exclusive)
+     * @return a matrix with one row containing the generated values
+     * @see #rangeClosed(char, char)
      */
     public static CharMatrix range(final char startInclusive, final char endExclusive) {
         final char[] row = ownedRangeRow(Array.range(startInclusive, endExclusive));
@@ -519,11 +512,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Creates a single-row {@code CharMatrix} containing the half-open range
-     * {@code [startInclusive, endExclusive)} stepped by {@code step}.
-     * Supports both ascending (positive step) and descending (negative step) sequences.
-     * If {@code startInclusive == endExclusive} or the step direction does not advance from
-     * {@code startInclusive} toward {@code endExclusive}, a {@code 1x0} matrix is returned.
+     * Creates a single row of values starting at {@code startInclusive} with increment {@code step}.
+     * The row excludes {@code endExclusive}.
+     * A positive step produces ascending values and a negative step produces descending values.
+     * If the step points away from the end, the result has shape {@code 1 x 0}.
+     * Equal bounds produce an empty row for any nonzero step.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -534,11 +527,12 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.range('a', 'z', 0);                                               // throws IllegalArgumentException (step is zero)
      * }</pre>
      *
-     * @param startInclusive the starting char value (inclusive)
-     * @param endExclusive the ending char value (exclusive)
-     * @param step the step size (must not be zero; can be positive or negative)
-     * @return a new {@code 1xn} {@code CharMatrix} of values from {@code startInclusive} stepped by {@code step}
+     * @param startInclusive the starting value (inclusive)
+     * @param endExclusive the ending value (exclusive)
+     * @param step the nonzero increment
+     * @return a matrix with one row containing the generated values
      * @throws IllegalArgumentException if {@code step} is zero
+     * @see #rangeClosed(char, char, int)
      */
     public static CharMatrix range(final char startInclusive, final char endExclusive, final int step) throws IllegalArgumentException {
         N.checkArgument(step != 0, "Parameter '{}' cannot be zero", cs.step);
@@ -547,9 +541,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Creates a single-row {@code CharMatrix} containing a closed range of char values.
-     * The range is {@code [startInclusive, endInclusive]} with an implicit step of {@code +1}.
-     * If {@code endInclusive < startInclusive}, a {@code 1x0} matrix is returned.
+     * Creates a single row of consecutive values starting at {@code startInclusive} with increment {@code 1}.
+     * The row includes {@code endInclusive}.
+     * The result has shape {@code 1 x 0} if {@code startInclusive > endInclusive}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -560,9 +554,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * int adjacentDescendingBoundsLength = CharMatrix.rangeClosed('b', 'a').rowView(0).length; // 0 (end < start)
      * }</pre>
      *
-     * @param startInclusive the starting char value (inclusive)
-     * @param endInclusive the ending char value (inclusive)
-     * @return a single-row {@code CharMatrix} containing the range of values
+     * @param startInclusive the starting value (inclusive)
+     * @param endInclusive the ending value (inclusive)
+     * @return a matrix with one row containing the generated values
+     * @see #range(char, char)
      */
     public static CharMatrix rangeClosed(final char startInclusive, final char endInclusive) {
         final char[] row = ownedRangeRow(Array.rangeClosed(startInclusive, endInclusive));
@@ -570,12 +565,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Creates a single-row {@code CharMatrix} containing the closed range
-     * {@code [startInclusive, endInclusive]} stepped by {@code step}.
-     * Supports both ascending (positive step) and descending (negative step) sequences.
-     * If the step direction does not advance from {@code startInclusive} toward a different {@code endInclusive},
-     * a {@code 1x0} matrix is returned. Equal bounds produce a single element for any nonzero step;
-     * a zero step is rejected even when the bounds are equal.
+     * Creates a single row of values starting at {@code startInclusive} with increment {@code step}.
+     * The row includes {@code endInclusive} only if a step lands on it.
+     * A positive step produces ascending values and a negative step produces descending values.
+     * If the step points away from the end, the result has shape {@code 1 x 0}.
+     * Equal bounds produce one value for any nonzero step.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -587,11 +581,12 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.rangeClosed('a', 'z', 0);                                               // throws IllegalArgumentException (step is zero)
      * }</pre>
      *
-     * @param startInclusive the starting char value (inclusive)
-     * @param endInclusive the ending char value (inclusive, if reachable by stepping)
-     * @param step the step size (must not be zero; can be positive or negative)
-     * @return a new {@code 1xn} {@code CharMatrix} of values from {@code startInclusive} stepped by {@code step}
+     * @param startInclusive the starting value (inclusive)
+     * @param endInclusive the ending value (inclusive if reached)
+     * @param step the nonzero increment
+     * @return a matrix with one row containing the generated values
      * @throws IllegalArgumentException if {@code step} is zero
+     * @see #range(char, char, int)
      */
     public static CharMatrix rangeClosed(final char startInclusive, final char endInclusive, final int step) throws IllegalArgumentException {
         N.checkArgument(step != 0, "Parameter '{}' cannot be zero", cs.step);
@@ -613,9 +608,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Creates a square matrix from the specified main diagonal elements (upper-left to lower-right).
-     * All other elements (off-diagonal) are set to zero (the null character U+0000). The matrix size is n×n where n is the length
-     * of the diagonal array. The main diagonal runs from top-left to bottom-right.
+     * Creates a square matrix by copying {@code mainDiagonal} onto the main diagonal.
+     * The values run from top to bottom starting at the upper-left corner.
+     * All other cells contain {@code '\0'}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -631,10 +626,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * //   {(char) 0, (char) 0, 'c'}
      * }</pre>
      *
-     * @param mainDiagonal the array of main diagonal elements; must not be {@code null}, but may be empty,
-     *        in which case the empty matrix is returned
-     * @return a square matrix with the specified main diagonal (n×n where n = diagonal length),
-     *         or the shared {@link #empty()} instance if {@code mainDiagonal} is empty
+     * @param mainDiagonal the values of the main diagonal, in row order
+     * @return a square matrix of side length {@code mainDiagonal.length}, or {@link #empty()} for an empty array
      * @throws IllegalArgumentException if {@code mainDiagonal} is {@code null}
      * @see #ofAntiDiagonal(char[])
      * @see #ofDiagonals(char[], char[])
@@ -646,9 +639,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Creates a square matrix from the specified anti-diagonal elements (upper-right to lower-left).
-     * All other elements (off-diagonal) are set to zero (the null character U+0000). The matrix size is n×n where n is the length
-     * of the diagonal array. The anti-diagonal runs from top-right to bottom-left.
+     * Creates a square matrix by copying {@code antiDiagonal} onto the anti-diagonal.
+     * The values run from top to bottom starting at the upper-right corner.
+     * All other cells contain {@code '\0'}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -664,10 +657,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * //   {'c', (char) 0, (char) 0}
      * }</pre>
      *
-     * @param antiDiagonal the array of anti-diagonal elements; must not be {@code null}, but may be empty,
-     *        in which case the empty matrix is returned
-     * @return a square matrix with the specified anti-diagonal (n×n where n = diagonal length),
-     *         or the shared {@link #empty()} instance if {@code antiDiagonal} is empty
+     * @param antiDiagonal the values of the anti-diagonal, in row order
+     * @return a square matrix of side length {@code antiDiagonal.length}, or {@link #empty()} for an empty array
      * @throws IllegalArgumentException if {@code antiDiagonal} is {@code null}
      * @see #ofMainDiagonal(char[])
      * @see #ofDiagonals(char[], char[])
@@ -743,14 +734,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Converts a boxed {@link Matrix Matrix&lt;Character&gt;} to a primitive {@code CharMatrix}.
-     * {@code null} values in the input matrix are converted to {@code (char) 0} (the null character).
-     *
-     * <p>This method performs the opposite operation of {@link #boxed()}, converting
-     * from object-based {@code Character} values to primitive {@code char} values. This conversion
-     * improves memory efficiency and performance when working with large matrices.</p>
-     *
-     * <p>The operation may be performed in parallel for large matrices.</p>
+     * Converts a {@code Matrix<Character>} to a primitive {@code CharMatrix}.
+     * Each {@code null} cell becomes {@code '\0'}. The conversion preserves both dimensions
+     * and may run in parallel.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -763,9 +749,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * // null is converted to (char) 0: [['a', 'b'], [(char) 0, 'c']]
      * }</pre>
      *
-     * @param x the boxed {@code Character} matrix to convert; must not be {@code null}
-     * @return a {@code CharMatrix} with the same shape as {@code x}, using the shared {@link #empty()}
-     *         instance for {@code 0 x 0} and independent rows for every other shape
+     * @param x the boxed matrix to convert
+     * @return a matrix with the same shape as {@code x} and independent rows,
+     *         or {@link #empty()} for a {@code 0 x 0} input
      * @throws IllegalArgumentException if {@code x} is {@code null}
      * @throws ClassCastException if an unchecked conversion left a non-null cell of a type other than {@code Character}
      * @see #boxed()
@@ -826,7 +812,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns the element at the specified row and column indices.
+     * Returns the element at {@code (rowIndex, columnIndex)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -840,9 +826,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      *
      * @param rowIndex the row index (0-based)
      * @param columnIndex the column index (0-based)
-     * @return the element at position (rowIndex, columnIndex)
-     * @throws ArrayIndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount},
-     *         or if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
+     * @return the element at {@code (rowIndex, columnIndex)}
+     * @throws ArrayIndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #get(Point)
      */
     public char get(final int rowIndex, final int columnIndex) throws ArrayIndexOutOfBoundsException {
         return a[rowIndex][columnIndex];
@@ -850,7 +837,6 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
 
     /**
      * Returns the element at the specified point.
-     * This is a convenience method that accepts a Point object instead of separate row and column indices.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -862,11 +848,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.get(Point.of(5, 0));      // throws ArrayIndexOutOfBoundsException (out of bounds)
      * }</pre>
      *
-     * @param point the point containing row and column indices (must not be {@code null})
-     * @return the char element at the specified point
+     * @param point the zero-based row and column indexes
+     * @return the element at the specified point
      * @throws IllegalArgumentException if {@code point} is {@code null}
-     * @throws ArrayIndexOutOfBoundsException if {@code point.rowIndex()} is outside {@code [0, rowCount)},
-     *         or if {@code point.columnIndex()} is outside {@code [0, columnCount)}
+     * @throws ArrayIndexOutOfBoundsException if {@code point.rowIndex()} is outside {@code [0, rowCount)}
+     *         or {@code point.columnIndex()} is outside {@code [0, columnCount)}
      * @see #get(int, int)
      */
     public char get(final Point point) throws IllegalArgumentException, ArrayIndexOutOfBoundsException {
@@ -876,7 +862,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Sets the element at the specified row and column indices.
+     * Sets the element at {@code (rowIndex, columnIndex)} to {@code value}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -892,17 +878,17 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      *
      * @param rowIndex the row index (0-based)
      * @param columnIndex the column index (0-based)
-     * @param value the value to set
-     * @throws ArrayIndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount},
-     *         or if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
+     * @param value the value to store
+     * @throws ArrayIndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #set(Point, char)
      */
     public void set(final int rowIndex, final int columnIndex, final char value) throws ArrayIndexOutOfBoundsException {
         a[rowIndex][columnIndex] = value;
     }
 
     /**
-     * Sets the element at the specified point to the given value.
-     * This is a convenience method that accepts a Point object instead of separate row and column indices.
+     * Sets the element at the specified point to {@code value}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -916,11 +902,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.set(Point.of(5, 0), 'z');   // throws ArrayIndexOutOfBoundsException (out of bounds)
      * }</pre>
      *
-     * @param point the point containing row and column indices (must not be {@code null})
-     * @param value the new char value to set at the specified point
+     * @param point the zero-based row and column indexes
+     * @param value the value to store
      * @throws IllegalArgumentException if {@code point} is {@code null}
-     * @throws ArrayIndexOutOfBoundsException if {@code point.rowIndex()} is outside {@code [0, rowCount)},
-     *         or if {@code point.columnIndex()} is outside {@code [0, columnCount)}
+     * @throws ArrayIndexOutOfBoundsException if {@code point.rowIndex()} is outside {@code [0, rowCount)}
+     *         or {@code point.columnIndex()} is outside {@code [0, columnCount)}
      * @see #set(int, int, char)
      */
     public void set(final Point point, final char value) throws IllegalArgumentException, ArrayIndexOutOfBoundsException {
@@ -930,10 +916,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns the element directly above the specified position, or an empty {@link OptionalChar}
-     * if the position is on the top edge of the matrix.
-     * This method provides safe edge handling: an empty {@code OptionalChar} is returned for the top
-     * row instead of an out-of-bounds exception.
+     * Returns the element directly above the specified cell, if present.
+     * The specified cell must be within the matrix.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -945,12 +929,13 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.valueAbove(2, 0);               // throws IndexOutOfBoundsException (row out of range)
      * }</pre>
      *
-     * @param rowIndex the row index of the reference cell (0-based)
-     * @param columnIndex the column index of the reference cell (0-based)
-     * @return an {@link OptionalChar} containing the element at position {@code (rowIndex - 1, columnIndex)},
-     *         or empty if {@code rowIndex == 0}
-     * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount},
-     *         or if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
+     * @param rowIndex the row index (0-based)
+     * @param columnIndex the column index (0-based)
+     * @return an {@link OptionalChar} containing the value at {@code (rowIndex - 1, columnIndex)},
+     *         or an empty result if the specified cell is on the top edge
+     * @throws IndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #adjacent4Points(int, int)
      */
     public OptionalChar valueAbove(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowColumnIndex(rowIndex, columnIndex);
@@ -959,10 +944,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns the element directly below the specified position, or an empty {@link OptionalChar}
-     * if the position is on the bottom edge of the matrix.
-     * This method provides safe edge handling: an empty {@code OptionalChar} is returned for the
-     * bottom row instead of an out-of-bounds exception.
+     * Returns the element directly below the specified cell, if present.
+     * The specified cell must be within the matrix.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -974,12 +957,13 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.valueBelow(2, 0);               // throws IndexOutOfBoundsException (row out of range)
      * }</pre>
      *
-     * @param rowIndex the row index of the reference cell (0-based)
-     * @param columnIndex the column index of the reference cell (0-based)
-     * @return an {@link OptionalChar} containing the element at position {@code (rowIndex + 1, columnIndex)},
-     *         or empty if {@code rowIndex == rowCount - 1}
-     * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount},
-     *         or if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
+     * @param rowIndex the row index (0-based)
+     * @param columnIndex the column index (0-based)
+     * @return an {@link OptionalChar} containing the value at {@code (rowIndex + 1, columnIndex)},
+     *         or an empty result if the specified cell is on the bottom edge
+     * @throws IndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #adjacent4Points(int, int)
      */
     public OptionalChar valueBelow(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowColumnIndex(rowIndex, columnIndex);
@@ -988,10 +972,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns the element directly to the left of the specified position, or an empty
-     * {@link OptionalChar} if the position is on the leftmost edge of the matrix.
-     * This method provides safe edge handling: an empty {@code OptionalChar} is returned for the
-     * leftmost column instead of an out-of-bounds exception.
+     * Returns the element directly to the left of the specified cell, if present.
+     * The specified cell must be within the matrix.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1003,12 +985,13 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.valueLeft(0, 2);                // throws IndexOutOfBoundsException (column out of range)
      * }</pre>
      *
-     * @param rowIndex the row index of the reference cell (0-based)
-     * @param columnIndex the column index of the reference cell (0-based)
-     * @return an {@link OptionalChar} containing the element at position {@code (rowIndex, columnIndex - 1)},
-     *         or empty if {@code columnIndex == 0}
-     * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount},
-     *         or if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
+     * @param rowIndex the row index (0-based)
+     * @param columnIndex the column index (0-based)
+     * @return an {@link OptionalChar} containing the value at {@code (rowIndex, columnIndex - 1)},
+     *         or an empty result if the specified cell is on the left edge
+     * @throws IndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #adjacent4Points(int, int)
      */
     public OptionalChar valueLeft(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowColumnIndex(rowIndex, columnIndex);
@@ -1017,10 +1000,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns the element directly to the right of the specified position, or an empty
-     * {@link OptionalChar} if the position is on the rightmost edge of the matrix.
-     * This method provides safe edge handling: an empty {@code OptionalChar} is returned for the
-     * rightmost column instead of an out-of-bounds exception.
+     * Returns the element directly to the right of the specified cell, if present.
+     * The specified cell must be within the matrix.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1032,12 +1013,13 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.valueRight(0, 2);               // throws IndexOutOfBoundsException (column out of range)
      * }</pre>
      *
-     * @param rowIndex the row index of the reference cell (0-based)
-     * @param columnIndex the column index of the reference cell (0-based)
-     * @return an {@link OptionalChar} containing the element at position {@code (rowIndex, columnIndex + 1)},
-     *         or empty if {@code columnIndex == columnCount - 1}
-     * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount},
-     *         or if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
+     * @param rowIndex the row index (0-based)
+     * @param columnIndex the column index (0-based)
+     * @return an {@link OptionalChar} containing the value at {@code (rowIndex, columnIndex + 1)},
+     *         or an empty result if the specified cell is on the right edge
+     * @throws IndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #adjacent4Points(int, int)
      */
     public OptionalChar valueRight(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowColumnIndex(rowIndex, columnIndex);
@@ -1046,11 +1028,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns the specified row as a live reference to the underlying {@code char[]} storage.
-     *
-     * <p><b>&#9888;&#65039; Live view:</b> This method returns the internal array, not a copy. Modifications to the
-     * returned array will affect the matrix and vice versa. Use {@link #rowCopy(int)} if you need
-     * an independent copy.</p>
+     * Returns the live array backing the specified row.
+     * Changes to the array are visible through the matrix and vice versa. After
+     * {@link #flipVerticallyInPlace()}, the array backs the row at the reflected index.
+     * Use {@link #rowCopy(int)} for an independent array.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1066,10 +1047,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.rowView(2);                      // throws IndexOutOfBoundsException (rowIndex >= rowCount)
      * }</pre>
      *
-     * @param rowIndex the index of the row to retrieve (0-based)
-     * @return the specified row as a direct reference to internal storage
+     * @param rowIndex the row index (0-based)
+     * @return the live row array of length {@code columnCount}
      * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount}
      * @see #rowCopy(int)
+     * @see #unsafeBackingArray()
      */
     @Override
     public char[] rowView(final int rowIndex) throws IndexOutOfBoundsException {
@@ -1079,8 +1061,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns a defensive copy of the specified row as a new {@code char[]}.
-     * Changes to the returned array do not affect this matrix and vice versa.
+     * Returns a copy of the specified row in left-to-right order.
+     * Replacing an entry in the returned array leaves the matrix unchanged.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1096,8 +1078,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.rowCopy(2);                      // throws IndexOutOfBoundsException (rowIndex >= rowCount)
      * }</pre>
      *
-     * @param rowIndex the index of the row to retrieve (0-based)
-     * @return a new char array of length {@code columnCount} containing the values of the specified row
+     * @param rowIndex the row index (0-based)
+     * @return a new array of length {@code columnCount}, empty when there are no columns
      * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount}
      * @see #rowView(int)
      * @see #columnCopy(int)
@@ -1110,11 +1092,12 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns a defensive copy of the specified column as a new {@code char[]}.
+     * Returns a copy of the specified column in top-to-bottom order.
+     * Replacing an entry in the returned array leaves the matrix unchanged.
      *
-     * <p>Unlike {@link #rowView(int)}, this method always returns a new array copy since
-     * columns are not stored contiguously in memory. Modifications to the returned array
-     * will not affect the matrix.</p>
+     * <p>Each row has its own array, so a column spans multiple arrays. To traverse a single
+     * column without copying it, use
+     * {@link #columnMajorStream(int, int) columnMajorStream(columnIndex, columnIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1130,8 +1113,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.columnCopy(3);                   // throws IndexOutOfBoundsException (columnIndex >= columnCount)
      * }</pre>
      *
-     * @param columnIndex the index of the column to retrieve (0-based)
-     * @return a new char array of length {@code rowCount} containing the values of the specified column
+     * @param columnIndex the column index (0-based)
+     * @return a new array of length {@code rowCount}, empty when there are no rows
      * @throws IndexOutOfBoundsException if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
      * @see #rowCopy(int)
      * @see #rowView(int)
@@ -1150,11 +1133,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Sets the values of the specified row by copying from the provided array.
-     * All elements in the row are replaced with values from the provided array.
-     *
-     * <p>The values from the source array are copied into the matrix row.
-     * The source array must have exactly the same length as the number of columns in the matrix.</p>
+     * Copies the values of {@code row} into the specified row.
+     * The existing backing array stays in place, so a previously obtained {@link #rowView(int)}
+     * reflects the new values.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1167,10 +1148,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.setRow(5, new char[] {'x', 'y', 'z'});  // throws IndexOutOfBoundsException (row out of bounds)
      * }</pre>
      *
-     * @param rowIndex the index of the row to set (0-based)
-     * @param row the array of values to copy into the row; must be non-{@code null} and of length {@code columnCount}
+     * @param rowIndex the row index (0-based)
+     * @param row the values to copy, in an array of length {@code columnCount}
      * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount}
-     * @throws IllegalArgumentException if {@code row} is {@code null} or if {@code row.length != columnCount}
+     * @throws IllegalArgumentException if {@code row} is {@code null} or {@code row.length != columnCount}
+     * @see #rowCopy(int)
      */
     public void setRow(final int rowIndex, final char[] row) throws IndexOutOfBoundsException, IllegalArgumentException {
         checkRowIndex(rowIndex);
@@ -1185,14 +1167,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Sets the values of the specified column by copying from the provided array.
-     * All elements in the column are replaced with values from the provided array.
-     *
-     * <p>The values from the source array are copied into the matrix column.
-     * The source array must have exactly the same length as the number of rows in the matrix.</p>
-     *
-     * <p>The supplied array may be one of this matrix's live backing rows (for example a value returned
-     * by {@link #rowView(int)}); the values read are still the ones in place when this method was called.</p>
+     * Copies {@code column} into the specified column from top to bottom.
+     * If {@code column} is a {@link #rowView(int)} of this matrix, the operation uses the
+     * original values even when a write changes an entry that will be read later.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1206,10 +1183,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.setColumn(5, new char[] {'x', 'y'});  // throws IndexOutOfBoundsException (column out of bounds)
      * }</pre>
      *
-     * @param columnIndex the index of the column to set (0-based)
-     * @param column the array of values to copy into the column; must be non-{@code null} and of length {@code rowCount}
+     * @param columnIndex the column index (0-based)
+     * @param column the values to copy, in an array of length {@code rowCount}
      * @throws IndexOutOfBoundsException if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
-     * @throws IllegalArgumentException if {@code column} is {@code null} or if {@code column.length != rowCount}
+     * @throws IllegalArgumentException if {@code column} is {@code null} or {@code column.length != rowCount}
+     * @see #columnCopy(int)
      */
     public void setColumn(final int columnIndex, final char[] column) throws IndexOutOfBoundsException, IllegalArgumentException {
         checkColumnIndex(columnIndex);
@@ -1234,14 +1212,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Updates all elements in a row in-place by applying the specified operator to each element.
-     * This modifies the matrix directly.
-     *
-     * <p>The operator is applied to each element in the specified row sequentially
-     * from left to right (column {@code 0} to column {@code columnCount - 1}).</p>
-     *
-     * <p>If {@code operator} throws, updates already completed are retained; this method does not
-     * roll back changes.</p>
+     * Updates the specified row in place by applying {@code operator} to each element.
+     * The operator runs sequentially from left to right. If an update fails, earlier
+     * updates remain in effect.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1255,13 +1228,12 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.updateRow(0, (Throwables.CharUnaryOperator<RuntimeException>) null); // throws IllegalArgumentException (operator is null)
      * }</pre>
      *
-     * @param <E> the type of exception that the operator may throw
-     * @param rowIndex the index of the row to update (0-based)
-     * @param operator the operator to apply to each element in the row; receives the current
-     *             element value and returns the new value
+     * @param <E> the type of exception the operator may throw
+     * @param rowIndex the row index (0-based)
+     * @param operator the function that maps each current value to its replacement
      * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount}
      * @throws IllegalArgumentException if {@code operator} is {@code null}
-     * @throws E if {@code operator} throws while transforming a matrix element
+     * @throws E if {@code operator} throws while updating the row
      */
     public <E extends Exception> void updateRow(final int rowIndex, final Throwables.CharUnaryOperator<E> operator)
             throws IndexOutOfBoundsException, IllegalArgumentException, E {
@@ -1276,14 +1248,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Updates all elements in a column in-place by applying the specified operator to each element.
-     * This modifies the matrix directly.
-     *
-     * <p>The operator is applied to each element in the specified column sequentially
-     * from top to bottom (row {@code 0} to row {@code rowCount - 1}).</p>
-     *
-     * <p>If {@code operator} throws, updates already completed are retained; this method does not
-     * roll back changes.</p>
+     * Updates the specified column in place by applying {@code operator} to each element.
+     * The operator runs sequentially from top to bottom. If an update fails, earlier
+     * updates remain in effect.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1298,13 +1265,12 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.updateColumn(0, (Throwables.CharUnaryOperator<RuntimeException>) null); // throws IllegalArgumentException (operator is null)
      * }</pre>
      *
-     * @param <E> the type of exception that the operator may throw
-     * @param columnIndex the index of the column to update (0-based)
-     * @param operator the operator to apply to each element in the column; receives the current
-     *             element value and returns the new value
+     * @param <E> the type of exception the operator may throw
+     * @param columnIndex the column index (0-based)
+     * @param operator the function that maps each current value to its replacement
      * @throws IndexOutOfBoundsException if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
      * @throws IllegalArgumentException if {@code operator} is {@code null}
-     * @throws E if {@code operator} throws while transforming a matrix element
+     * @throws E if {@code operator} throws while updating the column
      */
     public <E extends Exception> void updateColumn(final int columnIndex, final Throwables.CharUnaryOperator<E> operator)
             throws IndexOutOfBoundsException, IllegalArgumentException, E {
@@ -1318,11 +1284,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns a copy of the main diagonal elements (upper-left to lower-right) as an array.
-     * Rectangular matrices are supported; the returned length is {@code min(rowCount, columnCount)}.
-     *
-     * <p>This method extracts the main diagonal elements at positions (0,0), (1,1), (2,2), etc.
-     * The returned array is a copy; modifications to it will not affect the matrix.</p>
+     * Returns a copy of the main diagonal in top-to-bottom order.
+     * The diagonal starts at the upper-left corner and follows {@code (i, i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1336,7 +1300,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * nonSquare.mainDiagonalCopy(); // returns ['a', 'e']
      * }</pre>
      *
-     * @return a new char array containing a copy of the main diagonal elements
+     * @return a new array of length {@code min(rowCount, columnCount)}, empty if either dimension is zero
+     * @see #mainDiagonalStream()
+     * @see #mainDiagonalPoints()
      */
     @Override
     public char[] mainDiagonalCopy() {
@@ -1351,15 +1317,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Sets the elements on the main diagonal (upper-left to lower-right).
-     * The diagonal array must have exactly {@code min(rowCount, columnCount)} elements.
-     *
-     * <p>This method sets the main diagonal elements at positions (0,0), (1,1), (2,2), etc.</p>
-     *
-     * <p>The supplied array may be one of this matrix's live backing rows (for example a value returned
-     * by {@code rowView(k)}): no defensive snapshot is needed because iteration {@code i} writes only
-     * {@code (i, i)}, touching {@code rowView(k)} solely at {@code i == k} where {@code rowView(k)[k]}
-     * is copied onto itself without disturbing any unread element.</p>
+     * Copies {@code mainDiagonal} onto the main diagonal from top to bottom.
+     * Entry {@code i} supplies the value at {@code (i, i)}.
+     * If the input is a {@link #rowView(int)} of this matrix, the operation uses the
+     * original values of that row.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1376,9 +1337,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * nonSquare.setMainDiagonal(new char[] {'x', 'y'}); // supported for a 2x3 matrix
      * }</pre>
      *
-     * @param mainDiagonal the new values; length must equal {@code min(rowCount, columnCount)}
+     * @param mainDiagonal the values to copy, in an array of length {@code min(rowCount, columnCount)}
      * @throws IllegalArgumentException if {@code mainDiagonal} is {@code null} or its length differs from
      *         {@code min(rowCount, columnCount)}
+     * @see #mainDiagonalCopy()
      */
     @Override
     public void setMainDiagonal(final char[] mainDiagonal) throws IllegalArgumentException {
@@ -1392,10 +1354,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Updates the values on the main diagonal (upper-left to lower-right) by applying the specified operator.
-     * The operator runs sequentially from top to bottom, once for each of the
-     * {@code min(rowCount, columnCount)} diagonal cells. If it throws, this method retains earlier
-     * updates and stops without writing the failing cell or any subsequent cell.
+     * Updates the main diagonal in place by applying {@code operator} from top to bottom.
+     * The diagonal starts at the upper-left corner and follows {@code (i, i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
+     * The operator runs sequentially. If an update fails, earlier updates remain in effect.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1410,10 +1372,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * nonSquare.updateMainDiagonal(c -> c); // supported for a rectangular matrix
      * }</pre>
      *
-     * @param <E> the type of exception that the operator may throw
-     * @param operator the operator to apply to each diagonal element; receives current element value and returns new value
+     * @param <E> the type of exception the operator may throw
+     * @param operator the function that maps each current value to its replacement
      * @throws IllegalArgumentException if {@code operator} is {@code null}
-     * @throws E if {@code operator} throws while transforming a matrix element
+     * @throws E if {@code operator} throws while updating the main diagonal
+     * @see #mainDiagonalCopy()
      */
     public <E extends Exception> void updateMainDiagonal(final Throwables.CharUnaryOperator<E> operator) throws IllegalArgumentException, E {
         N.checkArgNotNull(operator, cs.operator);
@@ -1427,12 +1390,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns a copy of the anti-diagonal elements (upper-right to lower-left) as an array.
-     * Rectangular matrices are supported; the returned length is {@code min(rowCount, columnCount)}.
-     *
-     * <p>This method extracts the anti-diagonal (secondary diagonal) elements from
-     * upper-right toward the lower-left, beginning at {@code (0,columnCount-1)}.
-     * The returned array is a copy; modifications to it will not affect the matrix.</p>
+     * Returns a copy of the anti-diagonal in top-to-bottom order.
+     * The diagonal starts at the upper-right corner and follows {@code (i, columnCount - 1 - i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1448,7 +1408,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * nonSquare.antiDiagonalCopy(); // returns ['c', 'e']
      * }</pre>
      *
-     * @return a new char array containing a copy of the anti-diagonal elements
+     * @return a new array of length {@code min(rowCount, columnCount)}, empty if either dimension is zero
+     * @see #antiDiagonalStream()
+     * @see #antiDiagonalPoints()
      */
     @Override
     public char[] antiDiagonalCopy() {
@@ -1463,14 +1425,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Sets the elements on the anti-diagonal (upper-right to lower-left).
-     * The diagonal array must have exactly {@code min(rowCount, columnCount)} elements.
-     *
-     * <p>This method sets the anti-diagonal (secondary diagonal) elements from
-     * top-right toward the lower-left, beginning at {@code (0,columnCount-1)}.</p>
-     *
-     * <p>The supplied array may be one of this matrix's live backing rows (for example a value returned
-     * by {@link #rowView(int)}); the values read are still the ones in place when this method was called.</p>
+     * Copies {@code antiDiagonal} onto the anti-diagonal from top to bottom.
+     * Entry {@code i} supplies the value at {@code (i, columnCount - 1 - i)}.
+     * If the input is a {@link #rowView(int)} of this matrix, the operation uses the
+     * original values of that row.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1487,9 +1445,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * nonSquare.setAntiDiagonal(new char[] {'x', 'y'}); // supported for a 2x3 matrix
      * }</pre>
      *
-     * @param antiDiagonal the new values; length must equal {@code min(rowCount, columnCount)}
+     * @param antiDiagonal the values to copy, in an array of length {@code min(rowCount, columnCount)}
      * @throws IllegalArgumentException if {@code antiDiagonal} is {@code null} or its length differs from
      *         {@code min(rowCount, columnCount)}
+     * @see #antiDiagonalCopy()
      */
     @Override
     public void setAntiDiagonal(final char[] antiDiagonal) throws IllegalArgumentException {
@@ -1522,10 +1481,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Updates the values on the anti-diagonal (upper-right to lower-left) by applying the specified operator.
-     * The operator runs sequentially from top to bottom, once for each of the
-     * {@code min(rowCount, columnCount)} diagonal cells. If it throws, this method retains earlier
-     * updates and stops without writing the failing cell or any subsequent cell.
+     * Updates the anti-diagonal in place by applying {@code operator} from top to bottom.
+     * The diagonal starts at the upper-right corner and follows {@code (i, columnCount - 1 - i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
+     * The operator runs sequentially. If an update fails, earlier updates remain in effect.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1540,10 +1499,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * nonSquare.updateAntiDiagonal(c -> c); // supported for a rectangular matrix
      * }</pre>
      *
-     * @param <E> the type of exception that the operator may throw
-     * @param operator the operator to apply to each anti-diagonal element; receives current element value and returns new value
+     * @param <E> the type of exception the operator may throw
+     * @param operator the function that maps each current value to its replacement
      * @throws IllegalArgumentException if {@code operator} is {@code null}
-     * @throws E if {@code operator} throws while transforming a matrix element
+     * @throws E if {@code operator} throws while updating the anti-diagonal
+     * @see #antiDiagonalCopy()
      */
     public <E extends Exception> void updateAntiDiagonal(final Throwables.CharUnaryOperator<E> operator) throws IllegalArgumentException, E {
         N.checkArgNotNull(operator, cs.operator);
@@ -1559,16 +1519,13 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Updates all elements in the matrix in-place by applying the specified operator.
-     * This modifies the matrix directly.
+     * Updates every cell in place by applying {@code operator} to the current cell value.
      *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
-     * When this operation is not parallelized, elements are processed in row-major order; when it is
-     * parallelized, the encounter order is unspecified.</p>
-     *
-     * <p>If {@code operator} throws, updates already completed are retained; this method does not
-     * roll back changes. Sequential traversal stops at the failing call. During parallel execution,
-     * other callbacks may already be running when a failure occurs.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code operator} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.
+     * Completed updates remain in effect.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1585,11 +1542,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.updateAll((Throwables.CharUnaryOperator<RuntimeException>) null); // throws IllegalArgumentException
      * }</pre>
      *
-     * @param <E> the type of exception that the operator may throw
-     * @param operator the operator to apply to each element; receives the current element value
-     *             and returns the new value
+     * @param <E> the type of exception the operator may throw
+     * @param operator the function that supplies the replacement for each cell
      * @throws IllegalArgumentException if {@code operator} is {@code null}
-     * @throws E if {@code operator} throws while transforming a matrix element
+     * @throws E if {@code operator} throws while computing a replacement
+     * @see #map(Throwables.CharUnaryOperator)
      */
     public <E extends Exception> void updateAll(final Throwables.CharUnaryOperator<E> operator) throws IllegalArgumentException, E {
         N.checkArgNotNull(operator, cs.operator);
@@ -1618,18 +1575,14 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Updates all elements in the matrix in-place based on their position (row and column indices).
-     * This modifies the matrix directly.
+     * Updates every cell in place by applying {@code mapper} to the zero-based row and column indexes.
+     * The returned {@code Character} is unboxed before it is stored.
      *
-     * <p>The mapper receives the row and column indices for each element and returns the new value
-     * for that position. This is useful for initializing matrices based on position patterns or
-     * mathematical formulas. The operation may be performed in parallel for large matrices. If parallelized, the supplied function must be thread-safe.
-     * When this operation is not parallelized, elements are processed in row-major order; when it is
-     * parallelized, the encounter order is unspecified.</p>
-     *
-     * <p>If {@code mapper} throws or returns {@code null}, completed updates are retained.
-     * Sequential traversal stops at the failing cell without writing it. During parallel execution,
-     * other callbacks may already be running when a failure occurs.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.
+     * Completed updates remain in effect.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1650,13 +1603,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.updateAll((i, j) -> (Character) null);                                  // throws NullPointerException (null auto-unboxing)
      * }</pre>
      *
-     * @param <E> the type of exception that the mapper may throw
-     * @param mapper the function that receives row index and column index (0-based) and returns
-     *             the new value for that position; the returned {@code Character} is unboxed, so it
-     *             must not be {@code null}
+     * @param <E> the type of exception the mapper may throw
+     * @param mapper the function that supplies the replacement for each cell
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
-     * @throws E if {@code mapper} throws while mapping matrix coordinates
-     * @throws NullPointerException if {@code mapper} returns {@code null} for any position
+     * @throws E if {@code mapper} throws while computing a replacement
+     * @throws NullPointerException if {@code mapper} returns {@code null}
      */
     public <E extends Exception> void updateAll(final Throwables.IntBiFunction<? extends Character, E> mapper)
             throws IllegalArgumentException, E, NullPointerException {
@@ -1688,17 +1639,14 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Conditionally replaces elements in-place based on a predicate.
-     * All elements that satisfy the predicate are replaced with the specified new value.
-     * This modifies the matrix directly.
+     * Replaces each matching cell in place with {@code newValue}.
+     * The predicate tests the current cell value. Nonmatching cells are left unchanged.
      *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
-     * When this operation is not parallelized, elements are processed in row-major order; when it is
-     * parallelized, the encounter order is unspecified.</p>
-     *
-     * <p>If {@code predicate} throws, updates already completed are retained; this method does not
-     * roll back changes. Sequential traversal stops at the failing call. During parallel execution,
-     * other callbacks may already be running when a failure occurs.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code predicate} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.
+     * Completed updates remain in effect.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1715,12 +1663,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.replaceIf((Throwables.CharPredicate<RuntimeException>) null, 'x'); // throws IllegalArgumentException
      * }</pre>
      *
-     * @param <E> the type of exception that the predicate may throw
-     * @param predicate the condition to test each element; elements for which this returns
-     *                  {@code true} will be replaced
-     * @param newValue the value to use for replacing matching elements
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate the test that selects cells to replace
+     * @param newValue the replacement value
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
-     * @throws E if {@code predicate} throws while testing a matrix element
+     * @throws E if {@code predicate} throws while testing a cell
      */
     public <E extends Exception> void replaceIf(final Throwables.CharPredicate<E> predicate, final char newValue) throws IllegalArgumentException, E {
         N.checkArgNotNull(predicate, cs.predicate);
@@ -1753,20 +1700,14 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Conditionally replaces elements in-place based on their position (row and column indices).
-     * Elements at positions that satisfy the predicate are replaced with the specified new value.
-     * This modifies the matrix directly.
+     * Replaces each matching cell in place with {@code newValue}.
+     * The predicate tests the zero-based row and column indexes. Nonmatching cells are left unchanged.
      *
-     * <p>This is useful for position-based replacements such as setting diagonals, borders,
-     * or specific regions. The operation may be performed in parallel for large matrices. If parallelized, the supplied function must be thread-safe.
-     * When this operation is not parallelized, elements are processed in row-major order; when it is
-     * parallelized, the encounter order is unspecified.</p>
-     *
-     * <p>Nonmatching positions perform no write.</p>
-     *
-     * <p>If {@code predicate} throws, updates already completed are retained; this method does not
-     * roll back changes. Sequential traversal stops at the failing call. During parallel execution,
-     * other callbacks may already be running when a failure occurs.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code predicate} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.
+     * Completed updates remain in effect.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1785,12 +1726,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.replaceIf((Throwables.IntBiPredicate<RuntimeException>) null, 'x'); // throws IllegalArgumentException
      * }</pre>
      *
-     * @param <E> the type of exception that the predicate may throw
-     * @param predicate the condition that tests row index and column index (0-based); elements
-     *                  at positions for which this returns {@code true} will be replaced
-     * @param newValue the value to use for replacing matching elements
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate the test that selects cells to replace
+     * @param newValue the replacement value
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
-     * @throws E if {@code predicate} throws while testing matrix coordinates
+     * @throws E if {@code predicate} throws while testing a cell
      */
     public <E extends Exception> void replaceIf(final Throwables.IntBiPredicate<E> predicate, final char newValue) throws IllegalArgumentException, E {
         N.checkArgNotNull(predicate, cs.predicate);
@@ -1825,15 +1765,13 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Creates a new {@code CharMatrix} by applying a transformation function to each element.
-     * The original matrix is not modified; a new matrix with transformed values is returned.
+     * Returns a matrix obtained by applying {@code mapper} to each cell value.
+     * The result has the same shape as this matrix and independent rows.
      *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
-     * When this operation is not parallelized, elements are processed in row-major order; when it is
-     * parallelized, the encounter order is unspecified.
-     * If {@code mapper} throws, sequential traversal stops at the failing call; during parallel execution,
-     * other callbacks may already be running when a failure occurs.
-     * This is the non-mutating counterpart to {@link #updateAll(Throwables.CharUnaryOperator)}.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1848,13 +1786,12 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.empty().map(c -> c).isEmpty(); // returns true
      * }</pre>
      *
-     * @param <E> the type of exception that the function may throw
-     * @param mapper the function to apply to each element; receives the current element value
-     *             and returns the transformed value
-     * @return a new {@code CharMatrix} with transformed values (preserving {@code 0 x N} and {@code N x 0} shapes),
-     *         or the shared {@link #empty()} instance if this matrix is {@code 0 x 0}
+     * @param <E> the type of exception the mapper may throw
+     * @param mapper the function to apply to each cell value
+     * @return a matrix of the mapped values with the same shape as this matrix,
+     *         or {@link #empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
-     * @throws E if {@code mapper} throws while mapping a matrix element
+     * @throws E if {@code mapper} throws while mapping a cell
      * @see #updateAll(Throwables.CharUnaryOperator)
      */
     public <E extends Exception> CharMatrix map(final Throwables.CharUnaryOperator<E> mapper) throws IllegalArgumentException, E {
@@ -1907,13 +1844,15 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Creates a new {@link Matrix} by applying a function that converts char values to objects of type {@code R}.
+     * Returns a {@link Matrix} obtained by applying {@code mapper} to each cell value.
+     * The result has the same shape as this matrix and independent rows.
+     * The result retains the normalized {@code targetElementType} even when empty.
+     * A {@code null} result is stored as a {@code null} cell.
      *
-     * <p>This operation may be executed in parallel for better performance on large matrices. If parallelized, the supplied function must be thread-safe.
-     * When this operation is not parallelized, elements are processed in row-major order; when it is
-     * parallelized, the encounter order is unspecified.
-     * If {@code mapper} throws, sequential traversal stops at the failing call; during parallel execution,
-     * other callbacks may already be running when a failure occurs.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1929,18 +1868,16 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.empty().mapToObj(c -> "" + c, String.class).isEmpty(); // returns true
      * }</pre>
      *
-     * @param <R> the element type of the resulting matrix
-     * @param <E> the type of exception that the function may throw
-     * @param mapper the function to convert char values to type {@code R}
-     * @param targetElementType the {@code Class} object for type {@code R} (used to allocate the
-     *        {@code R[][]} backing array; primitive scalar classes such as {@code int.class} are
-     *        normalized to their wrapper classes); must not be {@code null} or {@code void.class}
-     * @return a new {@link Matrix Matrix&lt;R&gt;} containing the mapped values (preserving {@code 0 x N} and {@code N x 0} shapes)
+     * @param <R> the element type of the result
+     * @param <E> the type of exception the mapper may throw
+     * @param mapper the function to apply to each cell value
+     * @param targetElementType the runtime element type for the result, with primitive scalar types
+     *        normalized to their wrapper classes
+     * @return a matrix of the mapped values with the same shape as this matrix
      * @throws IllegalArgumentException if {@code mapper} or {@code targetElementType} is {@code null},
-     *         or if {@code targetElementType} is {@code void.class} or an array type with 254 or more dimensions
-     * @throws E if {@code mapper} throws while mapping a matrix element
-     * @throws ArrayStoreException if a mapped value cannot be stored in an array of {@code targetElementType}
-     *         (or its wrapper type for a primitive class)
+     *         or if {@code targetElementType} is {@code void.class} or an array type with at least 254 dimensions
+     * @throws E if {@code mapper} throws while mapping a cell
+     * @throws ArrayStoreException if a mapped value is incompatible with the normalized result element type
      */
     public <R, E extends Exception> Matrix<R> mapToObj(final Throwables.CharFunction<? extends R, E> mapper, final Class<R> targetElementType)
             throws IllegalArgumentException, E, ArrayStoreException {
@@ -1998,8 +1935,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Fills all elements of the matrix with the specified value.
-     * The matrix is modified in-place.
+     * Sets every cell of this matrix to {@code value} in place.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2015,7 +1951,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.empty().fill('x'); // no-op on an empty matrix
      * }</pre>
      *
-     * @param value the value to fill the matrix with
+     * @param value the value to store
      */
     public void fill(final char value) {
         if (isEmpty()) {
@@ -2028,12 +1964,12 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Copies values into this matrix from another two-dimensional array, starting at position {@code (0, 0)}.
-     * Equivalent to {@code copyFrom(0, 0, source)}.
-     * The source array can be smaller than this matrix; only the overlapping region is copied.
-     * If the source array is larger, only the portion that fits is copied. {@code null} rows in
-     * {@code source} are skipped (the corresponding row of this matrix is left unchanged).
-     * The matrix is modified in-place.
+     * Copies values from {@code source} into this matrix starting at {@code (0, 0)}.
+     * Each source row can have a different length. Only cells that fit are copied.
+     * A {@code null} row leaves the corresponding destination row unchanged.
+     *
+     * <p>Source rows may be live arrays returned by {@link #rowView(int)}.
+     * Overlapping copies use the row references and values in place when the call began.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2052,7 +1988,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.copyFrom((char[][]) null); // throws IllegalArgumentException (null source)
      * }</pre>
      *
-     * @param source the two-dimensional array to copy values from; must not be {@code null}
+     * @param source the array of rows to copy
      * @throws IllegalArgumentException if {@code source} is {@code null}
      * @see #copyFrom(int, int, char[][])
      */
@@ -2061,13 +1997,13 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Copies values into a region of this matrix from another two-dimensional array, starting at the
-     * specified destination position.
-     * The source array can extend beyond this matrix's bounds; only the overlapping region is copied.
-     * The matrix is modified in-place. {@code null} rows in {@code source} are skipped (the
-     * corresponding destination row is left unchanged). Elements outside the matrix bounds are ignored.
-     * Source rows may be this matrix's own backing rows (for example arrays returned by {@link #rowView(int)});
-     * overlapping copies still read every source value as it was when this method was called.
+     * Copies values from {@code source} into this matrix starting at {@code (destRowIndex, destColumnIndex)}.
+     * Each source row can have a different length. Only cells that fit are copied.
+     * A {@code null} row leaves the corresponding destination row unchanged.
+     * Starting at {@code rowCount} or {@code columnCount} copies no cells.
+     *
+     * <p>Source rows may be live arrays returned by {@link #rowView(int)}.
+     * Overlapping copies use the row references and values in place when the call began.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2086,12 +2022,13 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.copyFrom(0, 0, (char[][]) null); // throws IllegalArgumentException (null source)
      * }</pre>
      *
-     * @param destRowIndex the target row index in this matrix (0-based, must satisfy {@code 0 <= destRowIndex <= rowCount})
-     * @param destColumnIndex the target column index in this matrix (0-based, must satisfy {@code 0 <= destColumnIndex <= columnCount})
-     * @param source the source array to copy values from; must not be {@code null}
-     * @throws IndexOutOfBoundsException if {@code destRowIndex < 0} or {@code destRowIndex > rowCount},
-     *         or if {@code destColumnIndex < 0} or {@code destColumnIndex > columnCount}
+     * @param destRowIndex the starting row index in {@code [0, rowCount]}
+     * @param destColumnIndex the starting column index in {@code [0, columnCount]}
+     * @param source the array of rows to copy
+     * @throws IndexOutOfBoundsException if {@code destRowIndex} is outside {@code [0, rowCount]}
+     *         or {@code destColumnIndex} is outside {@code [0, columnCount]}
      * @throws IllegalArgumentException if {@code source} is {@code null}
+     * @see #copyFrom(char[][])
      */
     public void copyFrom(final int destRowIndex, final int destColumnIndex, final char[][] source) throws IndexOutOfBoundsException, IllegalArgumentException {
         copyRowsFrom(destRowIndex, destColumnIndex, source);
@@ -2115,9 +2052,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns a copy of this matrix.
-     * The returned matrix is a completely independent copy; modifications to one
-     * do not affect the other.
+     * Returns a copy of this matrix with independent rows.
+     * Replacing a cell in one matrix leaves the other matrix unchanged.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2131,8 +2068,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.empty().copy().isEmpty(); // returns true
      * }</pre>
      *
-     * @return a copy of this matrix with full independence guarantee, or the shared {@link #empty()} instance
-     *         if this matrix is {@code 0 x 0} (it has no cells to share)
+     * @return a matrix with the same shape and values as this matrix
+     * @see #copyRows(int, int)
+     * @see #copyColumns(int, int)
+     * @see #copyRegion(int, int, int, int)
      */
     @Override
     public CharMatrix copy() {
@@ -2140,8 +2079,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Creates a copy of a row range from this matrix.
-     * The returned matrix contains only the specified rows and is completely independent from the original matrix.
+     * Returns a copy of the rows in {@code [fromRowIndex, toRowIndex)}.
+     * The result has independent rows and retains the column count even when the range is empty.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2158,11 +2098,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      *
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
-     * @return a new {@code CharMatrix} containing the specified rows (preserving {@code 0 x columnCount}
-     *         for an empty range when {@code columnCount > 0}), or the shared {@link #empty()} singleton
-     *         if the result is {@code 0 x 0}
+     * @return a matrix of shape {@code (toRowIndex - fromRowIndex) x columnCount}
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
      *         or {@code fromRowIndex > toRowIndex}
+     * @see #copyColumns(int, int)
+     * @see #copyRegion(int, int, int, int)
      */
     @Override
     public CharMatrix copyRows(final int fromRowIndex, final int toRowIndex) throws IndexOutOfBoundsException {
@@ -2184,7 +2124,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Creates a copy of a submatrix defined by row and column ranges.
+     * Returns a copy of the rectangular region defined by the given row and column ranges.
+     * The result has independent rows. An empty range sets only its own dimension to zero.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2203,12 +2145,12 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * @param toRowIndex the ending row index (exclusive)
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @return a new {@code CharMatrix} containing the specified submatrix (preserving {@code 0 x N}
-     *         and {@code N x 0} shapes for empty ranges), or the shared {@link #empty()} singleton
-     *         if the result is {@code 0 x 0}
+     * @return a matrix of shape {@code (toRowIndex - fromRowIndex) x (toColumnIndex - fromColumnIndex)}
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
      *         {@code fromRowIndex > toRowIndex}, {@code fromColumnIndex < 0},
      *         {@code toColumnIndex > columnCount}, or {@code fromColumnIndex > toColumnIndex}
+     * @see #copyRows(int, int)
+     * @see #copyColumns(int, int)
      */
     @Override
     public CharMatrix copyRegion(final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex)
@@ -2237,23 +2179,12 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns a new matrix whose dimensions are exactly {@code newRowCount × newColumnCount},
-     * anchored at the top-left corner of this matrix. New cells are filled with {@code (char) 0}.
+     * Returns a matrix of the requested shape, keeping overlapping cells at their original coordinates.
+     * Rows and columns can grow or shrink independently. Excess rows are removed from the bottom
+     * and excess columns from the right. New cells are filled with {@code '\0'}.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <ul>
-     *   <li><b>If a dimension shrinks</b> — elements beyond the new boundary are discarded
-     *       (excess rows removed from the bottom, excess columns removed from the right).</li>
-     *   <li><b>If a dimension grows</b> — new cells are filled with {@code (char) 0}.</li>
-     *   <li><b>Mixed case</b> — each dimension is treated independently, so it is valid
-     *       to grow rows while truncating columns, or vice versa.</li>
-     * </ul>
-     *
-     * <p>The original matrix is never modified; the result has independent cell storage.</p>
-     *
-     * <p><b>Comparison with {@link #pad(int, int, int, int)}:</b>
-     * {@code resize} takes <em>absolute</em> target dimensions and may truncate existing content.
-     * {@code pad} takes <em>relative</em> padding amounts per edge and <em>never truncates</em>.
-     * Use {@code pad} when the entire original content must be preserved.</p>
+     * <p>Use {@link #pad(int, int, int, int)} to add a border without discarding any cells.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2282,13 +2213,13 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.resize(-1, 4);          // throws IllegalArgumentException (negative dimension)
      * }</pre>
      *
-     * @param newRowCount the row count of the returned matrix; must be {@code >= 0}
-     * @param newColumnCount the column count of the returned matrix; must be {@code >= 0}
-     * @return a new {@code CharMatrix} with the specified dimensions (preserving {@code 0 x N} and {@code N x 0} shapes),
-     *         or the shared {@link #empty()} instance if both dimensions are zero
-     * @throws IllegalArgumentException if {@code newRowCount} or {@code newColumnCount} is negative
+     * @param newRowCount the non-negative number of rows in the result
+     * @param newColumnCount the non-negative number of columns in the result
+     * @return a matrix of shape {@code newRowCount x newColumnCount} with independent rows
+     * @throws IllegalArgumentException if either dimension is negative
      * @see #resize(int, int, char)
      * @see #pad(int, int, int, int)
+     * @see #reshape(int, int)
      */
     @Override
     public CharMatrix resize(final int newRowCount, final int newColumnCount) throws IllegalArgumentException {
@@ -2296,23 +2227,12 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns a new matrix whose dimensions are exactly {@code newRowCount × newColumnCount},
-     * anchored at the top-left corner of this matrix.
+     * Returns a matrix of the requested shape, keeping overlapping cells at their original coordinates.
+     * Rows and columns can grow or shrink independently. Excess rows are removed from the bottom
+     * and excess columns from the right. New cells are filled with {@code defaultValue}.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <ul>
-     *   <li><b>If a dimension shrinks</b> — elements beyond the new boundary are discarded.
-     *       If neither dimension grows, {@code defaultValue} is not used.</li>
-     *   <li><b>If a dimension grows</b> — new cells are filled with {@code defaultValue}.</li>
-     *   <li><b>Mixed case</b> — each dimension is treated independently, so it is valid
-     *       to grow rows while truncating columns, or vice versa.</li>
-     * </ul>
-     *
-     * <p>The original matrix is never modified; the result has independent cell storage.</p>
-     *
-     * <p><b>Comparison with {@link #pad(int, int, int, int, char)}:</b>
-     * {@code resize} takes <em>absolute</em> target dimensions and may truncate existing content.
-     * {@code pad} takes <em>relative</em> padding amounts per edge and <em>never truncates</em>.
-     * Use {@code pad} when the entire original content must be preserved.</p>
+     * <p>Use {@link #pad(int, int, int, int)} to add a border without discarding any cells.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2334,13 +2254,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.resize(3, -1, 'x');          // throws IllegalArgumentException (negative dimension)
      * }</pre>
      *
-     * @param newRowCount the row count of the returned matrix; must be {@code >= 0}
-     * @param newColumnCount the column count of the returned matrix; must be {@code >= 0}
-     * @param defaultValue the value used to fill cells that are added when a dimension grows;
-     *        ignored when neither dimension grows
-     * @return a new {@code CharMatrix} with the specified dimensions (preserving {@code 0 x N} and {@code N x 0} shapes),
-     *         or the shared {@link #empty()} instance if both dimensions are zero
-     * @throws IllegalArgumentException if {@code newRowCount} or {@code newColumnCount} is negative
+     * @param newRowCount the non-negative number of rows in the result
+     * @param newColumnCount the non-negative number of columns in the result
+     * @param defaultValue the value for new cells
+     * @return a matrix of shape {@code newRowCount x newColumnCount} with independent rows
+     * @throws IllegalArgumentException if either dimension is negative
      * @see #resize(int, int)
      * @see #pad(int, int, int, int, char)
      */
@@ -2355,19 +2273,12 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns a new matrix formed by surrounding this matrix with padding on all four edges.
-     * New cells are filled with {@code (char) 0}.
+     * Returns a copy of this matrix with padding on the four edges.
+     * The original cell at {@code (i, j)} appears at {@code (padTop + i, padLeft + j)}.
+     * All original cells are preserved. New cells are filled with {@code '\0'}.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <p>Unlike {@link #resize(int, int)}, this method <b>never truncates</b>: the entire content
-     * of this matrix is always present in the result. Each parameter specifies how many rows or
-     * columns of padding to add on that edge. The original matrix occupies the interior starting
-     * at row {@code padTop}, column {@code padLeft}.</p>
-     *
-     * <p>Result dimensions:</p>
-     * <ul>
-     *   <li>Rows: {@code padTop + this.rowCount + padBottom}</li>
-     *   <li>Columns: {@code padLeft + this.columnCount + padRight}</li>
-     * </ul>
+     * <p>Use {@link #resize(int, int)} to specify the dimensions of the result directly.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2389,13 +2300,14 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.pad(-1, 0, 0, 0);               // throws IllegalArgumentException (negative padding)
      * }</pre>
      *
-     * @param padTop number of padding rows to add above the original matrix; must be {@code >= 0}
-     * @param padBottom number of padding rows to add below the original matrix; must be {@code >= 0}
-     * @param padLeft number of padding columns to add to the left of the original matrix; must be {@code >= 0}
-     * @param padRight number of padding columns to add to the right of the original matrix; must be {@code >= 0}
-     * @return a new {@code CharMatrix} with dimensions {@code (padTop + rowCount + padBottom) × (padLeft + columnCount + padRight)}
-     *         (preserving {@code 0 x N} and {@code N x 0} shapes), or the shared {@link #empty()} instance if the result is {@code 0 x 0}
-     * @throws IllegalArgumentException if any padding parameter is negative or a resulting dimension overflows {@code int}
+     * @param padTop the non-negative number of rows to add above the matrix
+     * @param padBottom the non-negative number of rows to add below the matrix
+     * @param padLeft the non-negative number of columns to add on the left
+     * @param padRight the non-negative number of columns to add on the right
+     * @return a matrix of shape {@code (padTop + rowCount + padBottom) x (padLeft + columnCount + padRight)}
+     *         with independent rows
+     * @throws IllegalArgumentException if any padding width is negative or a resulting dimension exceeds
+     *         {@code Integer.MAX_VALUE}
      * @see #pad(int, int, int, int, char)
      * @see #resize(int, int)
      */
@@ -2405,22 +2317,12 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns a new matrix formed by surrounding this matrix with padding on all four edges.
-     * New cells are filled with {@code defaultValue}.
+     * Returns a copy of this matrix with padding on the four edges.
+     * The original cell at {@code (i, j)} appears at {@code (padTop + i, padLeft + j)}.
+     * All original cells are preserved. New cells are filled with {@code defaultValue}.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <p>Unlike {@link #resize(int, int, char)}, this method <b>never truncates</b>: the entire
-     * content of this matrix is always present in the result. Each parameter specifies how many
-     * rows or columns of padding to add on that edge. The original matrix occupies the interior
-     * starting at row {@code padTop}, column {@code padLeft}.</p>
-     *
-     * <p>Result dimensions:</p>
-     * <ul>
-     *   <li>Rows: {@code padTop + this.rowCount + padBottom}</li>
-     *   <li>Columns: {@code padLeft + this.columnCount + padRight}</li>
-     * </ul>
-     *
-     * <p><b>Typical uses:</b> border padding in image/grid processing, adding margins around
-     * a data region, creating convolution-safe buffers.</p>
+     * <p>Use {@link #resize(int, int)} to specify the dimensions of the result directly.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2442,14 +2344,15 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.pad(0, -1, 0, 0, 'x');               // throws IllegalArgumentException (negative padding)
      * }</pre>
      *
-     * @param padTop number of padding rows to add above the original matrix; must be {@code >= 0}
-     * @param padBottom number of padding rows to add below the original matrix; must be {@code >= 0}
-     * @param padLeft number of padding columns to add to the left of the original matrix; must be {@code >= 0}
-     * @param padRight number of padding columns to add to the right of the original matrix; must be {@code >= 0}
-     * @param defaultValue the value to fill all new padding cells with
-     * @return a new {@code CharMatrix} with dimensions {@code (padTop + rowCount + padBottom) × (padLeft + columnCount + padRight)}
-     *         (preserving {@code 0 x N} and {@code N x 0} shapes), or the shared {@link #empty()} instance if the result is {@code 0 x 0}
-     * @throws IllegalArgumentException if any padding parameter is negative or a resulting dimension overflows {@code int}
+     * @param padTop the non-negative number of rows to add above the matrix
+     * @param padBottom the non-negative number of rows to add below the matrix
+     * @param padLeft the non-negative number of columns to add on the left
+     * @param padRight the non-negative number of columns to add on the right
+     * @param defaultValue the value for new cells
+     * @return a matrix of shape {@code (padTop + rowCount + padBottom) x (padLeft + columnCount + padRight)}
+     *         with independent rows
+     * @throws IllegalArgumentException if any padding width is negative or a resulting dimension exceeds
+     *         {@code Integer.MAX_VALUE}
      * @see #pad(int, int, int, int)
      * @see #resize(int, int, char)
      */
@@ -2504,8 +2407,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Reverses the order of elements in each row horizontally (in-place).
-     * This modifies the matrix directly. Each row is reversed independently.
+     * Reverses the elements of each row in place.
+     * The element at {@code (i, j)} moves to {@code (i, columnCount - 1 - j)}.
+     * Existing {@linkplain #rowView(int) row views} reflect the reversed order.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2536,8 +2440,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Creates a new matrix that is horizontally flipped (each row reversed).
-     * The original matrix is not modified. This is equivalent to reversing each row.
+     * Returns a copy of this matrix with the elements of each row in reverse order.
+     * The element at {@code (i, j)} appears at {@code (i, columnCount - 1 - j)} in the result.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2552,8 +2457,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.empty().flipHorizontally().isEmpty(); // returns true
      * }</pre>
      *
-     * @return a new {@code CharMatrix} with each row reversed (preserving {@code 0 x N} and {@code N x 0} shapes),
-     *         or the shared {@link #empty()} instance if this matrix is {@code 0 x 0}
+     * @return a matrix of shape {@code rowCount x columnCount} with independent rows
      * @see #flipHorizontallyInPlace()
      * @see #flipVertically()
      * @see <a href="https://www.mathworks.com/help/matlab/ref/flip.html#btz149s-1">MATLAB flip function</a>
@@ -2564,8 +2468,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns a new matrix that is a vertical flip of this matrix (rows in reversed order).
-     * The original matrix is not modified. The first row becomes the last row, etc.
+     * Returns a copy of this matrix with the rows in reverse order.
+     * The element at {@code (i, j)} appears at {@code (rowCount - 1 - i, j)} in the result.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2578,8 +2483,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.empty().flipVertically().isEmpty(); // returns true
      * }</pre>
      *
-     * @return a new {@code CharMatrix} with rows reversed (preserving {@code 0 x N} and {@code N x 0} shapes),
-     *         or the shared {@link #empty()} instance if this matrix is {@code 0 x 0}
+     * @return a matrix of shape {@code rowCount x columnCount} with independent rows
      * @see #flipVerticallyInPlace()
      * @see #flipHorizontally()
      * @see <a href="https://www.mathworks.com/help/matlab/ref/flip.html#btz149s-1">MATLAB flip function</a>
@@ -2600,10 +2504,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns a new matrix that is this matrix rotated 90 degrees clockwise.
-     * The resulting matrix has dimensions swapped (rows become columns), with the first
-     * row of the result being the first column of the original read from bottom to top.
-     * The original matrix is not modified.
+     * Returns a copy of this matrix rotated 90 degrees clockwise.
+     * The element at {@code (i, j)} appears at {@code (j, rowCount - 1 - i)} in the result.
+     * The dimensions swap even for empty matrices, so {@code 0 x N} becomes {@code N x 0} and vice versa.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2619,9 +2523,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.empty().rotate90().isEmpty(); // returns true
      * }</pre>
      *
-     * @return a new matrix rotated 90 degrees clockwise (dimensions {@code columnCount × rowCount});
-     *         an {@code N x 0} matrix becomes {@code 0 x N}, a {@code 0 x N} matrix becomes {@code N x 0},
-     *         and a {@code 0 x 0} matrix returns the shared {@link #empty()} instance
+     * @return a matrix of shape {@code columnCount x rowCount} with independent rows
      * @see #rotate180()
      * @see #rotate270()
      * @see #transpose()
@@ -2632,10 +2534,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns a new matrix that is this matrix rotated 180 degrees.
-     * This is equivalent to flipping both horizontally and vertically, reversing the
-     * order of all elements. The resulting matrix has the same dimensions as the original.
-     * The original matrix is not modified.
+     * Returns a copy of this matrix rotated 180 degrees.
+     * The element at {@code (i, j)} appears at {@code (rowCount - 1 - i, columnCount - 1 - j)} in the result.
+     * This is equivalent to {@code rotate90().rotate90()}.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2650,8 +2552,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.empty().rotate180().isEmpty(); // returns true
      * }</pre>
      *
-     * @return a new matrix rotated 180 degrees (preserving {@code 0 x N} and {@code N x 0} shapes),
-     *         or the shared {@link #empty()} instance if this matrix is {@code 0 x 0}
+     * @return a matrix of shape {@code rowCount x columnCount} with independent rows
      * @see #rotate90()
      * @see #rotate270()
      */
@@ -2684,11 +2585,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns a new matrix that is this matrix rotated 270 degrees clockwise.
-     * This is equivalent to rotating 90 degrees counter-clockwise.
-     * The resulting matrix has dimensions swapped (rows become columns), with the first
-     * row of the result being the last column of the original read from top to bottom.
-     * The original matrix is not modified.
+     * Returns a copy of this matrix rotated 270 degrees clockwise (90 degrees counterclockwise).
+     * The element at {@code (i, j)} appears at {@code (columnCount - 1 - j, i)} in the result.
+     * The dimensions swap even for empty matrices, so {@code 0 x N} becomes {@code N x 0} and vice versa.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2703,9 +2603,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.empty().rotate270().isEmpty(); // returns true
      * }</pre>
      *
-     * @return a new matrix rotated 270 degrees clockwise (dimensions {@code columnCount × rowCount});
-     *         an {@code N x 0} matrix becomes {@code 0 x N}, a {@code 0 x N} matrix becomes {@code N x 0},
-     *         and a {@code 0 x 0} matrix returns the shared {@link #empty()} instance
+     * @return a matrix of shape {@code columnCount x rowCount} with independent rows
      * @see #rotate90()
      * @see #rotate180()
      * @see #transpose()
@@ -2716,10 +2614,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns a new matrix that is the transpose of this matrix.
-     * The element at position {@code (i, j)} in this matrix appears at position {@code (j, i)}
-     * in the result. The resulting matrix has dimensions swapped: {@code columnCount x rowCount}.
-     * Creates a new matrix; the original matrix is not modified.
+     * Returns the transpose of this matrix.
+     * The element at {@code (i, j)} appears at {@code (j, i)} in the result.
+     * The dimensions swap even for empty matrices, so {@code 0 x N} becomes {@code N x 0} and vice versa.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2740,9 +2638,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.wrap(new char[2][0]).transpose().columnCount(); // returns 2
      * }</pre>
      *
-     * @return a new matrix with dimensions {@code columnCount x rowCount}; an {@code N x 0} matrix
-     *         becomes {@code 0 x N}, a {@code 0 x N} matrix becomes {@code N x 0}, and a {@code 0 x 0}
-     *         matrix returns the shared {@link #empty()} instance
+     * @return a matrix of shape {@code columnCount x rowCount} with independent rows
+     * @see #rotate90()
+     * @see #rotate270()
      */
     @Override
     public CharMatrix transpose() {
@@ -2829,12 +2727,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Reshapes this matrix to the specified dimensions and pads any extra trailing cells.
-     * Elements are taken in row-major order from this matrix and placed into the new shape.
-     * The new shape must have at least as many total cells as the original
-     * ({@code (long) newRowCount * newColumnCount >= elementCount()}).
-     * Any extra trailing cells in the new shape are filled with {@code (char) 0}.
-     * The original matrix is not modified.
+     * Returns a matrix with the requested shape, preserving all elements in row-major order.
+     * The requested shape must satisfy {@code (long) newRowCount * newColumnCount >= elementCount()}.
+     * Trailing cells are filled with {@code '\0'}.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2850,12 +2746,14 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.reshapeAndPad(-1, 6);                  // throws IllegalArgumentException (negative dimension)
      * }</pre>
      *
-     * @param newRowCount the number of rows in the reshaped matrix; must be {@code >= 0}
-     * @param newColumnCount the number of columns in the reshaped matrix; must be {@code >= 0}
-     * @return a new {@code CharMatrix} with the specified dimensions (preserving {@code 0 x N} and {@code N x 0} shapes),
-     *         or the shared {@link #empty()} instance if both dimensions are zero
-     * @throws IllegalArgumentException if {@code newRowCount} or {@code newColumnCount} is negative, or if the new shape is too small
-     *         to hold every existing element
+     * @param newRowCount the non-negative number of rows in the result
+     * @param newColumnCount the non-negative number of columns in the result
+     * @return a matrix of shape {@code newRowCount x newColumnCount} with independent rows
+     * @throws IllegalArgumentException if either dimension is negative or the requested shape is too small
+     *         to hold all existing elements
+     * @see #reshape(int, int)
+     * @see #reshapeAndPadToColumnCount(int)
+     * @see #resize(int, int)
      */
     @Override
     public CharMatrix reshapeAndPad(final int newRowCount, final int newColumnCount) throws IllegalArgumentException {
@@ -2952,8 +2850,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Repeats each element in both row and column directions.
-     * Each element is repeated rowRepeats times vertically and columnRepeats times horizontally.
+     * Returns a matrix in which each element expands into a {@code rowRepeats x columnRepeats} block.
+     * Each dimension scales independently, even when the other dimension is zero.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2966,14 +2865,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.repeatElements(0, 1);            // throws IllegalArgumentException (repeats must be positive)
      * }</pre>
      *
-     * @param rowRepeats the number of times to repeat each element vertically (down the row axis);
-     *        must be {@code > 0}
-     * @param columnRepeats the number of times to repeat each element horizontally (across the column axis);
-     *        must be {@code > 0}
-     * @return a new {@code CharMatrix} with dimensions {@code (rowCount * rowRepeats) × (columnCount * columnRepeats)}
-     *         (preserving multiplied {@code 0 x N} and {@code N x 0} shapes), or the shared {@link #empty()} instance if this matrix is {@code 0 x 0}
-     * @throws IllegalArgumentException if {@code rowRepeats} or {@code columnRepeats} is not positive,
-     *         or the resulting dimensions would exceed {@link Integer#MAX_VALUE}
+     * @param rowRepeats the positive number of rows in each block
+     * @param columnRepeats the positive number of columns in each block
+     * @return a matrix of shape {@code (rowCount * rowRepeats) x (columnCount * columnRepeats)} with independent rows
+     * @throws IllegalArgumentException if either repeat count is less than one or a resulting dimension exceeds
+     *         {@code Integer.MAX_VALUE}
      * @see #repeatMatrix(int, int)
      * @see <a href="https://www.mathworks.com/help/matlab/ref/repelem.html">MATLAB repelem function</a>
      */
@@ -3033,10 +2929,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Repeats the entire matrix in both row and column directions.
-     * The matrix is repeated rowRepeats times vertically and columnRepeats times horizontally.
-     *
-     * <p>Zero-row or zero-column matrices retain the multiplied dimensions, even though they contain no cells.</p>
+     * Returns a matrix formed by tiling this entire matrix {@code rowRepeats} times vertically
+     * and {@code columnRepeats} times horizontally.
+     * Each dimension scales independently, even when the other dimension is zero.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3050,12 +2946,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.repeatMatrix(0, 1);                // throws IllegalArgumentException (repeats must be positive)
      * }</pre>
      *
-     * @param rowRepeats number of times to repeat the matrix vertically; must be {@code > 0}
-     * @param columnRepeats number of times to repeat the matrix horizontally; must be {@code > 0}
-     * @return a new {@code CharMatrix} with dimensions {@code (rowCount * rowRepeats) × (columnCount * columnRepeats)}
-     *         (preserving multiplied {@code 0 x N} and {@code N x 0} shapes), or the shared {@link #empty()} instance if this matrix is {@code 0 x 0}
-     * @throws IllegalArgumentException if {@code rowRepeats} or {@code columnRepeats} is not positive,
-     *         or the resulting dimensions would exceed {@link Integer#MAX_VALUE}
+     * @param rowRepeats the positive number of times to repeat the matrix vertically
+     * @param columnRepeats the positive number of times to repeat the matrix horizontally
+     * @return a matrix of shape {@code (rowCount * rowRepeats) x (columnCount * columnRepeats)} with independent rows
+     * @throws IllegalArgumentException if either repeat count is less than one or a resulting dimension exceeds
+     *         {@code Integer.MAX_VALUE}
      * @see #repeatElements(int, int)
      * @see <a href="https://www.mathworks.com/help/matlab/ref/repmat.html">MATLAB repmat function</a>
      */
@@ -3098,8 +2993,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns a new {@link CharList} containing all elements of this matrix in row-major order.
-     * The returned list owns its data; modifications to it do not affect this matrix.
+     * Returns a list of all elements in row-major order.
+     * The list has independent storage. Replacing an entry in the list leaves the matrix unchanged.
+     *
+     * <p>For a single pass over the elements, {@link #rowMajorStream()} avoids allocating
+     * storage for the entire list.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3112,9 +3010,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.empty().flatten().size(); // returns 0
      * }</pre>
      *
-     * @return a new {@link CharList} of all elements in row-major order
-     * @throws IllegalStateException if {@code (long) rowCount * columnCount > Integer.MAX_VALUE}
+     * @return a list of {@link #elementCount()} elements in row-major order
+     * @throws IllegalStateException if {@code elementCount()} exceeds {@link Integer#MAX_VALUE}
      * @see #rowMajorStream()
+     * @see #mutateViaFlatArray(Throwables.Consumer)
      */
     @Override
     public CharList flatten() throws IllegalStateException {
@@ -3150,18 +3049,13 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Exposes the elements of this matrix to {@code action} as a temporary one-dimensional array
-     * laid out in row-major order, then propagates any modifications back into the matrix if the
-     * action completes normally.
+     * Passes a temporary array of all elements in row-major order to {@code action}.
+     * If the action returns normally, the matrix copies the values back in the same order.
+     * If the action throws, the matrix skips this step. Changes made directly through other
+     * references to the matrix remain in effect.
      *
-     * <p>This enables operations that need to process all matrix elements together (e.g., sorting all
-     * elements across the entire matrix). The shape of this matrix is preserved; only element
-     * values change. If the action throws, none of its changes to the temporary array are copied
-     * back. Each logical row occupies its own segment in the temporary array, and copy-back proceeds
-     * in row-major order.</p>
-     *
-     * <p>For a matrix with no rows, the action is not invoked. For a matrix with one or more
-     * zero-length rows, the action is invoked once with an empty array.</p>
+     * <p>A matrix with no rows skips the action. A matrix with at least one row and no columns
+     * calls the action once with a zero-length array.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3177,11 +3071,12 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.empty().mutateViaFlatArray(arr -> java.util.Arrays.sort(arr)); // no-op on an empty matrix
      * }</pre>
      *
-     * @param <E> the exception type that the operation may throw
-     * @param action the operation to apply to the temporary flattened array
+     * @param <E> the type of exception the action may throw
+     * @param action the action to perform on the temporary array
      * @throws IllegalArgumentException if {@code action} is {@code null}
      * @throws IllegalStateException if {@code elementCount()} exceeds {@link Integer#MAX_VALUE}
-     * @throws E if {@code action} throws while modifying the temporary flattened array
+     * @throws E if {@code action} throws while processing the array
+     * @see #flatten()
      * @see Arrays#mutateViaFlatArray(char[][], Throwables.Consumer)
      */
     @Override
@@ -3213,12 +3108,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Stacks this matrix vertically with another matrix (vertical concatenation).
-     * The matrices must have the same number of columns. The result has rows from this matrix
-     * on top and rows from the other matrix below.
-     *
-     * <p>This operation is also known as vertical concatenation or rbind (bind by rows).
-     * Creates a new matrix; the original matrices are not modified.</p>
+     * Returns a matrix formed by placing {@code other} below this matrix.
+     * The matrices must have the same column count. The result has independent rows.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3233,11 +3125,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * a.stackVertically((CharMatrix) null); // throws IllegalArgumentException (null argument)
      * }</pre>
      *
-     * @param other the matrix to stack below this matrix (must have the same column count)
-     * @return a new {@code CharMatrix} with dimensions {@code (this.rowCount + other.rowCount) x this.columnCount}
-     *         (preserving {@code 0 x N} and {@code N x 0} shapes), or the shared {@link #empty()} instance if the result is {@code 0 x 0}
-     * @throws IllegalArgumentException if {@code other} is {@code null}, if {@code this.columnCount != other.columnCount},
-     *         or if the merged row count would exceed {@code Integer.MAX_VALUE}
+     * @param other the matrix to place below this matrix
+     * @return a matrix of shape {@code (rowCount + other.rowCount) x columnCount}
+     * @throws IllegalArgumentException if {@code other} is {@code null}, has a different column count,
+     *         or the combined row count exceeds {@code Integer.MAX_VALUE}
      * @see #stackHorizontally(CharMatrix)
      */
     @Override
@@ -3263,12 +3154,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Stacks this matrix horizontally with another matrix (horizontal concatenation).
-     * The matrices must have the same number of rows. The result has columns from this matrix
-     * on the left and columns from the other matrix on the right.
-     *
-     * <p>This operation is also known as horizontal concatenation or cbind (bind by columns).
-     * Creates a new matrix; the original matrices are not modified.</p>
+     * Returns a matrix formed by placing {@code other} to the right of this matrix.
+     * The matrices must have the same row count. The result has independent rows.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3283,11 +3171,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * a.stackHorizontally((CharMatrix) null); // throws IllegalArgumentException (null argument)
      * }</pre>
      *
-     * @param other the matrix to stack to the right of this matrix (must have the same row count)
-     * @return a new {@code CharMatrix} with dimensions {@code this.rowCount x (this.columnCount + other.columnCount)}
-     *         (preserving {@code 0 x N} and {@code N x 0} shapes), or the shared {@link #empty()} instance if the result is {@code 0 x 0}
-     * @throws IllegalArgumentException if {@code other} is {@code null}, if {@code this.rowCount != other.rowCount},
-     *         or if the merged column count would exceed {@code Integer.MAX_VALUE}
+     * @param other the matrix to place to the right of this matrix
+     * @return a matrix of shape {@code rowCount x (columnCount + other.columnCount)}
+     * @throws IllegalArgumentException if {@code other} is {@code null}, has a different row count,
+     *         or the combined column count exceeds {@code Integer.MAX_VALUE}
      * @see #stackVertically(CharMatrix)
      */
     @Override
@@ -3315,8 +3202,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Performs element-wise addition with another matrix.
-     * The matrices must have the same dimensions. The original matrices are not modified.
+     * Adds corresponding cells of this matrix and {@code other}.
+     * The matrices must have the same shape. Both inputs remain unchanged.
      *
      * <p><b>&#9888;&#65039; Numeric semantics:</b> this operates on the underlying UTF-16 code-unit values of each
      * {@code char}, not on text (e.g. {@code (char) ('a' + 1)} yields {@code 'b'}). If you want explicit integer
@@ -3345,10 +3232,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * a.add((CharMatrix) null);   // throws IllegalArgumentException (null argument)
      * }</pre>
      *
-     * @param other the matrix to add to this matrix; must not be {@code null} and must have the same shape
-     * @return a new {@code CharMatrix} containing the element-wise sum (preserving {@code 0 x N} and {@code N x 0} shapes),
-     *         or the shared {@link #empty()} instance if both matrices are {@code 0 x 0}
-     * @throws IllegalArgumentException if {@code other} is {@code null}, or if the matrices have different shapes
+     * @param other the right operand, with the same shape as this matrix
+     * @return the element-wise sum with the same shape as the inputs,
+     *         or {@link #empty()} for a {@code 0 x 0} result
+     * @throws IllegalArgumentException if {@code other} is {@code null} or has a different shape
      * @see #addWidened(CharMatrix)
      * @see #addExact(CharMatrix)
      * @see #subtract(CharMatrix)
@@ -3359,9 +3246,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Adds corresponding UTF-16 code units without narrowing the sum back to {@code char}.
-     * Each element is computed as {@code (int) this[i][j] + (int) other[i][j]}, which lies in {@code [0, 131070]}
-     * and never overflows {@code int}.
+     * Adds corresponding cells of this matrix and {@code other}.
+     * The matrices must have the same shape. Both inputs remain unchanged.
+     * The sum is computed in {@code int}, which represents every possible sum exactly.
+     * The unsigned UTF-16 operands yield sums in {@code [0, 131070]}.
      *
      * <p>The operation may be performed in parallel for large matrices.</p>
      *
@@ -3372,9 +3260,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * max.addWidened(one).get(0, 0);   // returns 65536 (no 16-bit wraparound)
      * }</pre>
      *
-     * @param other the matrix to add to this matrix; must not be {@code null} and must have the same shape
-     * @return a new {@link IntMatrix} containing the exact element-wise sums (preserving {@code 0 x N} and {@code N x 0} shapes),
-     *         or {@link IntMatrix#empty()} if both matrices are {@code 0 x 0}
+     * @param other the right operand, with the same shape as this matrix
+     * @return the element-wise sum with the same shape as the inputs,
+     *         or {@link IntMatrix#empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code other} is {@code null} or has a different shape
      * @see #add(CharMatrix)
      * @see #addExact(CharMatrix)
@@ -3385,7 +3273,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Adds corresponding UTF-16 code units and throws if any sum exceeds {@code Character.MAX_VALUE} ({@code 65535}).
+     * Adds corresponding cells of this matrix and {@code other}.
+     * The matrices must have the same shape. Both inputs remain unchanged.
+     * The operation checks each sum against the {@code char} range.
      *
      * <p>The operation may be performed in parallel for large matrices.</p>
      *
@@ -3399,9 +3289,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      *     .addExact(CharMatrix.wrap(new char[][] {{1}}));   // throws ArithmeticException
      * }</pre>
      *
-     * @param other the matrix to add to this matrix; must not be {@code null} and must have the same shape
-     * @return a new {@code CharMatrix} containing the exact element-wise sums (preserving {@code 0 x N} and {@code N x 0} shapes),
-     *         or the shared {@link #empty()} instance if both matrices are {@code 0 x 0}
+     * @param other the right operand, with the same shape as this matrix
+     * @return the element-wise sum with the same shape as the inputs,
+     *         or {@link #empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code other} is {@code null} or has a different shape
      * @throws ArithmeticException if any sum exceeds {@code Character.MAX_VALUE} ({@code 65535})
      * @see #add(CharMatrix)
@@ -3413,8 +3303,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Performs element-wise subtraction ({@code this - other}).
-     * The matrices must have the same dimensions. The original matrices are not modified.
+     * Subtracts each cell of {@code other} from the corresponding cell of this matrix.
+     * The matrices must have the same shape. Both inputs remain unchanged.
      *
      * <p><b>&#9888;&#65039; Numeric semantics:</b> this operates on the underlying UTF-16 code-unit values of each
      * {@code char}, not on text (e.g. {@code (char) ('d' - 1)} yields {@code 'c'}). If you want explicit integer
@@ -3444,10 +3334,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * a.subtract((CharMatrix) null);   // throws IllegalArgumentException (null argument)
      * }</pre>
      *
-     * @param other the matrix to subtract from this matrix; must not be {@code null} and must have the same shape
-     * @return a new {@code CharMatrix} containing the element-wise difference {@code this - other}
-     *         (preserving {@code 0 x N} and {@code N x 0} shapes), or the shared {@link #empty()} instance if both matrices are {@code 0 x 0}
-     * @throws IllegalArgumentException if {@code other} is {@code null}, or if the matrices have different shapes
+     * @param other the right operand, with the same shape as this matrix
+     * @return the element-wise difference with the same shape as the inputs,
+     *         or {@link #empty()} for a {@code 0 x 0} result
+     * @throws IllegalArgumentException if {@code other} is {@code null} or has a different shape
      * @see #subtractWidened(CharMatrix)
      * @see #subtractExact(CharMatrix)
      * @see #add(CharMatrix)
@@ -3503,8 +3393,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Subtracts corresponding UTF-16 code units without narrowing the difference back to {@code char}.
-     * Each element is computed as {@code (int) this[i][j] - (int) other[i][j]}, which lies in {@code [-65535, 65535]}.
+     * Subtracts each cell of {@code other} from the corresponding cell of this matrix.
+     * The matrices must have the same shape. Both inputs remain unchanged.
+     * The difference is computed in {@code int}, which represents every possible difference exactly.
+     * The unsigned UTF-16 operands yield signed differences in {@code [-65535, 65535]}.
      *
      * <p>The operation may be performed in parallel for large matrices.</p>
      *
@@ -3515,9 +3407,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * a.subtractWidened(b).rowCopy(0);   // returns [-2, 3]
      * }</pre>
      *
-     * @param other the matrix to subtract from this matrix; must not be {@code null} and must have the same shape
-     * @return a new {@link IntMatrix} containing the exact signed element-wise differences {@code this - other}
-     *         (preserving {@code 0 x N} and {@code N x 0} shapes), or {@link IntMatrix#empty()} if both matrices are {@code 0 x 0}
+     * @param other the right operand, with the same shape as this matrix
+     * @return the element-wise difference with the same shape as the inputs,
+     *         or {@link IntMatrix#empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code other} is {@code null} or has a different shape
      * @see #subtract(CharMatrix)
      * @see #subtractExact(CharMatrix)
@@ -3573,7 +3465,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Subtracts corresponding UTF-16 code units and throws if any difference is negative (underflows {@code (char) 0}).
+     * Subtracts each cell of {@code other} from the corresponding cell of this matrix.
+     * The matrices must have the same shape. Both inputs remain unchanged.
+     * The operation checks each difference against the {@code char} range.
      *
      * <p>The operation may be performed in parallel for large matrices.</p>
      *
@@ -3587,9 +3481,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      *     .subtractExact(CharMatrix.wrap(new char[][] {{'b'}}));   // throws ArithmeticException
      * }</pre>
      *
-     * @param other the matrix to subtract from this matrix; must not be {@code null} and must have the same shape
-     * @return a new {@code CharMatrix} containing the exact element-wise differences {@code this - other}
-     *         (preserving {@code 0 x N} and {@code N x 0} shapes), or the shared {@link #empty()} instance if both matrices are {@code 0 x 0}
+     * @param other the right operand, with the same shape as this matrix
+     * @return the element-wise difference with the same shape as the inputs,
+     *         or {@link #empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code other} is {@code null} or has a different shape
      * @throws ArithmeticException if any difference is negative (underflows {@code (char) 0})
      * @see #subtract(CharMatrix)
@@ -3677,17 +3571,17 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Performs matrix multiplication (Cayley product) with another matrix.
-     * The number of columns in this matrix must equal the number of rows in {@code other}.
-     * Result has shape {@code this.rowCount x other.columnCount}. The original matrices are not modified.
+     * Returns the matrix product of this matrix and {@code other}.
+     * The column count of this matrix must equal the row count of {@code other}.
+     * Result cell {@code (i, j)} is the dot product of row {@code i} of this matrix and
+     * column {@code j} of {@code other}. Both inputs remain unchanged.
      *
      * <p><b>&#9888;&#65039; Numeric semantics:</b> this operates on the underlying UTF-16 code-unit values of each
      * {@code char}, not on text. If you want explicit integer arithmetic, use
      * {@link #matrixMultiplyWidened(CharMatrix)} (or convert with {@link #toLongMatrix()} first; see the
      * overflow note below for why {@link #toIntMatrix()} is not enough).</p>
      *
-     * <p><b>Note:</b> This is the linear-algebra matrix product, not element-wise multiplication.
-     * For element-wise multiplication use {@link #zipWith(CharMatrix, Throwables.CharBinaryOperator)}.</p>
+     * <p>For element-wise multiplication, use {@link #zipWith(CharMatrix, Throwables.CharBinaryOperator)}.</p>
      *
      * <p>Each result cell holds the low 16 bits of its dot product (the result modulo
      * 65536). This also holds when an individual product such as {@code 46341 * 46341}
@@ -3712,10 +3606,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * a.matrixMultiply((CharMatrix) null);                        // throws IllegalArgumentException (null argument)
      * }</pre>
      *
-     * @param other the matrix to multiply with; must not be {@code null}
-     * @return a new {@code CharMatrix} of shape {@code this.rowCount x other.columnCount} containing the matrix product
-     *         (preserving {@code 0 x N} and {@code N x 0} shapes, and producing a zero-filled matrix when
-     *         {@code this.columnCount == 0}), or the shared {@link #empty()} instance if the result is {@code 0 x 0}
+     * @param other the right operand, with one row for each column of this matrix
+     * @return the product of shape {@code this.rowCount x other.columnCount}. If the inner
+     *         dimension is zero, all output cells are zero. A {@code 0 x 0} product uses {@link #empty()}.
      * @throws IllegalArgumentException if {@code other} is {@code null} or {@code this.columnCount != other.rowCount}
      * @see #matrixMultiplyWidened(CharMatrix)
      * @see #matrixMultiplyExact(CharMatrix)
@@ -3931,10 +3824,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * a.matrixMultiplyWidened(b).get(0, 0);   // returns 120000L (no 16-bit wraparound)
      * }</pre>
      *
-     * @param other the right-hand matrix; must not be {@code null} and must have {@code other.rowCount() == this.columnCount()}
-     * @return a new {@link LongMatrix} of shape {@code this.rowCount x other.columnCount} containing the exact matrix product
-     *         (preserving {@code 0 x N} and {@code N x 0} shapes, and producing a zero-filled matrix when
-     *         {@code this.columnCount == 0}), or {@link LongMatrix#empty()} if the result is {@code 0 x 0}
+     * @param other the right operand, with one row for each column of this matrix
+     * @return the widened product of shape {@code this.rowCount x other.columnCount}. If the inner
+     *         dimension is zero, all output cells are zero. A {@code 0 x 0} product uses {@link LongMatrix#empty()}.
      * @throws IllegalArgumentException if {@code other} is {@code null} or {@code this.columnCount != other.rowCount}
      * @see #matrixMultiply(CharMatrix)
      * @see #matrixMultiplyExact(CharMatrix)
@@ -4104,10 +3996,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      *     .matrixMultiplyExact(CharMatrix.wrap(new char[][] {{2}}));   // throws ArithmeticException
      * }</pre>
      *
-     * @param other the right-hand matrix; must not be {@code null} and must have {@code other.rowCount() == this.columnCount()}
-     * @return a new {@code CharMatrix} of shape {@code this.rowCount x other.columnCount} containing the exact matrix product
-     *         (preserving {@code 0 x N} and {@code N x 0} shapes, and producing a zero-filled matrix when
-     *         {@code this.columnCount == 0}), or the shared {@link #empty()} instance if the result is {@code 0 x 0}
+     * @param other the right operand, with one row for each column of this matrix
+     * @return the exact product of shape {@code this.rowCount x other.columnCount}. If the inner
+     *         dimension is zero, all output cells are zero. A {@code 0 x 0} product uses {@link #empty()}.
      * @throws IllegalArgumentException if {@code other} is {@code null} or {@code this.columnCount != other.rowCount}
      * @throws ArithmeticException if any dot product exceeds {@code Character.MAX_VALUE} ({@code 65535})
      * @see #matrixMultiply(CharMatrix)
@@ -4441,9 +4332,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Converts this primitive char matrix to a boxed {@link Matrix Matrix&lt;Character&gt;}.
-     *
-     * <p>The operation may be performed in parallel for large matrices.</p>
+     * Returns a {@code Matrix<Character>} containing the boxed values of this matrix.
+     * The conversion preserves both dimensions and may run in parallel.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4499,10 +4389,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Converts this {@code CharMatrix} to an {@link IntMatrix}.
-     * Each char value is widened to its numeric int value (the unsigned 16-bit code unit, in the range 0..65535).
+     * Converts each cell to {@code int} and returns the result in an {@link IntMatrix}.
+     * Each UTF-16 code unit becomes its unsigned numeric value in {@code [0, 65535]}.
+     * For example, {@code 'A'} has the value {@code 65}. The conversion is exact.
      *
-     * <p>The operation may be performed in parallel for large matrices.</p>
+     * <p>The conversion preserves both dimensions and may run in parallel.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4515,22 +4406,22 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.empty().toIntMatrix().isEmpty();                  // returns true
      * }</pre>
      *
-     * @return a new {@link IntMatrix} with the same dimensions containing the int values of the characters
-     *         (preserving {@code 0 x N} and {@code N x 0} shapes), or {@link IntMatrix#empty()} if this matrix is {@code 0 x 0}
+     * @return a matrix with the same shape and independent rows, or {@link IntMatrix#empty()} for a {@code 0 x 0} input
      * @see #toLongMatrix()
      * @see #toFloatMatrix()
      * @see #toDoubleMatrix()
-     * @see IntMatrix#from(char[][])
+     * @see IntMatrix#from(char[]...)
      */
     public IntMatrix toIntMatrix() {
         return IntMatrix.fromRows(a, columnCount);
     }
 
     /**
-     * Converts this {@code CharMatrix} to a {@link LongMatrix}.
-     * Each char value is widened to its numeric long value (the unsigned 16-bit code unit, in the range 0..65535).
+     * Converts each cell to {@code long} and returns the result in a {@link LongMatrix}.
+     * Each UTF-16 code unit becomes its unsigned numeric value in {@code [0, 65535]}.
+     * For example, {@code 'A'} has the value {@code 65}. The conversion is exact.
      *
-     * <p>The operation may be performed in parallel for large matrices.</p>
+     * <p>The conversion preserves both dimensions and may run in parallel.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4543,22 +4434,22 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.empty().toLongMatrix().isEmpty();                  // returns true
      * }</pre>
      *
-     * @return a new {@link LongMatrix} with the same dimensions containing the long values of the characters
-     *         (preserving {@code 0 x N} and {@code N x 0} shapes), or {@link LongMatrix#empty()} if this matrix is {@code 0 x 0}
+     * @return a matrix with the same shape and independent rows, or {@link LongMatrix#empty()} for a {@code 0 x 0} input
      * @see #toIntMatrix()
      * @see #toFloatMatrix()
      * @see #toDoubleMatrix()
-     * @see LongMatrix#from(char[][])
+     * @see LongMatrix#from(char[]...)
      */
     public LongMatrix toLongMatrix() {
         return LongMatrix.fromRows(a, columnCount);
     }
 
     /**
-     * Converts this {@code CharMatrix} to a {@link FloatMatrix}.
-     * Each char value is widened to its numeric float value (the unsigned 16-bit code unit, in the range 0..65535).
+     * Converts each cell to {@code float} and returns the result in a {@link FloatMatrix}.
+     * Each UTF-16 code unit becomes its unsigned numeric value in {@code [0, 65535]}.
+     * For example, {@code 'A'} has the value {@code 65}. The conversion is exact.
      *
-     * <p>The operation may be performed in parallel for large matrices.</p>
+     * <p>The conversion preserves both dimensions and may run in parallel.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4571,22 +4462,22 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.empty().toFloatMatrix().isEmpty();                  // returns true
      * }</pre>
      *
-     * @return a new {@link FloatMatrix} with the same dimensions containing the float values of the characters
-     *         (preserving {@code 0 x N} and {@code N x 0} shapes), or {@link FloatMatrix#empty()} if this matrix is {@code 0 x 0}
+     * @return a matrix with the same shape and independent rows, or {@link FloatMatrix#empty()} for a {@code 0 x 0} input
      * @see #toIntMatrix()
      * @see #toLongMatrix()
      * @see #toDoubleMatrix()
-     * @see FloatMatrix#from(char[][])
+     * @see FloatMatrix#from(char[]...)
      */
     public FloatMatrix toFloatMatrix() {
         return FloatMatrix.fromRows(a, columnCount);
     }
 
     /**
-     * Converts this {@code CharMatrix} to a {@link DoubleMatrix}.
-     * Each char value is widened to its numeric double value (the unsigned 16-bit code unit, in the range 0..65535).
+     * Converts each cell to {@code double} and returns the result in a {@link DoubleMatrix}.
+     * Each UTF-16 code unit becomes its unsigned numeric value in {@code [0, 65535]}.
+     * For example, {@code 'A'} has the value {@code 65}. The conversion is exact.
      *
-     * <p>The operation may be performed in parallel for large matrices.</p>
+     * <p>The conversion preserves both dimensions and may run in parallel.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4599,31 +4490,25 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.empty().toDoubleMatrix().isEmpty();                  // returns true
      * }</pre>
      *
-     * @return a new {@link DoubleMatrix} with the same dimensions containing the double values of the characters
-     *         (preserving {@code 0 x N} and {@code N x 0} shapes), or {@link DoubleMatrix#empty()} if this matrix is {@code 0 x 0}
+     * @return a matrix with the same shape and independent rows, or {@link DoubleMatrix#empty()} for a {@code 0 x 0} input
      * @see #toIntMatrix()
      * @see #toLongMatrix()
      * @see #toFloatMatrix()
+     * @see DoubleMatrix#from(char[]...)
      */
     public DoubleMatrix toDoubleMatrix() {
         return DoubleMatrix.fromRows(a, columnCount);
     }
 
     /**
-     * Performs element-wise operation on two matrices using a binary operator.
-     * The matrices must have the same dimensions. Corresponding elements from both matrices
-     * are combined using the provided function to produce the result matrix.
+     * Combines corresponding cells of two matrices of the same shape.
+     * At each position, {@code zipFunction} receives the values from
+     * this matrix and {@code other}, in that order. The result has independent rows.
      *
-     * <p>This is a generalized element-wise operation. For the common element-wise operations of addition and
-     * subtraction, consider using the dedicated methods {@link #add(CharMatrix)} and {@link #subtract(CharMatrix)};
-     * for the linear-algebra matrix product (which is not an element-wise operation), use {@link #matrixMultiply(CharMatrix)}.</p>
-     *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
-     * When this operation is not parallelized, elements are processed in row-major order; when it is
-     * parallelized, the encounter order is unspecified.
-     * If {@code zipFunction} throws, sequential traversal stops at the failing call; during parallel execution,
-     * other callbacks may already be running when a failure occurs.
-     * Creates a new matrix; the original matrices are not modified.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code zipFunction} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4637,17 +4522,17 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * a.zipWith(b, (Throwables.CharBinaryOperator<RuntimeException>) null); // throws IllegalArgumentException (null function)
      * }</pre>
      *
-     * @param <E> the type of exception that the zip function may throw
-     * @param other the second matrix (must have the same dimensions as this matrix)
-     * @param zipFunction the binary operator to apply to corresponding elements; receives the
-     *                    element from this matrix as first argument and the element from
-     *                    {@code other} as second argument
-     * @return a new {@code CharMatrix} with the results of the element-wise operation (preserving {@code 0 x N} and {@code N x 0} shapes),
-     *         or the shared {@link #empty()} instance if both matrices are {@code 0 x 0}
-     * @throws IllegalArgumentException if {@code other} is {@code null} or its shape differs from this matrix's shape,
-     *         or if {@code zipFunction} is {@code null}
-     * @throws E if {@code zipFunction} throws while combining corresponding matrix elements
+     * @param <E> the type of exception the zip function may throw
+     * @param other the second matrix
+     * @param zipFunction the function to apply to corresponding values
+     * @return a matrix of the combined values with the same shape as the inputs,
+     *         or {@link #empty()} for a {@code 0 x 0} result
+     * @throws IllegalArgumentException if an input matrix or {@code zipFunction} is {@code null} or the shapes differ
+     * @throws E if {@code zipFunction} throws while combining values
      * @see #zipWith(CharMatrix, CharMatrix, Throwables.CharTernaryOperator)
+     * @see #add(CharMatrix)
+     * @see #subtract(CharMatrix)
+     * @see #matrixMultiply(CharMatrix)
      */
     public <E extends Exception> CharMatrix zipWith(final CharMatrix other, final Throwables.CharBinaryOperator<E> zipFunction)
             throws IllegalArgumentException, E {
@@ -4703,19 +4588,14 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Performs element-wise operation on three matrices using a ternary operator.
-     * All matrices must have the same dimensions. Corresponding elements from all three matrices
-     * are combined using the provided function to produce the result matrix.
+     * Combines corresponding cells of three matrices of the same shape.
+     * At each position, {@code zipFunction} receives the values from
+     * this matrix, {@code other} and {@code third}, in that order. The result has independent rows.
      *
-     * <p>This is useful for operations that combine three matrices, such as weighted averages,
-     * conditional selection, or mathematical formulas involving three variables.</p>
-     *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
-     * When this operation is not parallelized, elements are processed in row-major order; when it is
-     * parallelized, the encounter order is unspecified.
-     * If {@code zipFunction} throws, sequential traversal stops at the failing call; during parallel execution,
-     * other callbacks may already be running when a failure occurs.
-     * Creates a new matrix; the original matrices are not modified.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code zipFunction} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4730,19 +4610,14 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * a.zipWith(b, c, (Throwables.CharTernaryOperator<RuntimeException>) null); // throws IllegalArgumentException (null function)
      * }</pre>
      *
-     * @param <E> the type of exception that the zip function may throw
-     * @param other the second matrix (must have the same dimensions as this matrix)
-     * @param third the third matrix (must have the same dimensions as this matrix)
-     * @param zipFunction the ternary operator to apply to corresponding elements; receives the
-     *                    element from this matrix as first argument, the element from
-     *                    {@code other} as second argument, and the element from {@code third}
-     *                    as third argument
-     * @return a new {@code CharMatrix} with the results of the element-wise operation (preserving {@code 0 x N} and {@code N x 0} shapes),
-     *         or the shared {@link #empty()} instance if all three matrices are {@code 0 x 0}
-     * @throws IllegalArgumentException if {@code other} is {@code null} or its shape differs from this matrix's shape,
-     *         if {@code third} is {@code null} or its shape differs from this matrix's shape,
-     *         or if {@code zipFunction} is {@code null}
-     * @throws E if {@code zipFunction} throws while combining corresponding matrix elements
+     * @param <E> the type of exception the zip function may throw
+     * @param other the second matrix
+     * @param third the third matrix
+     * @param zipFunction the function to apply to corresponding values
+     * @return a matrix of the combined values with the same shape as the inputs,
+     *         or {@link #empty()} for a {@code 0 x 0} result
+     * @throws IllegalArgumentException if an input matrix or {@code zipFunction} is {@code null} or the shapes differ
+     * @throws E if {@code zipFunction} throws while combining values
      * @see #zipWith(CharMatrix, Throwables.CharBinaryOperator)
      */
     public <E extends Exception> CharMatrix zipWith(final CharMatrix other, final CharMatrix third, final Throwables.CharTernaryOperator<E> zipFunction)
@@ -4802,11 +4677,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns a stream of elements on the main diagonal (upper-left to lower-right).
-     * Rectangular matrices are supported; the stream length is {@code min(rowCount, columnCount)}.
-     *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does not
-     * snapshot cell values. Changes made before an element is read are visible in the traversal.</p>
+     * Returns a stream of the main diagonal elements in top-to-bottom order.
+     * The diagonal starts at the upper-left corner and follows {@code (i, i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4819,7 +4694,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * nonSquare.mainDiagonalStream().toArray(); // returns ['a', 'e']
      * }</pre>
      *
-     * @return a CharStream of main-diagonal elements, or an empty stream if the matrix is empty
+     * @return a stream of {@code min(rowCount, columnCount)} elements, empty if either dimension is zero
+     * @see #mainDiagonalCopy()
+     * @see #mainDiagonalPoints()
      */
     @Override
     public CharStream mainDiagonalStream() {
@@ -4827,11 +4704,11 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns a stream of elements on the anti-diagonal (upper-right to lower-left).
-     * Rectangular matrices are supported; the stream length is {@code min(rowCount, columnCount)}.
-     *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does not
-     * snapshot cell values. Changes made before an element is read are visible in the traversal.</p>
+     * Returns a stream of the anti-diagonal elements in top-to-bottom order.
+     * The diagonal starts at the upper-right corner and follows {@code (i, columnCount - 1 - i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4844,7 +4721,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * nonSquare.antiDiagonalStream().toArray(); // returns ['c', 'e']
      * }</pre>
      *
-     * @return a CharStream of anti-diagonal elements, or an empty stream if the matrix is empty
+     * @return a stream of {@code min(rowCount, columnCount)} elements, empty if either dimension is zero
+     * @see #antiDiagonalCopy()
+     * @see #antiDiagonalPoints()
      */
     @Override
     public CharStream antiDiagonalStream() {
@@ -4937,18 +4816,14 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns a stream of all elements in this matrix, traversed in row-major order (left to right, top to bottom).
-     * Elements are streamed row by row from the top-left corner to the bottom-right corner.
+     * Returns a stream of all elements in row-major order.
+     * The stream visits rows from top to bottom and reads each row from left to right.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
-     * <p>This method is useful for processing all matrix elements sequentially
-     * without concern for their row/column positions. The stream supports all
-     * standard CharStream operations including sum, average, filter, map, etc.</p>
-     *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does not
-     * snapshot cell values. Changes made before an element is read are visible in the traversal.
-     * Calling {@code toArray()} or {@code toCharList()} directly on this stream throws {@link IllegalStateException}
-     * if more than {@link Integer#MAX_VALUE} elements remain. The boxed {@code toList()} collects values
-     * incrementally and does not perform this size check.</p>
+     * <p>Calling {@code toArray()} or {@code toCharList()} directly on this stream throws
+     * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.
+     * The boxed {@code toList()} collects values incrementally and does not perform this size check.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4960,7 +4835,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.wrap(new char[][] {{'x'}}).rowMajorStream().sum(); // returns 120 (single element)
      * }</pre>
      *
-     * @return a CharStream of all elements in row-major order, or an empty stream if the matrix is empty
+     * @return a stream of the elements, empty if the matrix is empty
+     * @see #rowMajorStream(int, int)
+     * @see #rowStreams()
+     * @see #rowMajorPoints()
      */
     @Override
     public CharStream rowMajorStream() {
@@ -4968,19 +4846,14 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns a stream of elements from a range of rows in row-major order.
-     * Elements are streamed row by row from the starting row (inclusive) to
-     * the ending row (exclusive), with each row streamed from left to right.
+     * Returns a stream of elements from the rows in {@code [fromRowIndex, toRowIndex)} in row-major order.
+     * The stream visits rows from top to bottom and reads each row from left to right.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
-     * <p>This method allows for efficient processing of a subset of matrix rows.
-     * The stream maintains the row-major order, meaning all elements from one row
-     * are streamed before moving to the next row.</p>
-     *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does not
-     * snapshot cell values. Changes made before an element is read are visible in the traversal.
-     * Calling {@code toArray()} or {@code toCharList()} directly on this stream throws {@link IllegalStateException}
-     * if more than {@link Integer#MAX_VALUE} elements remain. The boxed {@code toList()} collects values
-     * incrementally and does not perform this size check.</p>
+     * <p>Calling {@code toArray()} or {@code toCharList()} directly on this stream throws
+     * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.
+     * The boxed {@code toList()} collects values incrementally and does not perform this size check.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4994,8 +4867,12 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      *
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
-     * @return a CharStream of elements from the specified row range, or an empty stream if the range is empty or the matrix is empty
-     * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount}, or {@code fromRowIndex > toRowIndex}
+     * @return a stream of the selected elements, empty if the range or the matrix is empty
+     * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
+     *         or {@code fromRowIndex > toRowIndex}
+     * @see #rowMajorStream()
+     * @see #rowStreams(int, int)
+     * @see #rowMajorPoints(int, int)
      */
     @Override
     public CharStream rowMajorStream(final int fromRowIndex, final int toRowIndex) throws IndexOutOfBoundsException {
@@ -5109,17 +4986,14 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns a stream of all elements in this matrix, traversed in column-major order (top to bottom, left to right).
-     * Elements are streamed column by column from the top-left corner to the bottom-right corner.
+     * Returns a stream of all elements in column-major order.
+     * The stream visits columns from left to right and reads each column from top to bottom.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
-     * <p>This method provides an alternative way to iterate through matrix
-     * elements compared to the row-major order of {@link #rowMajorStream()}.</p>
-     *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does not
-     * snapshot cell values. Changes made before an element is read are visible in the traversal.
-     * Calling {@code toArray()} or {@code toCharList()} directly on this stream throws {@link IllegalStateException}
-     * if more than {@link Integer#MAX_VALUE} elements remain. The boxed {@code toList()} collects values
-     * incrementally and does not perform this size check.</p>
+     * <p>Calling {@code toArray()} or {@code toCharList()} directly on this stream throws
+     * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.
+     * The boxed {@code toList()} collects values incrementally and does not perform this size check.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5131,7 +5005,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.wrap(new char[][] {{'x'}}).columnMajorStream().sum(); // returns 120 (single element)
      * }</pre>
      *
-     * @return a CharStream of all elements in column-major order, or an empty stream if the matrix is empty
+     * @return a stream of the elements, empty if the matrix is empty
+     * @see #columnMajorStream(int, int)
+     * @see #columnStreams()
+     * @see #columnMajorPoints()
      */
     @Override
     public CharStream columnMajorStream() {
@@ -5139,18 +5016,14 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns a stream of elements from a range of columns in column-major order.
-     * Elements are streamed column by column from the starting column (inclusive)
-     * to the ending column (exclusive), with each column streamed from top to bottom.
+     * Returns a stream of elements from the columns in {@code [fromColumnIndex, toColumnIndex)} in column-major order.
+     * The stream visits columns from left to right and reads each column from top to bottom.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
-     * <p>This method allows for efficient processing of a
-     * subset of matrix columns in column-major order.</p>
-     *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does not
-     * snapshot cell values. Changes made before an element is read are visible in the traversal.
-     * Calling {@code toArray()} or {@code toCharList()} directly on this stream throws {@link IllegalStateException}
-     * if more than {@link Integer#MAX_VALUE} elements remain. The boxed {@code toList()} collects values
-     * incrementally and does not perform this size check.</p>
+     * <p>Calling {@code toArray()} or {@code toCharList()} directly on this stream throws
+     * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.
+     * The boxed {@code toList()} collects values incrementally and does not perform this size check.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5164,10 +5037,12 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      *
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @return a CharStream of elements from the specified column range in column-major order,
-     *         or an empty stream if the range is empty or the matrix is empty
+     * @return a stream of the selected elements, empty if the range or the matrix is empty
      * @throws IndexOutOfBoundsException if {@code fromColumnIndex < 0}, {@code toColumnIndex > columnCount},
      *         or {@code fromColumnIndex > toColumnIndex}
+     * @see #columnMajorStream()
+     * @see #columnStreams(int, int)
+     * @see #columnMajorPoints(int, int)
      */
     @Override
     public CharStream columnMajorStream(final int fromColumnIndex, final int toColumnIndex) throws IndexOutOfBoundsException {
@@ -5335,21 +5210,16 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns a stream of CharStream objects, where each CharStream represents a complete row.
-     * This creates a stream of streams, allowing for row-by-row processing of the matrix.
+     * Returns one stream per row, from top to bottom.
+     * Each inner stream reads its row from left to right.
      *
-     * <p>This method is useful for operations that need to process entire rows as units,
-     * such as row-wise transformations, filtering rows based on conditions, or mapping
-     * rows to other values.</p>
+     * <p>Each inner stream stays attached to the row array selected when the outer stream
+     * produces it, even after {@link #flipVerticallyInPlace()}. Changes to unread cells
+     * in that array remain visible. A retained stream can keep the array alive after a
+     * terminal operation. To keep only summaries, reduce each row before collecting.</p>
      *
-     * <p>This yields one stream per row. To instead stream the elements of a single row as one
-     * flat stream, use {@link #rowMajorStream(int, int) rowMajorStream(rowIndex, rowIndex + 1)}.</p>
-     *
-     * <p>Each nonempty inner stream stays attached to the row selected when the outer stream
-     * produces it. Later row swaps leave that choice unchanged. Updates to unconsumed cells
-     * in the selected row remain visible. A collected inner stream can keep its array alive even
-     * after a terminal operation. To retain only a summary per row, map each stream to its
-     * summary before collecting.</p>
+     * <p>For a single row as a flat stream, use
+     * {@link #rowMajorStream(int, int) rowMajorStream(rowIndex, rowIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5363,10 +5233,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.wrap(new char[][] {{'a', 'b'}}).rowStreams().count(); // returns 1 (single row)
      * }</pre>
      *
-     * @return a Stream of CharStream objects, one for each row in the matrix,
-     *         or an empty stream when there are no rows (an {@code N x 0} matrix still yields one
-     *         empty stream per row)
+     * @return one stream per row, with empty inner streams when there are no columns
      * @see #rowMajorStream(int, int)
+     * @see #rowStreams(int, int)
+     * @see #rowPoints()
      */
     @Override
     public Stream<CharStream> rowStreams() {
@@ -5374,17 +5244,16 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns a stream of CharStream objects for a range of rows.
-     * Each CharStream in the result represents a complete row within the specified range.
+     * Returns one stream per row in {@code [fromRowIndex, toRowIndex)}, from top to bottom.
+     * Each inner stream reads its row from left to right.
      *
-     * <p>This method allows for processing a subset of rows while maintaining the
-     * ability to work with complete rows as individual streams.</p>
+     * <p>Each inner stream stays attached to the row array selected when the outer stream
+     * produces it, even after {@link #flipVerticallyInPlace()}. Changes to unread cells
+     * in that array remain visible. A retained stream can keep the array alive after a
+     * terminal operation. To keep only summaries, reduce each row before collecting.</p>
      *
-     * <p>Each nonempty inner stream stays attached to the row selected when the outer stream
-     * produces it. Later row swaps leave that choice unchanged. Updates to unconsumed cells
-     * in the selected row remain visible. A collected inner stream can keep its array alive even
-     * after a terminal operation. To retain only a summary per row, map each stream to its
-     * summary before collecting.</p>
+     * <p>For a single row as a flat stream, use
+     * {@link #rowMajorStream(int, int) rowMajorStream(rowIndex, rowIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5400,11 +5269,12 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      *
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
-     * @return a Stream of CharStream objects for the specified row range,
-     *         or an empty stream when the range is empty (an {@code N x 0} matrix still yields one
-     *         empty stream per row in the range)
+     * @return one stream per selected row, with empty inner streams when there are no columns
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
      *         or {@code fromRowIndex > toRowIndex}
+     * @see #rowMajorStream(int, int)
+     * @see #rowStreams()
+     * @see #rowPoints(int, int)
      */
     @Override
     public Stream<CharStream> rowStreams(final int fromRowIndex, final int toRowIndex) throws IndexOutOfBoundsException {
@@ -5422,18 +5292,14 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns a stream of CharStream objects, where each CharStream represents a complete column.
-     * This creates a stream of streams, allowing for column-by-column processing of the matrix.
+     * Returns one stream per column, from left to right.
+     * Each inner stream reads its column from top to bottom.
      *
-     * <p>This method is useful for operations that need to process
-     * entire columns as units, such as column-wise statistics, transformations, or filtering
-     * columns based on conditions.</p>
+     * <p>Each inner stream reads its column from the matrix as it goes. Changes to unread
+     * cells and changes to row order, including {@link #flipVerticallyInPlace()}, remain visible.</p>
      *
-     * <p>This yields one stream per column. To instead stream the elements of a single column as one
-     * flat stream, use {@link #columnMajorStream(int, int) columnMajorStream(columnIndex, columnIndex + 1)}.</p>
-     *
-     * <p>Each inner stream reads its column from this matrix as it is consumed, so later cell changes
-     * and row swaps are visible.</p>
+     * <p>For a single column as a flat stream, use
+     * {@link #columnMajorStream(int, int) columnMajorStream(columnIndex, columnIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5447,10 +5313,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.wrap(new char[][] {{'a'}, {'b'}}).columnStreams().count();  // returns 1 (single column)
      * }</pre>
      *
-     * @return a Stream of CharStream objects, one for each column in the matrix,
-     *         or an empty stream when there are no columns (a {@code 0 x N} matrix still yields one
-     *         empty stream per column)
+     * @return one stream per column, with empty inner streams when there are no rows
      * @see #columnMajorStream(int, int)
+     * @see #columnStreams(int, int)
+     * @see #columnPoints()
      */
     @Override
     public Stream<CharStream> columnStreams() {
@@ -5458,14 +5324,14 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns a stream of CharStream objects for a range of columns.
-     * Each CharStream in the result represents a complete column within the specified range.
+     * Returns one stream per column in {@code [fromColumnIndex, toColumnIndex)}, from left to right.
+     * Each inner stream reads its column from top to bottom.
      *
-     * <p>This method allows for processing a subset of columns
-     * while maintaining the ability to work with complete columns as individual streams.</p>
+     * <p>Each inner stream reads its column from the matrix as it goes. Changes to unread
+     * cells and changes to row order, including {@link #flipVerticallyInPlace()}, remain visible.</p>
      *
-     * <p>Each inner stream reads its column from this matrix as it is consumed, so later cell changes
-     * and row swaps are visible.</p>
+     * <p>For a single column as a flat stream, use
+     * {@link #columnMajorStream(int, int) columnMajorStream(columnIndex, columnIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5481,10 +5347,12 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      *
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @return a Stream of CharStream objects for the specified column range,
-     *         with empty inner streams when the matrix has no rows
+     * @return one stream per selected column, with empty inner streams when there are no rows
      * @throws IndexOutOfBoundsException if {@code fromColumnIndex < 0}, {@code toColumnIndex > columnCount},
      *         or {@code fromColumnIndex > toColumnIndex}
+     * @see #columnMajorStream(int, int)
+     * @see #columnStreams()
+     * @see #columnPoints(int, int)
      */
     @Override
     public Stream<CharStream> columnStreams(final int fromColumnIndex, final int toColumnIndex) throws IndexOutOfBoundsException {
@@ -5525,20 +5393,13 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Performs the specified action for each element in this matrix.
-     * Elements are processed in row-major order (row by row, left to right) when executed sequentially.
+     * Calls {@code action} with the cell value
+     * for each cell in this matrix.
      *
-     * <p>The operation may be parallelized internally for large matrices to improve performance,
-     * based on internal heuristics. If parallelized, the order of execution is not guaranteed,
-     * but all elements are processed exactly once on successful completion. If parallelized,
-     * {@code action} must be thread-safe.</p>
-     *
-     * <p>If {@code action} throws, sequential traversal stops at the failing call. During parallel
-     * execution, other callbacks may already be running when a failure occurs.</p>
-     *
-     * <p><b>Note:</b> This method is for side-effect operations only (like printing, collecting,
-     * or accumulating). Use {@link #map(Throwables.CharUnaryOperator)} to create a new matrix,
-     * or {@link #updateAll(Throwables.CharUnaryOperator)} to modify this matrix in place.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code action} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5555,28 +5416,26 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * count.get();                // still returns 4 (no elements visited)
      * }</pre>
      *
-     * @param <E> the type of exception that the action may throw
-     * @param action the action to be performed for each element; receives each element value
+     * @param <E> the type of exception the action may throw
+     * @param action the action to perform for each cell
      * @throws IllegalArgumentException if {@code action} is {@code null}
-     * @throws E if {@code action} throws while processing a matrix element
+     * @throws E if {@code action} throws while processing a cell
      * @see #forEach(int, int, int, int, Throwables.CharConsumer)
+     * @see #map(Throwables.CharUnaryOperator)
+     * @see #updateAll(Throwables.CharUnaryOperator)
      */
     public <E extends Exception> void forEach(final Throwables.CharConsumer<E> action) throws IllegalArgumentException, E {
         forEach(0, rowCount, 0, columnCount, action);
     }
 
     /**
-     * Performs the specified action for each element in the specified sub-matrix region.
-     * Elements are processed in row-major order within the specified bounds when executed sequentially.
+     * Calls {@code action} with the cell value
+     * for each cell in the specified rectangular region.
      *
-     * <p>This method allows for processing a rectangular subset of the matrix.
-     * The operation may be parallelized internally if the sub-matrix is large enough
-     * to benefit from parallel processing; if parallelized, the order in which elements are
-     * visited is unspecified and the action must be thread-safe, but every selected element is
-     * visited exactly once on successful completion.</p>
-     *
-     * <p>If {@code action} throws, sequential traversal stops at the failing call. During parallel
-     * execution, other callbacks may already be running when a failure occurs.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code action} must be thread-safe.
+     * On normal completion, each selected cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5599,17 +5458,18 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * matrix.forEach(0, 5, 0, 3, ch -> {}); // throws IndexOutOfBoundsException (toRowIndex > rowCount)
      * }</pre>
      *
-     * @param <E> the type of exception that the action may throw
+     * @param <E> the type of exception the action may throw
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @param action the action to be performed for each element in the sub-matrix
+     * @param action the action to perform for each selected cell
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
      *         {@code fromRowIndex > toRowIndex}, {@code fromColumnIndex < 0},
      *         {@code toColumnIndex > columnCount}, or {@code fromColumnIndex > toColumnIndex}
      * @throws IllegalArgumentException if {@code action} is {@code null}
-     * @throws E if {@code action} throws while processing a matrix element
+     * @throws E if {@code action} throws while processing a cell
+     * @see #forEach(Throwables.CharConsumer)
      */
     public <E extends Exception> void forEach(final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex,
             final Throwables.CharConsumer<E> action) throws IndexOutOfBoundsException, IllegalArgumentException, E {
@@ -5699,12 +5559,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Returns a hash code value for this matrix.
-     * The hash code is computed from the deep contents of the internal two-dimensional array. A matrix
-     * with no rows but some columns has no contents to hash, so its column count participates instead, keeping
-     * {@code 0 x 3} and {@code 0 x 5} -- which {@code equals} distinguishes -- apart.
-     * Matrices with the same dimensions and element values will have equal hash codes,
-     * consistent with the {@link #equals(Object)} method.
+     * Returns a hash code based on the shape and values of this matrix.
+     * For a matrix with zero rows, the hash includes the logical column count.
+     * Changing a cell can change the hash code.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5717,7 +5574,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix.empty().hashCode();                                        // returns a stable hash for the empty matrix
      * }</pre>
      *
-     * @return a hash code value for this matrix
+     * @return a hash code consistent with {@link #equals(Object)}
      */
     @Override
     public int hashCode() {
@@ -5741,10 +5598,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Compares this matrix to the specified object for equality.
-     * Returns {@code true} if the given object is also a {@code CharMatrix} with the same dimensions
-     * and all corresponding elements are equal. Returns {@code false} for any other type
-     * (including primitive matrices of different element types).
+     * Compares this matrix with the specified object by type, shape and cell values.
+     * Only another {@code CharMatrix} with the same dimensions and equal corresponding cells
+     * can be equal to this matrix. Both dimensions matter even when the matrices are empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5758,9 +5614,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * m1.equals("not a matrix");              // returns false (different type)
      * }</pre>
      *
-     * @param obj the object to compare with; may be {@code null}
-     * @return {@code true} if {@code obj} is a {@code CharMatrix} with identical shape and elements,
-     *         {@code false} otherwise
+     * @param obj the object to compare with this matrix, possibly {@code null}
+     * @return {@code true} if the types, dimensions and corresponding values match
+     * @see #hashCode()
      */
     @Override
     public boolean equals(final Object obj) {

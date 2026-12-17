@@ -39,17 +39,19 @@ import com.landawn.abacus.util.stream.ObjIteratorEx;
 import com.landawn.abacus.util.stream.Stream;
 
 /**
- * Common base for mutable, rectangular matrices of primitive and reference values.
+ * The common base class for mutable, rectangular matrices of primitive and reference values.
  *
  * <h2>Storage and shape</h2>
  *
- * <p>Row and column indexes start at zero. Each row is a distinct, non-null array of the
- * same length. The {@code View} suffix signals live storage, as in {@link #rowView(int)}.
+ * <p>Row and column indexes start at zero. Row and column ranges include the start and
+ * exclude the end. Each row is a distinct, non-null array of the same length.
+ * The {@code View} suffix signals live storage, as in {@link #rowView(int)}.
  * {@link #unsafeBackingArray()} copies the outer array and shares the rows. Methods with
  * the {@code Copy} suffix, such as {@link #rowCopy(int)}, {@link #columnCopy(int)} and
  * {@link #mainDiagonalCopy()}, return independent arrays. {@link #flatten()} and {@link #copy()}
  * also provide independent cell storage. For a {@link Matrix} these copies still share the
- * referenced objects. A primitive {@code 0 x 0} result may reuse the type's empty instance.</p>
+ * referenced objects. A primitive {@code 0 x 0} result uses the result type's shared
+ * empty instance.</p>
  *
  * <p>{@link #reshape(int, int)} preserves the cell count and row-major order.
  * {@link #reshapeAndPad(int, int)} can add cells. {@link #resize(int, int)} preserves
@@ -1393,13 +1395,12 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
-     * Returns a shallow snapshot of this matrix's rows. Reassigning or reordering entries in the
-     * returned outer array does not affect this matrix; mutating an element in one of its row arrays does.
+     * Returns a new outer array containing this matrix's live rows in their current order.
+     * Reordering or replacing entries in the returned array leaves the matrix unchanged.
+     * Writing to a shared row changes the corresponding cell in both the array and the matrix.
      *
-     * <p><b>&#9888;&#65039; Live element storage:</b> rows are intentionally not copied, so element
-     * mutations are reflected in this matrix.
-     * If you need an independent matrix instance, use {@link #copy()}.
-     * If you only need the data as a flat list in row-major order, use {@link #flatten()}.</p>
+     * <p>Use {@link #copy()} for independent row storage or {@link #flatten()} for a list of values
+     * in row-major order.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1417,22 +1418,19 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * int zeroColumnRowCount = rowsNoCols.unsafeBackingArray().length; // 3 (3 x 0 matrix keeps 3 empty rows)
      * }</pre>
      *
-     * @return a new outer array containing the live backing rows; its length equals {@code rowCount}
-     *         (so a {@code 0}-row matrix yields a zero-length array, but a {@code rowCount × 0} matrix
-     *         yields a {@code rowCount}-length array of zero-length rows)
+     * @return a new array of length {@code rowCount}, with one live array of length {@code columnCount} per row
+     * @see #rowView(int)
+     * @see #rowCopy(int)
      */
     public A[] unsafeBackingArray() {
         return a.clone();
     }
 
     /**
-     * Returns the specified row as a direct view backed by internal storage.
-     * Changes to the returned array will modify this matrix.
-     * The view refers to the row array, not permanently to its index: after
-     * {@link #flipVerticallyInPlace()}, the same array occupies the reflected row index.
-     *
-     * <p><b>&#9888;&#65039; Unsafe API boundary:</b> the returned row is a mutable alias to internal storage. Prefer
-     * {@link #rowCopy(int)} unless you intentionally need to mutate the matrix through the row view.</p>
+     * Returns the live array backing the specified row.
+     * Changes to the array are visible through the matrix and vice versa. After
+     * {@link #flipVerticallyInPlace()}, the array backs the row at the reflected index.
+     * Use {@link #rowCopy(int)} for an independent array.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1446,15 +1444,18 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * matrix.rowView(2);                                       // throws IndexOutOfBoundsException (index >= rowCount)
      * }</pre>
      *
-     * @param rowIndex the index of the row to retrieve (0-based)
-     * @return the specified row array (direct reference to internal storage)
-     * @throws IndexOutOfBoundsException if {@code rowIndex} is negative or {@code >= rowCount()}
+     * @param rowIndex the row index (0-based)
+     * @return the live row array of length {@code columnCount}
+     * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount}
+     * @see #rowCopy(int)
+     * @see #unsafeBackingArray()
      */
     public abstract A rowView(int rowIndex) throws IndexOutOfBoundsException;
 
     /**
-     * Returns a defensive copy of the specified row.
-     * Changes to the returned array do not affect this matrix.
+     * Returns a copy of the specified row in left-to-right order.
+     * Replacing an entry in the returned array leaves the matrix unchanged.
+     * For reference matrices, the array shares the referenced objects.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1468,23 +1469,22 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * matrix.rowCopy(2);                                       // throws IndexOutOfBoundsException (index >= rowCount)
      * }</pre>
      *
-     * @param rowIndex the index of the row to retrieve (0-based)
-     * @return a new array containing the values from the specified row
-     * @throws IndexOutOfBoundsException if {@code rowIndex} is negative or {@code >= rowCount()}
+     * @param rowIndex the row index (0-based)
+     * @return a new array of length {@code columnCount}, empty when there are no columns
+     * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount}
+     * @see #rowView(int)
+     * @see #columnCopy(int)
      */
     public abstract A rowCopy(int rowIndex) throws IndexOutOfBoundsException;
 
     /**
-     * Returns a defensive copy of the specified column.
-     * Changes to the returned array do not affect this matrix.
+     * Returns a copy of the specified column in top-to-bottom order.
+     * Replacing an entry in the returned array leaves the matrix unchanged.
+     * For reference matrices, the array shares the referenced objects.
      *
-     * <p><b>Note on the rowView/columnView asymmetry:</b> this class exposes
-     * {@link #rowView(int)} but no {@code columnView(int)} counterpart. Matrices store
-     * elements as one array per row, so a row is exactly one backing array and can be
-     * aliased directly. A column is interleaved across rows
-     * and cannot be returned as a live, single-array view without either copying or
-     * synthesizing a wrapper. {@code columnCopy} is the supported accessor; for
-     * element-by-element iteration over a column use {@link #columnMajorStream(int, int) columnMajorStream(columnIndex, columnIndex + 1)}.</p>
+     * <p>Each row has its own array, so a column spans multiple arrays. To traverse a single
+     * column without copying it, use
+     * {@link #columnMajorStream(int, int) columnMajorStream(columnIndex, columnIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1498,9 +1498,11 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * matrix.columnCopy(3);                                    // throws IndexOutOfBoundsException (index >= columnCount)
      * }</pre>
      *
-     * @param columnIndex the index of the column to retrieve (0-based)
-     * @return a new array containing the values from the specified column
-     * @throws IndexOutOfBoundsException if {@code columnIndex} is negative or {@code >= columnCount()}
+     * @param columnIndex the column index (0-based)
+     * @return a new array of length {@code rowCount}, empty when there are no rows
+     * @throws IndexOutOfBoundsException if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
+     * @see #rowCopy(int)
+     * @see #rowView(int)
      */
     public abstract A columnCopy(int columnIndex) throws IndexOutOfBoundsException;
 
@@ -1606,13 +1608,10 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
-     * Returns a structural copy of this matrix.
-     * The returned matrix has its own row arrays, so replacing elements or mutating primitive
-     * cells through one matrix does not modify the other's storage. A primitive {@code 0 x 0}
-     * matrix has no cells to copy, so its copy is its type's shared empty instance.
-     *
-     * <p>For object matrices, element references are copied, not the referenced objects
-     * themselves; mutating a shared mutable element can still be observed through both matrices.</p>
+     * Returns a copy of this matrix with independent rows.
+     * Replacing a cell in one matrix leaves the other matrix unchanged.
+     * For reference matrices, the copy shares the referenced objects.
+     * A primitive {@code 0 x 0} result uses its type's shared empty instance.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1627,17 +1626,18 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * empty.copy().isEmpty();                                  // returns true (empty copy stays empty)
      * }</pre>
      *
-     * @return a copy of this matrix with the same dimensions and values
+     * @return a matrix with the same shape and values as this matrix
+     * @see #copyRows(int, int)
+     * @see #copyColumns(int, int)
+     * @see #copyRegion(int, int, int, int)
      */
     public abstract M copy();
 
     /**
-     * Returns a copy of a row range from this matrix.
-     * The returned matrix contains only the specified rows (with all columns) and has its own row arrays.
-     * For object matrices, element references are copied, not the referenced objects themselves.
-     * A primitive {@code 0 x 0} result is canonicalized to its type's shared empty instance.
-     *
-     * <p>This is equivalent to calling {@code copyRegion(fromRowIndex, toRowIndex, 0, columnCount)}.</p>
+     * Returns a copy of the rows in {@code [fromRowIndex, toRowIndex)}.
+     * The result has independent rows and retains the column count even when the range is empty.
+     * For reference matrices, the copy shares the referenced objects.
+     * A primitive {@code 0 x 0} result uses its type's shared empty instance.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1657,10 +1657,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      *
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
-     * @return a new matrix containing the specified rows with dimensions
-     *         {@code (toRowIndex - fromRowIndex) × columnCount}; when the row range is empty
-     *         ({@code fromRowIndex == toRowIndex}) the result is a {@code 0 x columnCount} matrix,
-     *         so the column count is preserved
+     * @return a matrix of shape {@code (toRowIndex - fromRowIndex) x columnCount}
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
      *         or {@code fromRowIndex > toRowIndex}
      * @see #copyColumns(int, int)
@@ -1669,12 +1666,10 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     public abstract M copyRows(int fromRowIndex, int toRowIndex) throws IndexOutOfBoundsException;
 
     /**
-     * Returns a copy of a column range from this matrix.
-     * The returned matrix contains all rows and only the specified columns, with independent row arrays.
-     * For object matrices, element references are copied, not the referenced objects themselves.
-     * A primitive {@code 0 x 0} result is canonicalized to its type's shared empty instance.
-     *
-     * <p>This is equivalent to calling {@code copyRegion(0, rowCount, fromColumnIndex, toColumnIndex)}.</p>
+     * Returns a copy of the columns in {@code [fromColumnIndex, toColumnIndex)}.
+     * The result has independent rows and retains the row count even when the range is empty.
+     * For reference matrices, the copy shares the referenced objects.
+     * A primitive {@code 0 x 0} result uses its type's shared empty instance.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1695,9 +1690,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      *
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @return a new matrix containing the specified columns with dimensions
-     *         {@code rowCount × (toColumnIndex - fromColumnIndex)}; an empty column range preserves
-     *         the row count and yields a {@code rowCount x 0} matrix
+     * @return a matrix of shape {@code rowCount x (toColumnIndex - fromColumnIndex)}
      * @throws IndexOutOfBoundsException if {@code fromColumnIndex < 0}, {@code toColumnIndex > columnCount},
      *         or {@code fromColumnIndex > toColumnIndex}
      * @see #copyRows(int, int)
@@ -1708,10 +1701,10 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
-     * Returns a copy of a rectangular region from this matrix.
-     * The returned matrix contains only the specified rows and columns and has its own row arrays.
-     * For object matrices, element references are copied, not the referenced objects themselves.
-     * A primitive {@code 0 x 0} result is canonicalized to its type's shared empty instance.
+     * Returns a copy of the rectangular region defined by the given row and column ranges.
+     * The result has independent rows. An empty range sets only its own dimension to zero.
+     * For reference matrices, the copy shares the referenced objects.
+     * A primitive {@code 0 x 0} result uses its type's shared empty instance.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1731,9 +1724,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @param toRowIndex the ending row index (exclusive)
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @return a new matrix containing the specified region with dimensions
-     *         {@code (toRowIndex - fromRowIndex) × (toColumnIndex - fromColumnIndex)}, including exact
-     *         zero-row or zero-column dimensions for degenerate regions
+     * @return a matrix of shape {@code (toRowIndex - fromRowIndex) x (toColumnIndex - fromColumnIndex)}
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
      *         {@code fromRowIndex > toRowIndex}, {@code fromColumnIndex < 0},
      *         {@code toColumnIndex > columnCount}, or {@code fromColumnIndex > toColumnIndex}
@@ -1743,14 +1734,10 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     public abstract M copyRegion(int fromRowIndex, int toRowIndex, int fromColumnIndex, int toColumnIndex) throws IndexOutOfBoundsException;
 
     /**
-     * Returns a new matrix that is this matrix rotated 90 degrees clockwise.
-     * The resulting matrix has dimensions swapped (rows become columns), with the first
-     * row of the result being the first column of the original matrix read from bottom to top.
-     * The original matrix is not modified. A primitive {@code 0 x 0} result is canonicalized
-     * to its type's shared empty instance.
-     *
-     * <p>Rotation formula: element at position {@code (i, j)} in the original matrix
-     * moves to position {@code (j, rowCount - 1 - i)} in the rotated matrix.</p>
+     * Returns a copy of this matrix rotated 90 degrees clockwise.
+     * The element at {@code (i, j)} appears at {@code (j, rowCount - 1 - i)} in the result.
+     * The dimensions swap even for empty matrices, so {@code 0 x N} becomes {@code N x 0} and vice versa.
+     * A primitive {@code 0 x 0} result uses its type's shared empty instance.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1767,22 +1754,18 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * empty.rotate90().isEmpty();                              // returns true (empty rotates to empty)
      * }</pre>
      *
-     * @return a new matrix that is this matrix rotated 90 degrees clockwise, with dimensions
-     *         {@code columnCount × rowCount}, including degenerate {@code 0 x N} and {@code N x 0} shapes
+     * @return a matrix of shape {@code columnCount x rowCount} with independent rows
+     * @see #rotate180()
+     * @see #rotate270()
+     * @see #transpose()
      */
     public abstract M rotate90();
 
     /**
-     * Returns a new matrix that is this matrix rotated 180 degrees.
-     * This is equivalent to flipping both horizontally and vertically, reversing the
-     * order of all elements. The resulting matrix has the same dimensions as the original.
-     * The original matrix is not modified. A primitive {@code 0 x 0} result is canonicalized
-     * to its type's shared empty instance.
-     *
-     * <p>Rotation formula: element at position {@code (i, j)} in the original matrix
-     * moves to position {@code (rowCount - 1 - i, columnCount - 1 - j)} in the rotated matrix.</p>
-     *
-     * <p>This operation is equivalent to calling {@code rotate90().rotate90()}, including for degenerate shapes.</p>
+     * Returns a copy of this matrix rotated 180 degrees.
+     * The element at {@code (i, j)} appears at {@code (rowCount - 1 - i, columnCount - 1 - j)} in the result.
+     * This is equivalent to {@code rotate90().rotate90()}.
+     * A primitive {@code 0 x 0} result uses its type's shared empty instance.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1798,21 +1781,17 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * rowsNoCols.rotate180().rowCount();                       // returns 3 (3 x 0 shape preserved)
      * }</pre>
      *
-     * @return a new matrix that is this matrix rotated 180 degrees, with the same dimensions ({@code rowCount × columnCount})
+     * @return a matrix of shape {@code rowCount x columnCount} with independent rows
+     * @see #rotate90()
+     * @see #rotate270()
      */
     public abstract M rotate180();
 
     /**
-     * Returns a new matrix that is this matrix rotated 270 degrees clockwise (or equivalently, 90 degrees counter-clockwise).
-     * The resulting matrix has dimensions swapped (rows become columns), with the first
-     * column of the result being the first row of the original matrix in reverse order.
-     * The original matrix is not modified. A primitive {@code 0 x 0} result is canonicalized
-     * to its type's shared empty instance.
-     *
-     * <p>Rotation formula: element at position {@code (i, j)} in the original matrix
-     * moves to position {@code (columnCount - 1 - j, i)} in the rotated matrix.</p>
-     *
-     * <p>This operation is equivalent to calling {@code rotate90().rotate90().rotate90()}.</p>
+     * Returns a copy of this matrix rotated 270 degrees clockwise (90 degrees counterclockwise).
+     * The element at {@code (i, j)} appears at {@code (columnCount - 1 - j, i)} in the result.
+     * The dimensions swap even for empty matrices, so {@code 0 x N} becomes {@code N x 0} and vice versa.
+     * A primitive {@code 0 x 0} result uses its type's shared empty instance.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1829,15 +1808,17 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * empty.rotate270().isEmpty();                             // returns true (empty rotates to empty)
      * }</pre>
      *
-     * @return a new matrix that is this matrix rotated 270 degrees clockwise, with dimensions
-     *         {@code columnCount × rowCount}, including degenerate {@code 0 x N} and {@code N x 0} shapes
+     * @return a matrix of shape {@code columnCount x rowCount} with independent rows
+     * @see #rotate90()
+     * @see #rotate180()
+     * @see #transpose()
      */
     public abstract M rotate270();
 
     /**
-     * Returns a transpose with independent cell storage. Each element at {@code (i, j)}
-     * appears at {@code (j, i)} in the result. This also swaps the dimensions of empty
-     * matrices, so the transpose of a {@code 0 x 3} matrix has three empty rows.
+     * Returns the transpose of this matrix.
+     * The element at {@code (i, j)} appears at {@code (j, i)} in the result.
+     * The dimensions swap even for empty matrices, so {@code 0 x N} becomes {@code N x 0} and vice versa.
      * A primitive {@code 0 x 0} result uses its type's shared empty instance.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1855,8 +1836,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * empty.transpose().isEmpty();                           // returns true (empty transposes to empty)
      * }</pre>
      *
-     * @return a new matrix that is the transpose of this matrix, with dimensions {@code columnCount × rowCount},
-     *         including degenerate {@code 0 x N} and {@code N x 0} shapes
+     * @return a matrix of shape {@code columnCount x rowCount} with independent rows
+     * @see #rotate90()
+     * @see #rotate270()
      */
     public abstract M transpose();
 
@@ -1894,12 +1876,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
-     * Returns a new matrix with the same elements rearranged into the specified dimensions.
-     * Elements are read and written in row-major order. The requested shape must contain
-     * exactly the same number of cells as this matrix:
-     * {@code (long) newRowCount * newColumnCount == elementCount()}.
-     * The original matrix is not modified. A primitive {@code 0 x 0} result is canonicalized to its
-     * type's shared empty instance.
+     * Returns a matrix with the requested shape and the same elements in row-major order.
+     * The requested shape must satisfy {@code (long) newRowCount * newColumnCount == elementCount()}.
+     * A primitive {@code 0 x 0} result uses its type's shared empty instance.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1912,11 +1891,10 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * matrix.reshape(1, 4);                                  // throws IllegalArgumentException (4 cells != 6 elements)
      * }</pre>
      *
-     * @param newRowCount the number of rows in the reshaped matrix; must be non-negative
-     * @param newColumnCount the number of columns in the reshaped matrix; must be non-negative
-     * @return a new matrix with the specified dimensions ({@code newRowCount × newColumnCount})
-     * @throws IllegalArgumentException if either dimension is negative or if
-     *         {@code (long) newRowCount * newColumnCount} is not exactly equal to {@code elementCount()}
+     * @param newRowCount the non-negative number of rows in the result
+     * @param newColumnCount the non-negative number of columns in the result
+     * @return a matrix of shape {@code newRowCount x newColumnCount} with independent rows
+     * @throws IllegalArgumentException if either dimension is negative or the requested shape changes the element count
      * @see #reshapeAndPad(int, int)
      * @see #reshapeAndPadToColumnCount(int)
      */
@@ -1932,14 +1910,12 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
-     * Returns a new matrix with the elements of this matrix rearranged into the specified dimensions,
-     * padding any additional cells with the element type's default value.
-     * Elements are taken in row-major order from the original matrix and placed into the new shape.
-     * The new shape must have at least as many cells as this matrix:
-     * {@code (long) newRowCount * newColumnCount >= elementCount()}.
-     * Additional cells are filled with {@code 0} for numeric types, {@code false} for boolean,
-     * {@code '\0'} for char, or {@code null} for object matrices. The original matrix is not modified.
-     * A primitive {@code 0 x 0} result is canonicalized to its type's shared empty instance.
+     * Returns a matrix with the requested shape, preserving all elements in row-major order.
+     * The requested shape must satisfy {@code (long) newRowCount * newColumnCount >= elementCount()}.
+     * Trailing cells are filled with the element type's default value.
+     * The default is {@code 0} for numeric types, {@code '\0'} for characters,
+     * {@code false} for booleans and {@code null} for references.
+     * A primitive {@code 0 x 0} result uses its type's shared empty instance.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1952,27 +1928,24 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * matrix.reshapeAndPad(1, 4);                             // throws IllegalArgumentException (4 cells cannot hold 6 elements)
      * }</pre>
      *
-     * @param newRowCount the number of rows in the reshaped matrix; must be non-negative
-     * @param newColumnCount the number of columns in the reshaped matrix; must be non-negative
-     * @return a new matrix with the specified dimensions, padded with default values when necessary
-     * @throws IllegalArgumentException if either dimension is negative or if the requested shape is too small
-     *         to contain all existing elements
+     * @param newRowCount the non-negative number of rows in the result
+     * @param newColumnCount the non-negative number of columns in the result
+     * @return a matrix of shape {@code newRowCount x newColumnCount} with independent rows
+     * @throws IllegalArgumentException if either dimension is negative or the requested shape is too small
+     *         to hold all existing elements
      * @see #reshape(int, int)
      * @see #reshapeAndPadToColumnCount(int)
+     * @see #resize(int, int)
      */
     public abstract M reshapeAndPad(int newRowCount, int newColumnCount) throws IllegalArgumentException;
 
     /**
-     * Returns a new matrix with the elements of this matrix rearranged into the specified number of columns.
-     * The number of rows is automatically calculated based on the total element count.
-     * Elements are taken in row-major order from the original matrix and placed into the
-     * new shape. If the total element count is not evenly divisible by the new column count,
-     * the last row will be padded with default values ({@code 0} for numeric types, {@code false} for boolean,
-     * {@code '\0'} for char, {@code null} for objects).
-     * The original matrix is not modified.
-     *
-     * <p>The new row count is {@code Math.ceilDiv(elementCount(), newColumnCount)}.
-     * Every empty input yields zero rows and the requested width.</p>
+     * Returns a matrix with the requested width, filling rows in row-major order.
+     * The result has {@code Math.ceilDiv(elementCount(), newColumnCount)} rows. An empty
+     * input yields zero rows and the requested width. If the final row is incomplete,
+     * the remaining cells receive the element type's default value.
+     * The default is {@code 0} for numeric types, {@code '\0'} for characters,
+     * {@code false} for booleans and {@code null} for references.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1993,6 +1966,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @return a new matrix with the specified number of columns
      * @throws IllegalArgumentException if {@code newColumnCount <= 0} or if the implied row count
      *         {@code ceil(elementCount / newColumnCount)} exceeds {@code Integer.MAX_VALUE}
+     * @see #reshape(int, int)
+     * @see #reshapeAndPad(int, int)
      */
     public M reshapeAndPadToColumnCount(final int newColumnCount) throws IllegalArgumentException {
         if (newColumnCount <= 0) {
@@ -2010,28 +1985,16 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
-     * Returns a new matrix whose dimensions are exactly {@code newRowCount × newColumnCount},
-     * anchored at the top-left corner of this matrix. Newly introduced cells are filled with the
-     * element type's default value ({@code 0} for numeric types, {@code false} for boolean,
-     * {@code '\0'} for char, {@code null} for object matrices).
+     * Returns a matrix of the requested shape, keeping overlapping cells at their original coordinates.
+     * Rows and columns can grow or shrink independently. Excess rows are removed from the bottom
+     * and excess columns from the right. New cells receive the
+     * element type's default value.
+     * The default is {@code 0} for numeric types, {@code '\0'} for characters,
+     * {@code false} for booleans and {@code null} for references.
+     * A primitive {@code 0 x 0} result uses its type's shared empty instance.
+     * Each concrete matrix type also provides a {@code resize} overload that accepts a fill value.
      *
-     * <ul>
-     *   <li><b>If a dimension shrinks</b> — elements beyond the new boundary are discarded
-     *       (excess rows removed from the bottom, excess columns removed from the right).</li>
-     *   <li><b>If a dimension grows</b> — new cells are filled with the type's default value.</li>
-     *   <li><b>Mixed case</b> — each dimension is treated independently, so it is valid
-     *       to grow rows while truncating columns, or vice versa.</li>
-     * </ul>
-     *
-     * <p>The original matrix is never modified. The result has independent cell storage, except that
-     * a primitive {@code 0 x 0} result is canonicalized to its type's shared empty instance. Subclasses
-     * additionally provide a {@code resize} overload that accepts an explicit default value for
-     * the newly introduced cells.</p>
-     *
-     * <p><b>Comparison with {@link #pad(int, int, int, int)}:</b> {@code resize} takes
-     * <em>absolute</em> target dimensions and may truncate existing content, while {@code pad}
-     * takes <em>relative</em> padding amounts per edge and <em>never truncates</em>.
-     * Use {@code pad} when the entire original content must be preserved.</p>
+     * <p>Use {@link #pad(int, int, int, int)} to add a border without discarding any cells.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2042,25 +2005,19 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * matrix.resize(-1, 2);                                   // throws IllegalArgumentException (negative dimension)
      * }</pre>
      *
-     * @param newRowCount the row count of the returned matrix; must be {@code >= 0}
-     * @param newColumnCount the column count of the returned matrix; must be {@code >= 0}
-     * @return a new matrix with the specified dimensions
-     * @throws IllegalArgumentException if {@code newRowCount} or {@code newColumnCount} is negative
+     * @param newRowCount the non-negative number of rows in the result
+     * @param newColumnCount the non-negative number of columns in the result
+     * @return a matrix of shape {@code newRowCount x newColumnCount} with independent rows
+     * @throws IllegalArgumentException if either dimension is negative
      * @see #pad(int, int, int, int)
      * @see #reshape(int, int)
      */
     public abstract M resize(int newRowCount, int newColumnCount) throws IllegalArgumentException;
 
     /**
-     * Returns a new matrix with each element repeated the specified number of times in both dimensions.
-     * Each element is expanded into a block of size {@code rowRepeats × columnRepeats}.
-     * The resulting matrix has dimensions {@code (rowCount * rowRepeats) × (columnCount * columnRepeats)}.
-     * The original matrix is not modified. A primitive {@code 0 x 0} result is canonicalized to its
-     * type's shared empty instance.
-     *
-     * <p>This operation is similar to MATLAB's {@code repelem} function. Each element becomes a block,
-     * effectively creating a "zoomed in" version of the matrix where each original element
-     * occupies multiple positions.</p>
+     * Returns a matrix in which each element expands into a {@code rowRepeats x columnRepeats} block.
+     * Each dimension scales independently, even when the other dimension is zero.
+     * A primitive {@code 0 x 0} result uses its type's shared empty instance.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2077,25 +2034,21 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * matrix.repeatElements(2, 0);                           // throws IllegalArgumentException (columnRepeats < 1)
      * }</pre>
      *
-     * @param rowRepeats number of times to repeat each element in the row direction (must be positive)
-     * @param columnRepeats number of times to repeat each element in the column direction (must be positive)
-     * @return a new matrix with repeated elements, with dimensions
-     *         {@code (rowCount * rowRepeats) × (columnCount * columnRepeats)}
-     * @throws IllegalArgumentException if {@code rowRepeats} or {@code columnRepeats} is not positive,
-     *         or if either resulting dimension would overflow {@code Integer.MAX_VALUE}
+     * @param rowRepeats the positive number of rows in each block
+     * @param columnRepeats the positive number of columns in each block
+     * @return a matrix of shape {@code (rowCount * rowRepeats) x (columnCount * columnRepeats)} with independent rows
+     * @throws IllegalArgumentException if either repeat count is less than one or a resulting dimension exceeds
+     *         {@code Integer.MAX_VALUE}
+     * @see #repeatMatrix(int, int)
      * @see <a href="https://www.mathworks.com/help/matlab/ref/repelem.html">MATLAB repelem function</a>
      */
     public abstract M repeatElements(int rowRepeats, int columnRepeats) throws IllegalArgumentException;
 
     /**
-     * Returns a new matrix formed by repeating this matrix the specified number of times in both dimensions.
-     * The matrix is repeated {@code rowRepeats} times vertically and {@code columnRepeats} times horizontally.
-     * The resulting matrix has dimensions {@code (rowCount * rowRepeats) × (columnCount * columnRepeats)}.
-     * The original matrix is not modified. A primitive {@code 0 x 0} result is canonicalized to its
-     * type's shared empty instance.
-     *
-     * <p>This operation is similar to MATLAB's {@code repmat} function. The entire matrix pattern
-     * is replicated, creating a repeated arrangement.</p>
+     * Returns a matrix formed by tiling this entire matrix {@code rowRepeats} times vertically
+     * and {@code columnRepeats} times horizontally.
+     * Each dimension scales independently, even when the other dimension is zero.
+     * A primitive {@code 0 x 0} result uses its type's shared empty instance.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2112,25 +2065,27 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * matrix.repeatMatrix(2, 0);                            // throws IllegalArgumentException (columnRepeats < 1)
      * }</pre>
      *
-     * @param rowRepeats number of times to repeat the matrix in the row direction (must be positive)
-     * @param columnRepeats number of times to repeat the matrix in the column direction (must be positive)
-     * @return a new matrix with this matrix repeated, with dimensions
-     *         {@code (rowCount * rowRepeats) × (columnCount * columnRepeats)}
-     * @throws IllegalArgumentException if {@code rowRepeats} or {@code columnRepeats} is not positive,
-     *         or if either resulting dimension would overflow {@code Integer.MAX_VALUE}
+     * @param rowRepeats the positive number of times to repeat the matrix vertically
+     * @param columnRepeats the positive number of times to repeat the matrix horizontally
+     * @return a matrix of shape {@code (rowCount * rowRepeats) x (columnCount * columnRepeats)} with independent rows
+     * @throws IllegalArgumentException if either repeat count is less than one or a resulting dimension exceeds
+     *         {@code Integer.MAX_VALUE}
+     * @see #repeatElements(int, int)
      * @see <a href="https://www.mathworks.com/help/matlab/ref/repmat.html">MATLAB repmat function</a>
      */
     public abstract M repeatMatrix(int rowRepeats, int columnRepeats) throws IllegalArgumentException;
 
     /**
-     * Returns a new matrix grown by the specified non-negative pad widths on each side.
-     * New cells contain the type's default value, {@code 0} for numeric types, {@code '\0'} for
-     * characters, {@code false} for booleans, or {@code null} for references. The original matrix
-     * is unchanged. A primitive {@code 0 x 0}
-     * result is canonicalized to its type's shared empty instance.
+     * Returns a copy of this matrix with padding on the four edges.
+     * The original cell at {@code (i, j)} appears at {@code (padTop + i, padLeft + j)}.
+     * All original cells are preserved. New cells receive the
+     * element type's default value.
+     * The default is {@code 0} for numeric types, {@code '\0'} for characters,
+     * {@code false} for booleans and {@code null} for references.
+     * A primitive {@code 0 x 0} result uses its type's shared empty instance.
+     * Each concrete matrix type also provides a {@code pad} overload that accepts a fill value.
      *
-     * <p>The resulting matrix has dimensions
-     * {@code (padTop + rowCount + padBottom) × (padLeft + columnCount + padRight)}.</p>
+     * <p>Use {@link #resize(int, int)} to specify the dimensions of the result directly.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2147,22 +2102,22 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * matrix.pad(-1, 0, 0, 0);                           // throws IllegalArgumentException (negative pad)
      * }</pre>
      *
-     * @param padTop number of rows to add above the matrix (must be {@code >= 0})
-     * @param padBottom number of rows to add below the matrix (must be {@code >= 0})
-     * @param padLeft number of columns to add to the left of the matrix (must be {@code >= 0})
-     * @param padRight number of columns to add to the right of the matrix (must be {@code >= 0})
-     * @return a new matrix grown by the specified pad widths, with new cells filled with the type's default value;
-     *         subclasses additionally provide a {@code pad} overload that accepts an explicit fill value
-     * @throws IllegalArgumentException if any pad value is negative or if a resulting dimension overflows {@code Integer.MAX_VALUE}
+     * @param padTop the non-negative number of rows to add above the matrix
+     * @param padBottom the non-negative number of rows to add below the matrix
+     * @param padLeft the non-negative number of columns to add on the left
+     * @param padRight the non-negative number of columns to add on the right
+     * @return a matrix of shape {@code (padTop + rowCount + padBottom) x (padLeft + columnCount + padRight)}
+     *         with independent rows
+     * @throws IllegalArgumentException if any padding width is negative or a resulting dimension exceeds
+     *         {@code Integer.MAX_VALUE}
      * @see #resize(int, int)
      */
     public abstract M pad(int padTop, int padBottom, int padLeft, int padRight) throws IllegalArgumentException;
 
     /**
-     * Returns a new matrix that is a horizontal flip (mirror across the vertical axis) of this matrix.
-     * Element at position {@code (i, j)} in this matrix appears at position {@code (i, columnCount - 1 - j)}
-     * in the result. This matrix is not modified. A primitive {@code 0 x 0} result is canonicalized to
-     * its type's shared empty instance.
+     * Returns a copy of this matrix with the elements of each row in reverse order.
+     * The element at {@code (i, j)} appears at {@code (i, columnCount - 1 - j)} in the result.
+     * A primitive {@code 0 x 0} result uses its type's shared empty instance.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2178,17 +2133,17 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * empty.flipHorizontally().isEmpty();                     // returns true
      * }</pre>
      *
-     * @return a new matrix with columns reversed within each row
+     * @return a matrix of shape {@code rowCount x columnCount} with independent rows
      * @see #flipHorizontallyInPlace()
      * @see #flipVertically()
+     * @see <a href="https://www.mathworks.com/help/matlab/ref/flip.html#btz149s-1">MATLAB flip function</a>
      */
     public abstract M flipHorizontally();
 
     /**
-     * Returns a new matrix that is a vertical flip (mirror across the horizontal axis) of this matrix.
-     * Element at position {@code (i, j)} in this matrix appears at position {@code (rowCount - 1 - i, j)}
-     * in the result. This matrix is not modified. A primitive {@code 0 x 0} result is canonicalized to
-     * its type's shared empty instance.
+     * Returns a copy of this matrix with the rows in reverse order.
+     * The element at {@code (i, j)} appears at {@code (rowCount - 1 - i, j)} in the result.
+     * A primitive {@code 0 x 0} result uses its type's shared empty instance.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2204,16 +2159,17 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * empty.flipVertically().isEmpty();                       // returns true
      * }</pre>
      *
-     * @return a new matrix with rows reversed
+     * @return a matrix of shape {@code rowCount x columnCount} with independent rows
      * @see #flipVerticallyInPlace()
      * @see #flipHorizontally()
+     * @see <a href="https://www.mathworks.com/help/matlab/ref/flip.html#btz149s-1">MATLAB flip function</a>
      */
     public abstract M flipVertically();
 
     /**
-     * Flips this matrix horizontally in place (mirror across the vertical axis).
-     * Element at position {@code (i, j)} is moved to position {@code (i, columnCount - 1 - j)}.
-     * This method modifies this matrix.
+     * Reverses the elements of each row in place.
+     * The element at {@code (i, j)} moves to {@code (i, columnCount - 1 - j)}.
+     * Existing {@linkplain #rowView(int) row views} reflect the reversed order.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2232,9 +2188,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     public abstract void flipHorizontallyInPlace();
 
     /**
-     * Flips this matrix vertically in place (mirror across the horizontal axis).
-     * Element at position {@code (i, j)} is moved to position {@code (rowCount - 1 - i, j)}.
-     * This method modifies this matrix.
+     * Reverses the rows in place.
+     * The element at {@code (i, j)} moves to {@code (rowCount - 1 - i, j)}.
      *
      * <p>This operation swaps row references in constant extra space, even for zero-length rows.
      * A {@link #rowView(int) row view} or a nonempty inner stream obtained from {@link #rowStreams()}
@@ -2264,10 +2219,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
-     * Vertically stacks this matrix with the specified matrix.
-     * The matrices must have the same number of columns. The result has rows from this matrix
-     * followed by rows from the other matrix. Creates a new matrix; neither input is modified.
-     * A primitive {@code 0 x 0} result is canonicalized to its type's shared empty instance.
+     * Returns a matrix formed by placing {@code other} below this matrix.
+     * The matrices must have the same column count. The result has independent rows.
+     * A primitive {@code 0 x 0} result uses its type's shared empty instance.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2283,10 +2237,10 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * top.stackVertically((IntMatrix) null);                  // throws IllegalArgumentException (null argument)
      * }</pre>
      *
-     * @param other the matrix to stack below this matrix (must not be {@code null})
-     * @return a new matrix with combined rows and the same column count
+     * @param other the matrix to place below this matrix
+     * @return a matrix of shape {@code (rowCount + other.rowCount) x columnCount}
      * @throws IllegalArgumentException if {@code other} is {@code null}, has a different column count,
-     *         or the merged row count would overflow {@code Integer.MAX_VALUE}
+     *         or the combined row count exceeds {@code Integer.MAX_VALUE}
      * @throws SecurityException for an object matrix if a security manager denies reflective access
      *         while inferring a common element type
      * @see #stackHorizontally(AbstractMatrix)
@@ -2294,10 +2248,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     public abstract M stackVertically(M other) throws IllegalArgumentException, SecurityException;
 
     /**
-     * Horizontally stacks this matrix with the specified matrix.
-     * The matrices must have the same number of rows. The result has columns from this matrix
-     * followed by columns from the other matrix. Creates a new matrix; neither input is modified.
-     * A primitive {@code 0 x 0} result is canonicalized to its type's shared empty instance.
+     * Returns a matrix formed by placing {@code other} to the right of this matrix.
+     * The matrices must have the same row count. The result has independent rows.
+     * A primitive {@code 0 x 0} result uses its type's shared empty instance.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2313,10 +2266,10 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * left.stackHorizontally((IntMatrix) null);               // throws IllegalArgumentException (null argument)
      * }</pre>
      *
-     * @param other the matrix to stack to the right of this matrix (must not be {@code null})
-     * @return a new matrix with combined columns and the same row count
+     * @param other the matrix to place to the right of this matrix
+     * @return a matrix of shape {@code rowCount x (columnCount + other.columnCount)}
      * @throws IllegalArgumentException if {@code other} is {@code null}, has a different row count,
-     *         or the merged column count would overflow {@code Integer.MAX_VALUE}
+     *         or the combined column count exceeds {@code Integer.MAX_VALUE}
      * @throws SecurityException for an object matrix if a security manager denies reflective access
      *         while inferring a common element type
      * @see #stackVertically(AbstractMatrix)
@@ -2324,13 +2277,12 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     public abstract M stackHorizontally(M other) throws IllegalArgumentException, SecurityException;
 
     /**
-     * Flattens this matrix into a one-dimensional list.
-     * Elements are taken in row-major order (row by row from left to right).
-     * The returned list has independent storage. For a reference matrix, the list and matrix
-     * still refer to the same element objects.
+     * Returns a list of all elements in row-major order.
+     * The list has independent storage. Replacing an entry in the list leaves the matrix unchanged.
+     * For reference matrices, the list and the matrix share the referenced objects.
      *
-     * <p>For a single pass over the values, {@link #rowMajorStream()} avoids allocating
-     * storage for the entire flattened result.</p>
+     * <p>For a single pass over the elements, {@link #rowMajorStream()} avoids allocating
+     * storage for the entire list.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2346,29 +2298,23 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * empty.flatten().size();                                 // returns 0 (empty matrix yields empty list)
      * }</pre>
      *
-     * @return a new list containing all elements in row-major order with size equal to {@code elementCount}
-     * @throws IllegalStateException if the element count exceeds {@code Integer.MAX_VALUE} and therefore
-     *         cannot be materialized into a flat array
+     * @return a list of {@link #elementCount()} elements in row-major order
+     * @throws IllegalStateException if {@code elementCount()} exceeds {@link Integer#MAX_VALUE}
+     * @see #rowMajorStream()
+     * @see #mutateViaFlatArray(Throwables.Consumer)
      */
     public abstract PL flatten() throws IllegalStateException;
 
     /**
-     * Applies the specified operation to a temporary flattened (row-major order) representation of this matrix.
-     * The operation receives a single one-dimensional array containing all elements in row-major order. If the
-     * operation returns normally, the array is copied back into the matrix in row-major order; if the operation
-     * throws, copy-back is not started.
+     * Passes a temporary array of all elements in row-major order to {@code action}.
+     * If the action returns normally, the matrix copies the values back in the same order.
+     * If the action throws, the matrix skips this step. Changes made directly through other
+     * references to the matrix remain in effect.
+     * For reference matrices, the temporary array shares the referenced objects, so changes to
+     * those objects remain visible even if the action throws.
      *
-     * <p>This is useful for operations that are easier to perform on a flat array representation,
-     * such as sorting all elements, applying statistical transformations, or batch updates.</p>
-     *
-     * <p><b>&#9888;&#65039; Unsafe API boundary:</b> the supplied action receives a mutable temporary array whose
-     * contents can replace matrix state. Copy-back proceeds in row-major order and is skipped entirely if the
-     * action throws. Direct changes made by the action through other references to the matrix are not
-     * rolled back. For object matrices, the temporary array shares element references, so mutations
-     * to those objects are also visible even if the action throws.</p>
-     *
-     * <p>A zero-row matrix does not invoke {@code action}. A matrix with one or more rows but zero columns invokes
-     * {@code action} once with a zero-length array.</p>
+     * <p>A matrix with no rows skips the action. A matrix with at least one row and no columns
+     * calls the action once with a zero-length array.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2389,34 +2335,30 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * matrix.mutateViaFlatArray(flat -> { throw new java.io.IOException(); });   // throws IOException
      * }</pre>
      *
-     * @param <E> the type of exception that the operation might throw
-     * @param action the operation to apply to the one-dimensional flattened array (for example {@code int[]} for {@code IntMatrix})
+     * @param <E> the type of exception the action may throw
+     * @param action the action to perform on the temporary array
      * @throws IllegalArgumentException if {@code action} is {@code null}
-     * @throws IllegalStateException if {@code elementCount()} exceeds {@code Integer.MAX_VALUE} and therefore
-     *         cannot be represented by one Java array
-     * @throws E if {@code action.accept} throws while operating on the flattened array
-     * @throws ArrayStoreException for an object matrix if {@code action} stores an incompatible value into the
-     *         flattened array or if a modified value cannot be copied back into its backing row's runtime
-     *         component type (in which case rows and cells earlier in row-major order remain updated)
+     * @throws IllegalStateException if {@code elementCount()} exceeds {@link Integer#MAX_VALUE}
+     * @throws E if {@code action} throws while processing the array
+     * @throws ArrayStoreException for a reference matrix if a value is incompatible with the temporary array or
+     *         its destination row. If copying back fails, cells already written remain updated.
+     * @see #flatten()
      */
     public abstract <E extends Exception> void mutateViaFlatArray(Throwables.Consumer<? super A, E> action)
             throws IllegalArgumentException, IllegalStateException, E, ArrayStoreException;
 
     /**
-     * Performs the specified action for each element position in the matrix.
-     * The action receives the row and column indices for each element.
-     * Elements are processed in row-major order (row by row from left to right) when executed sequentially.
-     * The current thread's parallel policy, matrix size, and runtime support determine whether the operation is
-     * parallelized (the default policy is sequential), in which case the order in which
-     * positions are visited is unspecified and the supplied action must be thread-safe. Every position is
-     * visited exactly once on successful completion. Distinct coordinates have independent cell storage,
-     * but actions that write to shared cells or shared mutable objects must coordinate those writes.
-     * If {@code action} throws, sequential execution stops immediately and leaves effects from earlier
-     * positions intact; in parallel execution, other concurrent tasks may already have visited or still
-     * visit disjoint positions, and no completed side effects are rolled back.
+     * Calls {@code action} with the row and column indexes
+     * for each cell in this matrix.
      *
-     * <p>This method is useful when you need to access matrix positions without caring about
-     * the actual element values, or when the element access logic is handled inside the action.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code action} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
+     *
+     * <p>Distinct coordinates have independent storage. Parallel actions that modify the same
+     * cell or a shared object must coordinate those writes. If a call fails, the effects of earlier
+     * calls are preserved.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2438,29 +2380,28 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * matrix.forEachIndices((Throwables.IntBiConsumer<RuntimeException>) null);   // throws IllegalArgumentException (null action)
      * }</pre>
      *
-     * @param <E> the type of exception that the action might throw
-     * @param action the action to perform for each position, receives (rowIndex, columnIndex)
+     * @param <E> the type of exception the action may throw
+     * @param action the action to perform for each cell
      * @throws IllegalArgumentException if {@code action} is {@code null}
-     * @throws E if {@code action.accept} throws for a visited matrix position
+     * @throws E if {@code action} throws while processing a cell
+     * @see #forEachIndices(int, int, int, int, Throwables.IntBiConsumer)
      */
     public <E extends Exception> void forEachIndices(final Throwables.IntBiConsumer<E> action) throws IllegalArgumentException, E {
         forEachIndices(0, rowCount, 0, columnCount, action);
     }
 
     /**
-     * Performs the specified action for each element position in the specified rectangular region of the matrix.
-     * The action receives the row and column indices for each element in the region.
-     * Elements are processed in row-major order within the specified region when executed sequentially.
-     * The current thread's parallel policy, region size, and runtime support determine whether the operation is
-     * parallelized (the default policy is sequential), in which case the order in which
-     * positions are visited is unspecified and the supplied action must be thread-safe. Every position is
-     * visited exactly once on successful completion. Distinct coordinates have independent cell storage,
-     * but actions that write to shared cells or shared mutable objects must coordinate those writes.
-     * If {@code action} throws, sequential execution stops immediately and leaves effects from earlier
-     * positions intact; in parallel execution, other concurrent tasks may already have visited or still
-     * visit disjoint positions, and no completed side effects are rolled back.
+     * Calls {@code action} with the row and column indexes
+     * for each cell in the specified rectangular region.
      *
-     * <p>This allows selective processing of matrix subregions without creating a copy.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code action} must be thread-safe.
+     * On normal completion, each selected cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
+     *
+     * <p>Distinct coordinates have independent storage. Parallel actions that modify the same
+     * cell or a shared object must coordinate those writes. If a call fails, the effects of earlier
+     * calls are preserved.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2482,17 +2423,18 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * matrix.forEachIndices(0, 4, 0, 5, (i, j) -> {});        // throws IndexOutOfBoundsException (toRowIndex > rowCount)
      * }</pre>
      *
-     * @param <E> the type of exception that the action might throw
+     * @param <E> the type of exception the action may throw
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @param action the action to perform for each position, receives (rowIndex, columnIndex)
+     * @param action the action to perform for each selected cell
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
      *         {@code fromRowIndex > toRowIndex}, {@code fromColumnIndex < 0},
      *         {@code toColumnIndex > columnCount}, or {@code fromColumnIndex > toColumnIndex}
      * @throws IllegalArgumentException if {@code action} is {@code null}
-     * @throws E if {@code action.accept} throws for a visited position in the requested region
+     * @throws E if {@code action} throws while processing a cell
+     * @see #forEachIndices(Throwables.IntBiConsumer)
      */
     public <E extends Exception> void forEachIndices(final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex,
             final Throwables.IntBiConsumer<E> action) throws IndexOutOfBoundsException, IllegalArgumentException, E {
@@ -2516,20 +2458,17 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
-     * Performs the specified action for each element position in the matrix, providing the matrix itself as a parameter.
-     * The action receives the row index, column index, and the matrix instance.
-     * Elements are processed in row-major order (row by row from left to right) when executed sequentially.
-     * The current thread's parallel policy, matrix size, and runtime support determine whether the operation is
-     * parallelized (the default policy is sequential), in which case the order in which
-     * positions are visited is unspecified and the supplied action must be thread-safe. Every position is
-     * visited exactly once on successful completion. Distinct coordinates have independent cell storage,
-     * but actions that write to shared cells or shared mutable objects must coordinate those writes.
-     * If {@code action} throws, sequential execution stops immediately and leaves effects from earlier
-     * positions intact; in parallel execution, other concurrent tasks may already have visited or still
-     * visit disjoint positions, and no completed side effects are rolled back.
+     * Calls {@code action} with the row index, column index and this matrix
+     * for each cell in this matrix.
      *
-     * <p>This variant is useful when the action needs access to matrix elements or methods,
-     * allowing you to read/write values or use matrix operations within the action.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code action} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
+     *
+     * <p>Distinct coordinates have independent storage. Parallel actions that modify the same
+     * cell or a shared object must coordinate those writes. If a call fails, the effects of earlier
+     * calls are preserved.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2549,30 +2488,28 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * matrix.forEachIndices((Throwables.BiIntObjConsumer<IntMatrix, RuntimeException>) null);   // throws IllegalArgumentException (null action)
      * }</pre>
      *
-     * @param <E> the type of exception that the action might throw
-     * @param action the action to perform, receiving (rowIndex, columnIndex, matrix)
+     * @param <E> the type of exception the action may throw
+     * @param action the action to perform for each cell
      * @throws IllegalArgumentException if {@code action} is {@code null}
-     * @throws E if {@code action.accept} throws for a visited matrix position
+     * @throws E if {@code action} throws while processing a cell
+     * @see #forEachIndices(int, int, int, int, Throwables.BiIntObjConsumer)
      */
     public <E extends Exception> void forEachIndices(final Throwables.BiIntObjConsumer<? super M, E> action) throws IllegalArgumentException, E {
         forEachIndices(0, rowCount, 0, columnCount, action);
     }
 
     /**
-     * Performs the specified action for each element position in the specified rectangular region, providing the matrix itself.
-     * The action receives the row index, column index, and the matrix instance for each position in the region.
-     * Elements are processed in row-major order within the specified region when executed sequentially.
-     * The current thread's parallel policy, region size, and runtime support determine whether the operation is
-     * parallelized (the default policy is sequential), in which case the order in which
-     * positions are visited is unspecified and the supplied action must be thread-safe. Every position is
-     * visited exactly once on successful completion. Distinct coordinates have independent cell storage,
-     * but actions that write to shared cells or shared mutable objects must coordinate those writes.
-     * If {@code action} throws, sequential execution stops immediately and leaves effects from earlier
-     * positions intact; in parallel execution, other concurrent tasks may already have visited or still
-     * visit disjoint positions, and no completed side effects are rolled back.
+     * Calls {@code action} with the row index, column index and this matrix
+     * for each cell in the specified rectangular region.
      *
-     * <p>This combines region-based iteration with matrix access, allowing you to process
-     * a subregion while having access to the entire matrix.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code action} must be thread-safe.
+     * On normal completion, each selected cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
+     *
+     * <p>Distinct coordinates have independent storage. Parallel actions that modify the same
+     * cell or a shared object must coordinate those writes. If a call fails, the effects of earlier
+     * calls are preserved.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2593,17 +2530,18 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * matrix.forEachIndices(0, 3, 0, 6, (i, j, m) -> {});     // throws IndexOutOfBoundsException (toColumnIndex > columnCount)
      * }</pre>
      *
-     * @param <E> the type of exception that the action might throw
+     * @param <E> the type of exception the action may throw
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @param action the action to perform, receiving (rowIndex, columnIndex, matrix)
+     * @param action the action to perform for each selected cell
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
      *         {@code fromRowIndex > toRowIndex}, {@code fromColumnIndex < 0},
      *         {@code toColumnIndex > columnCount}, or {@code fromColumnIndex > toColumnIndex}
      * @throws IllegalArgumentException if {@code action} is {@code null}
-     * @throws E if {@code action.accept} throws for a visited position in the requested region
+     * @throws E if {@code action} throws while processing a cell
+     * @see #forEachIndices(Throwables.BiIntObjConsumer)
      */
     @SuppressWarnings("unchecked")
     public <E extends Exception> void forEachIndices(final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex,
@@ -2657,8 +2595,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @param rowIndex the row index (0-based)
      * @param columnIndex the column index (0-based)
      * @return a stream of adjacent points in the four cardinal directions (0 to 4 points depending on position)
-     * @throws IndexOutOfBoundsException if {@code rowIndex < 0 || rowIndex >= rowCount()}, or
-     *         {@code columnIndex < 0 || columnIndex >= columnCount()}
+     * @throws IndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
      */
     public Stream<Point> adjacent4Points(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowColumnIndex(rowIndex, columnIndex);
@@ -2713,8 +2651,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @param rowIndex the row index (0-based)
      * @param columnIndex the column index (0-based)
      * @return a stream of adjacent points in all 8 directions (0 to 8 points depending on position)
-     * @throws IndexOutOfBoundsException if {@code rowIndex < 0 || rowIndex >= rowCount()}, or
-     *         {@code columnIndex < 0 || columnIndex >= columnCount()}
+     * @throws IndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
      */
     public Stream<Point> adjacent8Points(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowColumnIndex(rowIndex, columnIndex);
@@ -2767,12 +2705,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
-     * Returns a stream of points along the main diagonal (upper-left to lower-right).
-     * The main diagonal consists of elements where row index equals column index and therefore
-     * contains {@code min(rowCount, columnCount)} positions for a rectangular matrix.
-     *
-     * <p>The main diagonal follows {@code (i, i)} until either matrix boundary is reached.
-     * It ends at the lower-right corner only when the matrix is square.</p>
+     * Returns a stream of positions on the main diagonal in top-to-bottom order.
+     * The diagonal starts at the upper-left corner and follows {@code (i, i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2787,7 +2722,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * rectangular.mainDiagonalPoints().toList();             // returns [(0,0), (1,1)]
      * }</pre>
      *
-     * @return a stream of {@link Point} objects representing the main diagonal positions
+     * @return a stream of {@code min(rowCount, columnCount)} points, empty if either dimension is zero
+     * @see #mainDiagonalStream()
+     * @see #mainDiagonalCopy()
      */
     @SuppressWarnings("resource")
     public Stream<Point> mainDiagonalPoints() {
@@ -2795,12 +2732,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
-     * Returns a stream of points along the anti-diagonal (upper-right to lower-left).
-     * The anti-diagonal starts at the upper-right corner and contains
-     * {@code min(rowCount, columnCount)} positions.
-     *
-     * <p>The anti-diagonal follows {@code (i, columnCount - 1 - i)} until either matrix boundary
-     * is reached. It ends at the lower-left corner only when the matrix is square.</p>
+     * Returns a stream of positions on the anti-diagonal in top-to-bottom order.
+     * The diagonal starts at the upper-right corner and follows {@code (i, columnCount - 1 - i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2815,7 +2749,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * rectangular.antiDiagonalPoints().toList();             // returns [(0,2), (1,1)]
      * }</pre>
      *
-     * @return a stream of {@link Point} objects representing the anti-diagonal positions
+     * @return a stream of {@code min(rowCount, columnCount)} points, empty if either dimension is zero
+     * @see #antiDiagonalStream()
+     * @see #antiDiagonalCopy()
      */
     @SuppressWarnings("resource")
     public Stream<Point> antiDiagonalPoints() {
@@ -2833,11 +2769,10 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
-     * Returns a copy of the main diagonal elements (upper-left to lower-right) as the matrix's
-     * underlying array type. For a rectangular matrix the diagonal contains
-     * {@code min(rowCount, columnCount)} elements.
-     *
-     * <p>The returned array is a copy; modifications to it do not affect the matrix.</p>
+     * Returns a copy of the main diagonal in top-to-bottom order.
+     * The diagonal starts at the upper-left corner and follows {@code (i, i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
+     * For reference matrices, the array shares the referenced objects.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2853,15 +2788,17 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * rectangular.mainDiagonalCopy();                          // returns [1, 5]
      * }</pre>
      *
-     * @return a new array containing {@code min(rowCount, columnCount)} main-diagonal values
+     * @return a new array of length {@code min(rowCount, columnCount)}, empty if either dimension is zero
+     * @see #mainDiagonalStream()
+     * @see #mainDiagonalPoints()
      */
     public abstract A mainDiagonalCopy();
 
     /**
-     * Sets the elements on the main diagonal (upper-left to lower-right).
-     * The supplied array must contain exactly {@code min(rowCount, columnCount)} elements.
-     * A {@link #rowView(int)} of that length is a valid input. Each entry supplies the
-     * value at {@code (i, i)}.
+     * Copies {@code mainDiagonal} onto the main diagonal from top to bottom.
+     * Entry {@code i} supplies the value at {@code (i, i)}.
+     * If the input is a {@link #rowView(int)} of this matrix, the operation uses the
+     * original values of that row.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2877,21 +2814,20 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * rectangular.setMainDiagonal(new int[] {7, 8});         // valid; updates (0,0) and (1,1)
      * }</pre>
      *
-     * @param mainDiagonal the new values for the main diagonal; must be non-{@code null} and have length
-     *        {@code min(rowCount, columnCount)}
-     * @throws IllegalArgumentException if {@code mainDiagonal} is {@code null} or its length is not
-     *         {@code min(rowCount(), columnCount())}
-     * @throws ArrayStoreException for an object matrix if a supplied value is incompatible with
-     *         its destination row's runtime component type
+     * @param mainDiagonal the values to copy, in an array of length {@code min(rowCount, columnCount)}
+     * @throws IllegalArgumentException if {@code mainDiagonal} is {@code null} or its length differs from
+     *         {@code min(rowCount, columnCount)}
+     * @throws ArrayStoreException for a reference matrix if a value is incompatible with the destination row's
+     *         runtime component type. Earlier writes remain in effect.
+     * @see #mainDiagonalCopy()
      */
     public abstract void setMainDiagonal(A mainDiagonal) throws IllegalArgumentException, ArrayStoreException;
 
     /**
-     * Returns a copy of the anti-diagonal elements (upper-right to lower-left) as the matrix's
-     * underlying array type. For a rectangular matrix the diagonal contains
-     * {@code min(rowCount, columnCount)} elements and starts at {@code (0, columnCount - 1)}.
-     *
-     * <p>The returned array is a copy; modifications to it do not affect the matrix.</p>
+     * Returns a copy of the anti-diagonal in top-to-bottom order.
+     * The diagonal starts at the upper-right corner and follows {@code (i, columnCount - 1 - i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
+     * For reference matrices, the array shares the referenced objects.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2907,16 +2843,17 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * rectangular.antiDiagonalCopy();                          // returns [3, 5]
      * }</pre>
      *
-     * @return a new array containing {@code min(rowCount, columnCount)} anti-diagonal values
+     * @return a new array of length {@code min(rowCount, columnCount)}, empty if either dimension is zero
+     * @see #antiDiagonalStream()
+     * @see #antiDiagonalPoints()
      */
     public abstract A antiDiagonalCopy();
 
     /**
-     * Sets the elements on the anti-diagonal (upper-right to lower-left).
-     * The supplied array must contain exactly {@code min(rowCount, columnCount)} elements.
+     * Copies {@code antiDiagonal} onto the anti-diagonal from top to bottom.
      * Entry {@code i} supplies the value at {@code (i, columnCount - 1 - i)}.
      * If the input is a {@link #rowView(int)} of this matrix, the operation uses the
-     * original values even when a write changes an entry that will be read later.
+     * original values of that row.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2937,20 +2874,18 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * shared.get(1, 0);                                        // returns 2 (the original top-right value)
      * }</pre>
      *
-     * @param antiDiagonal the new values for the anti-diagonal; must be non-{@code null} and have length
-     *        {@code min(rowCount, columnCount)}
-     * @throws IllegalArgumentException if {@code antiDiagonal} is {@code null} or its length is not
-     *         {@code min(rowCount(), columnCount())}
-     * @throws ArrayStoreException for an object matrix if a supplied value is incompatible with
-     *         its destination row's runtime component type
+     * @param antiDiagonal the values to copy, in an array of length {@code min(rowCount, columnCount)}
+     * @throws IllegalArgumentException if {@code antiDiagonal} is {@code null} or its length differs from
+     *         {@code min(rowCount, columnCount)}
+     * @throws ArrayStoreException for a reference matrix if a value is incompatible with the destination row's
+     *         runtime component type. Earlier writes remain in effect.
+     * @see #antiDiagonalCopy()
      */
     public abstract void setAntiDiagonal(A antiDiagonal) throws IllegalArgumentException, ArrayStoreException;
 
     /**
-     * Returns a stream of all points in the matrix in row-major order.
-     * Points are generated row by row from left to right, top to bottom.
-     *
-     * <p>This is equivalent to calling {@code rowMajorPoints(0, rowCount)}.</p>
+     * Returns a stream of all positions in row-major order.
+     * The stream visits rows from top to bottom and reads each row from left to right.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2965,16 +2900,17 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * empty.rowMajorPoints().count();                       // returns 0
      * }</pre>
      *
-     * @return a stream of all {@link Point} objects in row-major order
+     * @return a stream of the positions, empty if the matrix is empty
+     * @see #rowMajorStream()
+     * @see #rowPoints()
      */
     public Stream<Point> rowMajorPoints() {
         return rowMajorPoints(0, rowCount);
     }
 
     /**
-     * Returns a stream of points for a range of rows in row-major order.
-     * Points are generated row by row from left to right for the specified row range.
-     * A matrix with no columns produces an empty stream without traversing its rows.
+     * Returns a stream of positions from the rows in {@code [fromRowIndex, toRowIndex)} in row-major order.
+     * The stream visits rows from top to bottom and reads each row from left to right.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2992,8 +2928,11 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      *
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
-     * @return a stream of {@link Point} objects in the specified row range, in row-major order
-     * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount}, or {@code fromRowIndex > toRowIndex}
+     * @return a stream of the selected positions, empty if the range or the matrix is empty
+     * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
+     *         or {@code fromRowIndex > toRowIndex}
+     * @see #rowMajorStream(int, int)
+     * @see #rowPoints(int, int)
      */
     @SuppressWarnings("resource")
     public Stream<Point> rowMajorPoints(final int fromRowIndex, final int toRowIndex) throws IndexOutOfBoundsException {
@@ -3020,10 +2959,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
-     * Returns a stream of all points in the matrix in column-major order.
-     * Points are generated column by column from top to bottom, left to right.
-     *
-     * <p>This is equivalent to calling {@code columnMajorPoints(0, columnCount)}.</p>
+     * Returns a stream of all positions in column-major order.
+     * The stream visits columns from left to right and reads each column from top to bottom.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3038,16 +2975,17 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * empty.columnMajorPoints().count();                         // returns 0
      * }</pre>
      *
-     * @return a stream of all {@link Point} objects in column-major order
+     * @return a stream of the positions, empty if the matrix is empty
+     * @see #columnMajorStream()
+     * @see #columnPoints()
      */
     public Stream<Point> columnMajorPoints() {
         return columnMajorPoints(0, columnCount);
     }
 
     /**
-     * Returns a stream of points for a range of columns in column-major order.
-     * Points are generated column by column from top to bottom for the specified column range.
-     * A matrix with no rows produces an empty stream without traversing its columns.
+     * Returns a stream of positions from the columns in {@code [fromColumnIndex, toColumnIndex)} in column-major order.
+     * The stream visits columns from left to right and reads each column from top to bottom.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3065,8 +3003,11 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      *
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @return a stream of {@link Point} objects in the specified column range, in column-major order
-     * @throws IndexOutOfBoundsException if {@code fromColumnIndex < 0}, {@code toColumnIndex > columnCount}, or {@code fromColumnIndex > toColumnIndex}
+     * @return a stream of the selected positions, empty if the range or the matrix is empty
+     * @throws IndexOutOfBoundsException if {@code fromColumnIndex < 0}, {@code toColumnIndex > columnCount},
+     *         or {@code fromColumnIndex > toColumnIndex}
+     * @see #columnMajorStream(int, int)
+     * @see #columnPoints(int, int)
      */
     @SuppressWarnings("resource")
     public Stream<Point> columnMajorPoints(final int fromColumnIndex, final int toColumnIndex) throws IndexOutOfBoundsException {
@@ -3217,11 +3158,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
-     * Returns a stream of streams where each inner stream represents a row of points.
-     * This allows for row-by-row processing of matrix positions.
-     *
-     * <p>This is equivalent to calling {@code rowPoints(0, rowCount)}. For a matrix with zero columns
-     * ({@code N x 0}), the outer stream still yields one empty inner stream per row.</p>
+     * Returns one stream of positions per row, from top to bottom.
+     * Each inner stream reads its row from left to right.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3237,18 +3175,17 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * empty.rowPoints().count();                              // returns 0
      * }</pre>
      *
-     * @return a stream of streams, where each inner stream contains {@link Point} objects for one row
+     * @return one stream of points per row, with empty inner streams when there are no columns
+     * @see #rowMajorPoints()
+     * @see #rowStreams()
      */
     public Stream<Stream<Point>> rowPoints() {
         return rowPoints(0, rowCount);
     }
 
     /**
-     * Returns a stream of streams for a range of rows, where each inner stream represents a row of points.
-     * This allows for selective row-by-row processing of matrix positions.
-     *
-     * <p>For a matrix with zero columns ({@code N x 0}), the outer stream still yields one empty inner
-     * stream per row in {@code [fromRowIndex, toRowIndex)}.</p>
+     * Returns one stream of positions per row in {@code [fromRowIndex, toRowIndex)}, from top to bottom.
+     * Each inner stream reads its row from left to right.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3266,8 +3203,11 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      *
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
-     * @return a stream of streams, where each inner stream contains {@link Point} objects for one row
-     * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount}, or {@code fromRowIndex > toRowIndex}
+     * @return one stream of points per selected row, with empty inner streams when there are no columns
+     * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
+     *         or {@code fromRowIndex > toRowIndex}
+     * @see #rowMajorPoints(int, int)
+     * @see #rowStreams(int, int)
      */
     @SuppressWarnings("resource")
     public Stream<Stream<Point>> rowPoints(final int fromRowIndex, final int toRowIndex) throws IndexOutOfBoundsException {
@@ -3294,11 +3234,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
-     * Returns a stream of streams where each inner stream represents a column of points.
-     * This allows for column-by-column processing of matrix positions.
-     *
-     * <p>This is equivalent to calling {@code columnPoints(0, columnCount)}. For a matrix with zero rows
-     * ({@code 0 x N}), the outer stream still yields one empty inner stream per column.</p>
+     * Returns one stream of positions per column, from left to right.
+     * Each inner stream reads its column from top to bottom.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3314,18 +3251,17 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * empty.columnPoints().count();                           // returns 0
      * }</pre>
      *
-     * @return a stream of streams, where each inner stream contains {@link Point} objects for one column
+     * @return one stream of points per column, with empty inner streams when there are no rows
+     * @see #columnMajorPoints()
+     * @see #columnStreams()
      */
     public Stream<Stream<Point>> columnPoints() {
         return columnPoints(0, columnCount);
     }
 
     /**
-     * Returns a stream of streams for a range of columns, where each inner stream represents a column of points.
-     * This allows for selective column-by-column processing of matrix positions.
-     *
-     * <p>For a matrix with zero rows ({@code 0 x N}), the outer stream still yields one empty inner
-     * stream per column in {@code [fromColumnIndex, toColumnIndex)}.</p>
+     * Returns one stream of positions per column in {@code [fromColumnIndex, toColumnIndex)}, from left to right.
+     * Each inner stream reads its column from top to bottom.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3343,8 +3279,11 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      *
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @return a stream of streams, where each inner stream contains {@link Point} objects for one column
-     * @throws IndexOutOfBoundsException if {@code fromColumnIndex < 0}, {@code toColumnIndex > columnCount}, or {@code fromColumnIndex > toColumnIndex}
+     * @return one stream of points per selected column, with empty inner streams when there are no rows
+     * @throws IndexOutOfBoundsException if {@code fromColumnIndex < 0}, {@code toColumnIndex > columnCount},
+     *         or {@code fromColumnIndex > toColumnIndex}
+     * @see #columnMajorPoints(int, int)
+     * @see #columnStreams(int, int)
      */
     @SuppressWarnings("resource")
     public Stream<Stream<Point>> columnPoints(final int fromColumnIndex, final int toColumnIndex) throws IndexOutOfBoundsException {
@@ -3371,13 +3310,11 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
-     * Returns the {@code min(rowCount, columnCount)} elements along the main diagonal
-     * (upper-left toward lower-right).
-     *
-     * <p>The main diagonal follows {@code (i, i)} until either matrix boundary is reached.
-     * It ends at the lower-right corner only when the matrix is square. The returned stream reads
-     * lazily from this matrix's live backing storage, so mutations made before an element is consumed
-     * are visible to the stream.</p>
+     * Returns a stream of the main diagonal elements in top-to-bottom order.
+     * The diagonal starts at the upper-left corner and follows {@code (i, i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3392,18 +3329,18 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * rectangular.mainDiagonalStream().toArray();            // returns [1, 5]
      * }</pre>
      *
-     * @return a stream of the main-diagonal elements
+     * @return a stream of {@code min(rowCount, columnCount)} elements, empty if either dimension is zero
+     * @see #mainDiagonalCopy()
+     * @see #mainDiagonalPoints()
      */
     public abstract ES mainDiagonalStream();
 
     /**
-     * Returns the {@code min(rowCount, columnCount)} elements along the anti-diagonal
-     * (upper-right toward lower-left).
-     *
-     * <p>The anti-diagonal follows {@code (i, columnCount - 1 - i)} until either matrix boundary
-     * is reached. It ends at the lower-left corner only when the matrix is square. The returned stream
-     * reads lazily from this matrix's live backing storage, so mutations made before an element is
-     * consumed are visible to the stream.</p>
+     * Returns a stream of the anti-diagonal elements in top-to-bottom order.
+     * The diagonal starts at the upper-right corner and follows {@code (i, columnCount - 1 - i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3418,17 +3355,17 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * rectangular.antiDiagonalStream().toArray();            // returns [3, 5]
      * }</pre>
      *
-     * @return a stream of anti-diagonal elements
+     * @return a stream of {@code min(rowCount, columnCount)} elements, empty if either dimension is zero
+     * @see #antiDiagonalCopy()
+     * @see #antiDiagonalPoints()
      */
     public abstract ES antiDiagonalStream();
 
     /**
      * Returns a stream of all elements in row-major order.
-     * Elements are streamed row by row from left to right, top to bottom.
-     *
-     * <p>This is equivalent to calling {@code rowMajorStream(0, rowCount)}. The returned stream reads
-     * lazily from this matrix's live backing storage, so mutations made before an element is consumed
-     * are visible to the stream.</p>
+     * The stream visits rows from top to bottom and reads each row from left to right.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3443,16 +3380,18 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * empty.rowMajorStream().count();                       // returns 0
      * }</pre>
      *
-     * @return a stream of all elements in row-major order
+     * @return a stream of the elements, empty if the matrix is empty
+     * @see #rowMajorStream(int, int)
+     * @see #rowStreams()
+     * @see #rowMajorPoints()
      */
     public abstract ES rowMajorStream();
 
     /**
-     * Returns a stream of elements from a range of rows in row-major order.
-     * Elements are streamed row by row from left to right for the specified row range.
-     *
-     * <p>The returned stream reads lazily from this matrix's live backing storage, so mutations made
-     * before an element is consumed are visible to the stream.</p>
+     * Returns a stream of elements from the rows in {@code [fromRowIndex, toRowIndex)} in row-major order.
+     * The stream visits rows from top to bottom and reads each row from left to right.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3468,18 +3407,20 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      *
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
-     * @return a stream of elements in the specified row range
-     * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount}, or {@code fromRowIndex > toRowIndex}
+     * @return a stream of the selected elements, empty if the range or the matrix is empty
+     * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
+     *         or {@code fromRowIndex > toRowIndex}
+     * @see #rowMajorStream()
+     * @see #rowStreams(int, int)
+     * @see #rowMajorPoints(int, int)
      */
     public abstract ES rowMajorStream(int fromRowIndex, int toRowIndex) throws IndexOutOfBoundsException;
 
     /**
      * Returns a stream of all elements in column-major order.
-     * Elements are streamed column by column from top to bottom, left to right.
-     *
-     * <p>This is equivalent to calling {@code columnMajorStream(0, columnCount)}. The returned stream
-     * reads lazily from this matrix's live backing storage, so mutations made before an element is
-     * consumed are visible to the stream.</p>
+     * The stream visits columns from left to right and reads each column from top to bottom.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3494,16 +3435,18 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * empty.columnMajorStream().count();                         // returns 0
      * }</pre>
      *
-     * @return a stream of all elements in column-major order
+     * @return a stream of the elements, empty if the matrix is empty
+     * @see #columnMajorStream(int, int)
+     * @see #columnStreams()
+     * @see #columnMajorPoints()
      */
     public abstract ES columnMajorStream();
 
     /**
-     * Returns a stream of elements from a range of columns in column-major order.
-     * Elements are streamed column by column from top to bottom for the specified column range.
-     *
-     * <p>The returned stream reads lazily from this matrix's live backing storage, so mutations made
-     * before an element is consumed are visible to the stream.</p>
+     * Returns a stream of elements from the columns in {@code [fromColumnIndex, toColumnIndex)} in column-major order.
+     * The stream visits columns from left to right and reads each column from top to bottom.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3519,25 +3462,25 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      *
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @return a stream of elements in the specified column range
-     * @throws IndexOutOfBoundsException if {@code fromColumnIndex < 0}, {@code toColumnIndex > columnCount}, or {@code fromColumnIndex > toColumnIndex}
+     * @return a stream of the selected elements, empty if the range or the matrix is empty
+     * @throws IndexOutOfBoundsException if {@code fromColumnIndex < 0}, {@code toColumnIndex > columnCount},
+     *         or {@code fromColumnIndex > toColumnIndex}
+     * @see #columnMajorStream()
+     * @see #columnStreams(int, int)
+     * @see #columnMajorPoints(int, int)
      */
     public abstract ES columnMajorStream(int fromColumnIndex, int toColumnIndex) throws IndexOutOfBoundsException;
 
     /**
-     * Returns a stream of row streams.
-     * Each element in the outer stream is a stream representing one row of the matrix.
-     * This allows for per-row processing using stream operations.
+     * Returns one stream per row, from top to bottom.
+     * Each inner stream reads its row from left to right.
      *
-     * <p>This is equivalent to calling {@code rowStreams(0, rowCount)}. The outer stream selects
-     * each row when it produces the inner stream. Like {@link #rowView(int)}, a nonempty inner
-     * stream follows the same row array even if {@link #flipVerticallyInPlace()} moves it.</p>
+     * <p>Each inner stream stays attached to the row array selected when the outer stream
+     * produces it, even after {@link #flipVerticallyInPlace()}. Changes to unread cells
+     * in that array remain visible.</p>
      *
-     * <p>This yields one stream per row. To instead stream the elements of a single row as one
-     * flat stream, use {@link #rowMajorStream(int, int) rowMajorStream(rowIndex, rowIndex + 1)}.
-     * Each non-empty inner stream reads lazily from this matrix's live backing storage, so mutations
-     * made before an element is consumed are visible to the stream. For a matrix with zero columns
-     * ({@code N x 0}), the outer stream still yields one empty inner stream per row.</p>
+     * <p>For a single row as a flat stream, use
+     * {@link #rowMajorStream(int, int) rowMajorStream(rowIndex, rowIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3553,20 +3496,23 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * empty.rowStreams().count();                             // returns 0
      * }</pre>
      *
-     * @return a stream of row streams
+     * @return one stream per row, with empty inner streams when there are no columns
      * @see #rowMajorStream(int, int)
+     * @see #rowStreams(int, int)
+     * @see #rowPoints()
      */
     public abstract RS rowStreams();
 
     /**
-     * Returns a stream of row streams for a range of rows.
-     * Each element in the outer stream is a stream representing one row of the matrix
-     * within the specified range.
+     * Returns one stream per row in {@code [fromRowIndex, toRowIndex)}, from top to bottom.
+     * Each inner stream reads its row from left to right.
      *
-     * <p>Each non-empty inner stream reads lazily from this matrix's live backing storage, so mutations
-     * made before an element is consumed are visible to the stream. For a matrix with zero columns
-     * ({@code N x 0}), the outer stream still yields one empty inner stream per row in
-     * {@code [fromRowIndex, toRowIndex)}.</p>
+     * <p>Each inner stream stays attached to the row array selected when the outer stream
+     * produces it, even after {@link #flipVerticallyInPlace()}. Changes to unread cells
+     * in that array remain visible.</p>
+     *
+     * <p>For a single row as a flat stream, use
+     * {@link #rowMajorStream(int, int) rowMajorStream(rowIndex, rowIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3584,25 +3530,24 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      *
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
-     * @return a stream of row streams for the specified range
-     * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount}, or {@code fromRowIndex > toRowIndex}
+     * @return one stream per selected row, with empty inner streams when there are no columns
+     * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
+     *         or {@code fromRowIndex > toRowIndex}
+     * @see #rowMajorStream(int, int)
+     * @see #rowStreams()
+     * @see #rowPoints(int, int)
      */
     public abstract RS rowStreams(int fromRowIndex, int toRowIndex) throws IndexOutOfBoundsException;
 
     /**
-     * Returns a stream of column streams.
-     * Each element in the outer stream is a stream representing one column of the matrix.
-     * This allows for per-column processing using stream operations.
+     * Returns one stream per column, from left to right.
+     * Each inner stream reads its column from top to bottom.
      *
-     * <p>This is equivalent to calling {@code columnStreams(0, columnCount)}. Each inner stream
-     * reads the selected column from the current row order. Reversing the rows before reading a
-     * column therefore changes the order in which its values are observed.</p>
+     * <p>Each inner stream reads its column from the matrix as it goes. Changes to unread
+     * cells and changes to row order, including {@link #flipVerticallyInPlace()}, remain visible.</p>
      *
-     * <p>This yields one stream per column. To instead stream the elements of a single column as one
-     * flat stream, use {@link #columnMajorStream(int, int) columnMajorStream(columnIndex, columnIndex + 1)}.
-     * Each non-empty inner stream reads lazily from this matrix's live backing storage, so mutations
-     * made before an element is consumed are visible to the stream. For a matrix with zero rows
-     * ({@code 0 x N}), the outer stream still yields one empty inner stream per column.</p>
+     * <p>For a single column as a flat stream, use
+     * {@link #columnMajorStream(int, int) columnMajorStream(columnIndex, columnIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3618,20 +3563,22 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * empty.columnStreams().count();                          // returns 0
      * }</pre>
      *
-     * @return a stream of column streams
+     * @return one stream per column, with empty inner streams when there are no rows
      * @see #columnMajorStream(int, int)
+     * @see #columnStreams(int, int)
+     * @see #columnPoints()
      */
     public abstract RS columnStreams();
 
     /**
-     * Returns a stream of column streams for a range of columns.
-     * Each element in the outer stream is a stream representing one column of the matrix
-     * within the specified range.
+     * Returns one stream per column in {@code [fromColumnIndex, toColumnIndex)}, from left to right.
+     * Each inner stream reads its column from top to bottom.
      *
-     * <p>Each non-empty inner stream reads lazily from this matrix's live backing storage, so mutations
-     * made before an element is consumed are visible to the stream. For a matrix with zero rows
-     * ({@code 0 x N}), the outer stream still yields one empty inner stream per column in
-     * {@code [fromColumnIndex, toColumnIndex)}.</p>
+     * <p>Each inner stream reads its column from the matrix as it goes. Changes to unread
+     * cells and changes to row order, including {@link #flipVerticallyInPlace()}, remain visible.</p>
+     *
+     * <p>For a single column as a flat stream, use
+     * {@link #columnMajorStream(int, int) columnMajorStream(columnIndex, columnIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3649,8 +3596,12 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      *
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @return a stream of column streams for the specified range
-     * @throws IndexOutOfBoundsException if {@code fromColumnIndex < 0}, {@code toColumnIndex > columnCount}, or {@code fromColumnIndex > toColumnIndex}
+     * @return one stream per selected column, with empty inner streams when there are no rows
+     * @throws IndexOutOfBoundsException if {@code fromColumnIndex < 0}, {@code toColumnIndex > columnCount},
+     *         or {@code fromColumnIndex > toColumnIndex}
+     * @see #columnMajorStream(int, int)
+     * @see #columnStreams()
+     * @see #columnPoints(int, int)
      */
     public abstract RS columnStreams(int fromColumnIndex, int toColumnIndex) throws IndexOutOfBoundsException;
 

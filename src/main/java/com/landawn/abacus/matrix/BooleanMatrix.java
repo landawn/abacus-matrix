@@ -42,14 +42,17 @@ import com.landawn.abacus.util.stream.Stream;
  * directions. Replacing a row in the caller's outer array leaves the matrix unchanged.
  * {@link #copyOf(boolean[]...)} copies each row separately, even when a row appears more than once.</p>
  *
- * <p>Row and column indexes start at zero. {@link #resize(int, int)} and
- * {@link #reshapeAndPad(int, int)} fill new cells with {@code false}. {@link #reshape(int, int)}
- * preserves the cell count. Neighbor lookups such as {@link #valueAbove(int, int)} return
- * {@link OptionalBoolean}.</p>
+ * <p>Row and column indexes start at zero. Row and column ranges include the start and
+ * exclude the end. {@link #rowView(int)} shares a row with the matrix.
+ * {@link #rowCopy(int)} and {@link #columnCopy(int)} return independent arrays.</p>
+ *
+ * <p>{@link #resize(int, int)} and {@link #reshapeAndPad(int, int)} fill new cells with
+ * {@code false}. {@link #reshape(int, int)} preserves the cell count.
+ * Neighbor lookups such as {@link #valueAbove(int, int)} return {@link OptionalBoolean}.</p>
  *
  * <p>Maps and conversions allocate independent rows and preserve both dimensions, including
  * {@code 0 x N} and {@code N x 0}. A {@code 0 x 0} primitive result uses the result type's
- * shared {@link #empty()} instance.</p>
+ * shared empty instance, such as {@link #empty()} for this type.</p>
  *
  * <h2>Logic and reductions</h2>
  *
@@ -106,11 +109,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     private static final int COUNT_TRUE_CELLS_PER_WORK_UNIT = 64;
 
     /**
-     * Constructs a {@code BooleanMatrix} backed by the supplied two-dimensional array.
-     *
-     * <p><b>&#9888;&#65039; Shared rows:</b> The outer array is copied, but its row arrays are shared.
-     * Mutating a row element through either view is visible through the other; replacing a row in the
-     * caller's outer array is not. Call {@link #copy()} for independently owned rows.</p>
+     * Constructs a matrix that shares the supplied row arrays.
+     * The constructor copies the outer array. Replacing a row in {@code a} leaves the matrix
+     * unchanged. Changes to a shared row are visible to both the caller and the matrix.
+     * Use {@link #copyOf(boolean[]...)} for independent rows.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -126,9 +128,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * new BooleanMatrix(new boolean[][] {{true}, {true, false}}); // throws IllegalArgumentException (jagged rows)
      * }</pre>
      *
-     * @param a the two-dimensional boolean array whose rows are shared, must not be {@code null}
-     * @throws IllegalArgumentException if {@code a} is {@code null}, if any row of {@code a} is {@code null}, or if the rows have
-     *         different lengths (i.e. the array is not rectangular), or if two positions reference the same row array
+     * @param a the rectangular array of distinct rows to share
+     * @throws IllegalArgumentException if {@code a} or any row is {@code null}, the rows have different lengths,
+     *         or two positions reference the same row array
+     * @see #wrap(boolean[]...)
      */
     public BooleanMatrix(final boolean[][] a) throws IllegalArgumentException {
         super(a, boolean.class);
@@ -197,7 +200,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns the shared empty {@code 0x0} matrix instance.
+     * Returns the shared {@code 0 x 0} matrix.
+     * A matrix with only one zero dimension is also empty and retains its other dimension.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -211,19 +215,17 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * matrix.get(0, 0);                                                       // throws ArrayIndexOutOfBoundsException (no elements)
      * }</pre>
      *
-     * @return the shared empty {@code BooleanMatrix} singleton
+     * @return the shared {@code 0 x 0} matrix
+     * @see #isEmpty()
      */
     public static BooleanMatrix empty() {
         return EMPTY_BOOLEAN_MATRIX;
     }
 
     /**
-     * Wraps the supplied two-dimensional boolean array as {@code BooleanMatrix}.
-     *
-     * <p><b>&#9888;&#65039; Shared rows:</b> For an input with at least one row (including {@code N x 0}),
-     * the outer array is copied while its row arrays remain shared. Cell changes are visible in both
-     * directions, but later row replacement in the caller's outer array is not. A zero-row input is
-     * canonicalized to the shared empty matrix.</p>
+     * Wraps the supplied rows in a matrix.
+     * The outer array is copied. Replacing a row in {@code a} leaves the matrix unchanged.
+     * Changes to a shared row are visible to both the caller and the matrix.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -237,10 +239,11 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.wrap(new boolean[][] {{true}, {true, false}}); // throws IllegalArgumentException (jagged rows)
      * }</pre>
      *
-     * @param a the two-dimensional boolean array to wrap, or zero rows for an empty matrix; must not be {@code null}
-     * @return a new matrix sharing {@code a}'s rows, or the shared empty matrix if {@code a} has no rows ({@code a.length == 0})
-     * @throws IllegalArgumentException if {@code a} is {@code null}, if any row of {@code a} is {@code null}, or if the rows have
-     *         different lengths (i.e. the array is not rectangular), or if two positions reference the same row array
+     * @param a the rectangular array of distinct rows to share
+     * @return a matrix sharing the supplied rows, or {@link #empty()} if {@code a} has no rows
+     * @throws IllegalArgumentException if {@code a} or any row is {@code null}, the rows have different lengths,
+     *         or two positions reference the same row array
+     * @see #copyOf(boolean[]...)
      */
     public static BooleanMatrix wrap(final boolean[]... a) throws IllegalArgumentException {
         N.checkArgNotNull(a, cs.a);
@@ -248,13 +251,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Creates a {@code BooleanMatrix} that owns a defensive deep copy of the supplied two-dimensional array.
-     *
-     * <p>For an input with at least one row (including {@code N x 0}), unlike {@link #wrap(boolean[]...)},
-     * which copies the outer array but shares the caller's rows, this factory allocates a new outer array
-     * and clones every row. Subsequent modifications to {@code a} (or its rows) are therefore <b>not</b>
-     * visible through the returned matrix, and vice versa. A zero-row input is canonicalized to the shared
-     * empty matrix, so its outer-array identity is not retained.</p>
+     * Copies the supplied rows into a matrix with independent storage.
+     * Each row is copied separately, so the same input array can appear in multiple positions.
+     * Changing a cell in the input or the matrix leaves the other unchanged.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -267,13 +266,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.copyOf(new boolean[][] {{true, false}, {true}}); // throws IllegalArgumentException (non-rectangular)
      * }</pre>
      *
-     * <p>Because every row is cloned, an input that repeats the same row array is accepted here,
-     * while {@code wrap(...)} would reject it.</p>
-     *
-     * @param a the two-dimensional boolean array to copy, or zero rows for an empty matrix; must not be {@code null}
-     * @return a new {@code BooleanMatrix} backed by a deep copy of {@code a}, or the shared empty matrix if {@code a} has no rows ({@code a.length == 0})
-     * @throws IllegalArgumentException if {@code a} is {@code null}, if any row of {@code a} is {@code null}, or if the rows have
-     *         different lengths (i.e. the array is not rectangular)
+     * @param a the rectangular array of rows to copy
+     * @return a matrix with independent copies of the rows, or {@link #empty()} if {@code a} has no rows
+     * @throws IllegalArgumentException if {@code a} or any row is {@code null} or the rows have different lengths
      * @see #wrap(boolean[]...)
      * @see #copy()
      */
@@ -295,7 +290,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Creates a new {@code 1 x columnCount} matrix filled with pseudo-randomly generated boolean values.
+     * Creates a {@code 1 x columnCount} matrix of random {@code boolean} values.
+     * Both boolean values are equally likely.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -308,9 +304,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.randomRow(-1);                // throws IllegalArgumentException (negative columnCount)
      * }</pre>
      *
-     * @param columnCount the number of columns in the new matrix; must be {@code >= 0}
-     * @return a new {@code BooleanMatrix} of dimensions {@code 1 x columnCount} filled with random values
+     * @param columnCount the non-negative number of columns
+     * @return a matrix of shape {@code 1 x columnCount}, including {@code 1 x 0} when the row is empty
      * @throws IllegalArgumentException if {@code columnCount} is negative
+     * @see #randomRow(int, RandomGenerator)
      * @see #random(int, int)
      */
     public static BooleanMatrix randomRow(final int columnCount) throws IllegalArgumentException {
@@ -318,10 +315,13 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Creates a {@code 1 x columnCount} matrix using the caller-supplied random source, drawing one
-     * {@link RandomGenerator#nextBoolean()} value per cell from left to right (row-major order).
-     * Supplying the source makes generation reproducible when it has a fixed seed. When
-     * {@code columnCount} is {@code 0}, the generator is not invoked.
+     * Creates a {@code 1 x columnCount} matrix of random {@code boolean} values using the supplied generator.
+     * Both boolean values are equally likely.
+     *
+     * <p>Each cell uses one call to {@link RandomGenerator#nextBoolean()}
+     * from left to right.
+     * An empty matrix consumes no random values. Use a deterministically seeded generator
+     * for reproducible results.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -334,11 +334,11 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.randomRow(4, null);                                   // throws IllegalArgumentException
      * }</pre>
      *
-     * @param columnCount the number of columns; must be non-negative
-     * @param randomGenerator the random source; must not be {@code null}
-     * @return the generated single-row matrix
-     * @throws IllegalArgumentException if {@code columnCount} is negative, or if {@code randomGenerator} is {@code null}
-     * @throws RuntimeException if {@code randomGenerator.nextBoolean()} fails while generating a matrix element
+     * @param columnCount the non-negative number of columns
+     * @param randomGenerator the source of random values
+     * @return a matrix of shape {@code 1 x columnCount}, including {@code 1 x 0} when the row is empty
+     * @throws IllegalArgumentException if {@code columnCount} is negative or {@code randomGenerator} is {@code null}
+     * @throws RuntimeException if the generator throws while producing a value
      * @see #randomRow(int)
      * @see #random(int, int, RandomGenerator)
      */
@@ -347,7 +347,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Creates a new matrix of the specified dimensions filled with pseudo-randomly generated boolean values.
+     * Creates a {@code rowCount x columnCount} matrix of random {@code boolean} values.
+     * Both boolean values are equally likely.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -362,11 +363,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.random(2, -1);                 // throws IllegalArgumentException (negative columnCount)
      * }</pre>
      *
-     * @param rowCount the number of rows in the new matrix; must be {@code >= 0}
-     * @param columnCount the number of columns in the new matrix; must be {@code >= 0}
-     * @return a new {@code BooleanMatrix} of dimensions {@code rowCount × columnCount} filled with random values,
-     *         or the shared {@link #empty()} instance when both dimensions are zero
-     * @throws IllegalArgumentException if {@code rowCount} or {@code columnCount} is negative
+     * @param rowCount the non-negative number of rows
+     * @param columnCount the non-negative number of columns
+     * @return a matrix of shape {@code rowCount x columnCount}, or {@link #empty()} when both dimensions are zero
+     * @throws IllegalArgumentException if either dimension is negative
      * @see #random(int, int, RandomGenerator)
      * @see #randomRow(int)
      */
@@ -423,10 +423,13 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Creates a matrix of random boolean values using the caller-supplied random source.
-     * The source is consumed by one {@link RandomGenerator#nextBoolean()} call per cell in row-major order,
-     * so a fixed seed reproduces the matrix. When either dimension is {@code 0} (zero elements), the
-     * generator is not invoked.
+     * Creates a {@code rowCount x columnCount} matrix of random {@code boolean} values using the supplied generator.
+     * Both boolean values are equally likely.
+     *
+     * <p>Each cell uses one call to {@link RandomGenerator#nextBoolean()}
+     * in row-major order.
+     * An empty matrix consumes no random values. Use a deterministically seeded generator
+     * for reproducible results.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -439,13 +442,12 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.random(2, 3, null);                                   // throws IllegalArgumentException
      * }</pre>
      *
-     * @param rowCount the number of rows; must be non-negative
-     * @param columnCount the number of columns; must be non-negative
-     * @param randomGenerator the random source; must not be {@code null}
-     * @return a matrix with the requested shape, including a shape-preserving {@code 0 x N} result,
-     *         or the shared {@link #empty()} instance when both dimensions are zero
-     * @throws IllegalArgumentException if {@code rowCount} or {@code columnCount} is negative, or if {@code randomGenerator} is {@code null}
-     * @throws RuntimeException if {@code randomGenerator.nextBoolean()} fails while generating a matrix element
+     * @param rowCount the non-negative number of rows
+     * @param columnCount the non-negative number of columns
+     * @param randomGenerator the source of random values
+     * @return a matrix of shape {@code rowCount x columnCount}, or {@link #empty()} when both dimensions are zero
+     * @throws IllegalArgumentException if either dimension is negative or {@code randomGenerator} is {@code null}
+     * @throws RuntimeException if the generator throws while producing a value
      * @see #random(int, int)
      * @see #randomRow(int, RandomGenerator)
      */
@@ -479,8 +481,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Creates a square matrix from the specified main diagonal elements (upper-left to lower-right).
-     * All other elements are set to {@code false}.
+     * Creates a square matrix by copying {@code mainDiagonal} onto the main diagonal.
+     * The values run from top to bottom starting at the upper-left corner.
+     * All other cells contain {@code false}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -498,10 +501,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.ofMainDiagonal(new boolean[0]).isEmpty();     // returns true
      * }</pre>
      *
-     * @param mainDiagonal the array of main diagonal elements; must not be {@code null}, but may be empty,
-     *        in which case an empty matrix is returned
-     * @return a square matrix with the specified main diagonal ({@code n × n} where {@code n}
-     *         is the diagonal length), or an empty matrix if {@code mainDiagonal} is empty
+     * @param mainDiagonal the values of the main diagonal, in row order
+     * @return a square matrix of side length {@code mainDiagonal.length}, or {@link #empty()} for an empty array
      * @throws IllegalArgumentException if {@code mainDiagonal} is {@code null}
      * @see #ofAntiDiagonal(boolean[])
      * @see #ofDiagonals(boolean[], boolean[])
@@ -513,8 +514,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Creates a square matrix from the specified anti-diagonal elements (upper-right to lower-left).
-     * All other elements are set to {@code false}.
+     * Creates a square matrix by copying {@code antiDiagonal} onto the anti-diagonal.
+     * The values run from top to bottom starting at the upper-right corner.
+     * All other cells contain {@code false}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -532,10 +534,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.ofAntiDiagonal(new boolean[0]).isEmpty();     // returns true
      * }</pre>
      *
-     * @param antiDiagonal the array of anti-diagonal elements; must not be {@code null}, but may be empty,
-     *        in which case an empty matrix is returned
-     * @return a square matrix with the specified anti-diagonal ({@code n × n} where {@code n}
-     *         is the diagonal length), or an empty matrix if {@code antiDiagonal} is empty
+     * @param antiDiagonal the values of the anti-diagonal, in row order
+     * @return a square matrix of side length {@code antiDiagonal.length}, or {@link #empty()} for an empty array
      * @throws IllegalArgumentException if {@code antiDiagonal} is {@code null}
      * @see #ofMainDiagonal(boolean[])
      * @see #ofDiagonals(boolean[], boolean[])
@@ -610,14 +610,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Converts a boxed {@code Matrix<Boolean>} to a primitive {@code BooleanMatrix}.
-     * {@code null} values in the input matrix are converted to {@code false}.
-     *
-     * <p>This method performs the opposite operation of {@link #boxed()}, converting
-     * from object-based {@code Boolean} values to primitive {@code boolean} values. This conversion
-     * improves memory efficiency and performance when working with large matrices.</p>
-     *
-     * <p>The operation may be performed in parallel for large matrices.</p>
+     * Converts a {@code Matrix<Boolean>} to a primitive {@code BooleanMatrix}.
+     * Each {@code null} cell becomes {@code false}. The conversion preserves both dimensions
+     * and may run in parallel.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -631,9 +626,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.unbox((Matrix<Boolean>) null);                   // throws IllegalArgumentException
      * }</pre>
      *
-     * @param x the boxed {@code Matrix<Boolean>} to convert; must not be {@code null}
-     * @return a {@code BooleanMatrix} with the same shape as {@code x}, using the shared {@link #empty()}
-     *         instance for {@code 0 x 0} and independent rows for every other shape
+     * @param x the boxed matrix to convert
+     * @return a matrix with the same shape as {@code x} and independent rows,
+     *         or {@link #empty()} for a {@code 0 x 0} input
      * @throws IllegalArgumentException if {@code x} is {@code null}
      * @throws ClassCastException if an unchecked conversion left a non-null cell of a type other than {@code Boolean}
      * @see #boxed()
@@ -694,7 +689,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns the element at the specified row and column indices.
+     * Returns the element at {@code (rowIndex, columnIndex)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -708,9 +703,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      *
      * @param rowIndex the row index (0-based)
      * @param columnIndex the column index (0-based)
-     * @return the boolean element at position {@code (rowIndex, columnIndex)}
-     * @throws ArrayIndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount},
-     *         or if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
+     * @return the element at {@code (rowIndex, columnIndex)}
+     * @throws ArrayIndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #get(Point)
      */
     public boolean get(final int rowIndex, final int columnIndex) throws ArrayIndexOutOfBoundsException { // NOSONAR
         return a[rowIndex][columnIndex];
@@ -718,7 +714,6 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
 
     /**
      * Returns the element at the specified point.
-     * This is a convenience method that accepts a Point object instead of separate row and column indices.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -730,11 +725,11 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * matrix.get((Point) null);            // throws IllegalArgumentException (null point)
      * }</pre>
      *
-     * @param point the point containing row and column indices (must not be {@code null})
-     * @return the boolean element at the specified point
+     * @param point the zero-based row and column indexes
+     * @return the element at the specified point
      * @throws IllegalArgumentException if {@code point} is {@code null}
-     * @throws ArrayIndexOutOfBoundsException if {@code point.rowIndex()} is outside {@code [0, rowCount)},
-     *         or if {@code point.columnIndex()} is outside {@code [0, columnCount)}
+     * @throws ArrayIndexOutOfBoundsException if {@code point.rowIndex()} is outside {@code [0, rowCount)}
+     *         or {@code point.columnIndex()} is outside {@code [0, columnCount)}
      * @see #get(int, int)
      */
     public boolean get(final Point point) throws IllegalArgumentException, ArrayIndexOutOfBoundsException { // NOSONAR
@@ -744,7 +739,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Sets the element at the specified row and column indices.
+     * Sets the element at {@code (rowIndex, columnIndex)} to {@code value}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -760,17 +755,17 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      *
      * @param rowIndex the row index (0-based)
      * @param columnIndex the column index (0-based)
-     * @param value the value to set
-     * @throws ArrayIndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount},
-     *         or if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
+     * @param value the value to store
+     * @throws ArrayIndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #set(Point, boolean)
      */
     public void set(final int rowIndex, final int columnIndex, final boolean value) throws ArrayIndexOutOfBoundsException {
         a[rowIndex][columnIndex] = value;
     }
 
     /**
-     * Sets the element at the specified point to the given value.
-     * This is a convenience method that accepts a Point object instead of separate row and column indices.
+     * Sets the element at the specified point to {@code value}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -784,11 +779,11 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * matrix.set((Point) null, true);     // throws IllegalArgumentException (null point)
      * }</pre>
      *
-     * @param point the point containing row and column indices (must not be {@code null})
-     * @param value the new boolean value to set at the specified point
+     * @param point the zero-based row and column indexes
+     * @param value the value to store
      * @throws IllegalArgumentException if {@code point} is {@code null}
-     * @throws ArrayIndexOutOfBoundsException if {@code point.rowIndex()} is outside {@code [0, rowCount)},
-     *         or if {@code point.columnIndex()} is outside {@code [0, columnCount)}
+     * @throws ArrayIndexOutOfBoundsException if {@code point.rowIndex()} is outside {@code [0, rowCount)}
+     *         or {@code point.columnIndex()} is outside {@code [0, columnCount)}
      * @see #set(int, int, boolean)
      */
     public void set(final Point point, final boolean value) throws IllegalArgumentException, ArrayIndexOutOfBoundsException {
@@ -798,10 +793,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns the element directly above the specified position, or an empty {@link OptionalBoolean}
-     * if the position is on the top edge of the matrix.
-     * This method provides safe edge handling: an empty {@code OptionalBoolean} is returned for the top
-     * row instead of an out-of-bounds exception.
+     * Returns the element directly above the specified cell, if present.
+     * The specified cell must be within the matrix.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -814,12 +807,13 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * matrix.valueAbove(1, 9);             // throws IndexOutOfBoundsException (column out of range)
      * }</pre>
      *
-     * @param rowIndex the row index of the reference cell (0-based)
-     * @param columnIndex the column index of the reference cell (0-based)
-     * @return an {@link OptionalBoolean} containing the element at position {@code (rowIndex - 1, columnIndex)},
-     *         or empty if {@code rowIndex == 0}
-     * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount},
-     *         or if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
+     * @param rowIndex the row index (0-based)
+     * @param columnIndex the column index (0-based)
+     * @return an {@link OptionalBoolean} containing the value at {@code (rowIndex - 1, columnIndex)},
+     *         or an empty result if the specified cell is on the top edge
+     * @throws IndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #adjacent4Points(int, int)
      */
     public OptionalBoolean valueAbove(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowColumnIndex(rowIndex, columnIndex);
@@ -828,10 +822,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns the element directly below the specified position, or an empty {@link OptionalBoolean}
-     * if the position is on the bottom edge of the matrix.
-     * This method provides safe edge handling: an empty {@code OptionalBoolean} is returned for the
-     * bottom row instead of an out-of-bounds exception.
+     * Returns the element directly below the specified cell, if present.
+     * The specified cell must be within the matrix.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -844,12 +836,13 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * matrix.valueBelow(0, 9);             // throws IndexOutOfBoundsException (column out of range)
      * }</pre>
      *
-     * @param rowIndex the row index of the reference cell (0-based)
-     * @param columnIndex the column index of the reference cell (0-based)
-     * @return an {@link OptionalBoolean} containing the element at position {@code (rowIndex + 1, columnIndex)},
-     *         or empty if {@code rowIndex == rowCount - 1}
-     * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount},
-     *         or if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
+     * @param rowIndex the row index (0-based)
+     * @param columnIndex the column index (0-based)
+     * @return an {@link OptionalBoolean} containing the value at {@code (rowIndex + 1, columnIndex)},
+     *         or an empty result if the specified cell is on the bottom edge
+     * @throws IndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #adjacent4Points(int, int)
      */
     public OptionalBoolean valueBelow(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowColumnIndex(rowIndex, columnIndex);
@@ -858,10 +851,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns the element directly to the left of the specified position, or an empty
-     * {@link OptionalBoolean} if the position is on the leftmost edge of the matrix.
-     * This method provides safe edge handling: an empty {@code OptionalBoolean} is returned for the
-     * leftmost column instead of an out-of-bounds exception.
+     * Returns the element directly to the left of the specified cell, if present.
+     * The specified cell must be within the matrix.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -874,12 +865,13 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * matrix.valueLeft(0, 9);              // throws IndexOutOfBoundsException (column out of range)
      * }</pre>
      *
-     * @param rowIndex the row index of the reference cell (0-based)
-     * @param columnIndex the column index of the reference cell (0-based)
-     * @return an {@link OptionalBoolean} containing the element at position {@code (rowIndex, columnIndex - 1)},
-     *         or empty if {@code columnIndex == 0}
-     * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount},
-     *         or if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
+     * @param rowIndex the row index (0-based)
+     * @param columnIndex the column index (0-based)
+     * @return an {@link OptionalBoolean} containing the value at {@code (rowIndex, columnIndex - 1)},
+     *         or an empty result if the specified cell is on the left edge
+     * @throws IndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #adjacent4Points(int, int)
      */
     public OptionalBoolean valueLeft(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowColumnIndex(rowIndex, columnIndex);
@@ -888,10 +880,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns the element directly to the right of the specified position, or an empty
-     * {@link OptionalBoolean} if the position is on the rightmost edge of the matrix.
-     * This method provides safe edge handling: an empty {@code OptionalBoolean} is returned for the
-     * rightmost column instead of an out-of-bounds exception.
+     * Returns the element directly to the right of the specified cell, if present.
+     * The specified cell must be within the matrix.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -904,12 +894,13 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * matrix.valueRight(0, 9);             // throws IndexOutOfBoundsException (column out of range)
      * }</pre>
      *
-     * @param rowIndex the row index of the reference cell (0-based)
-     * @param columnIndex the column index of the reference cell (0-based)
-     * @return an {@link OptionalBoolean} containing the element at position {@code (rowIndex, columnIndex + 1)},
-     *         or empty if {@code columnIndex == columnCount - 1}
-     * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount},
-     *         or if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
+     * @param rowIndex the row index (0-based)
+     * @param columnIndex the column index (0-based)
+     * @return an {@link OptionalBoolean} containing the value at {@code (rowIndex, columnIndex + 1)},
+     *         or an empty result if the specified cell is on the right edge
+     * @throws IndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #adjacent4Points(int, int)
      */
     public OptionalBoolean valueRight(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowColumnIndex(rowIndex, columnIndex);
@@ -918,11 +909,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns the specified row as a live reference to the underlying {@code boolean[]} storage.
-     *
-     * <p><b>&#9888;&#65039; Live view:</b> This method returns a reference to the internal array, not a copy.
-     * Modifications to the returned array will affect the matrix. If you need an independent
-     * copy, use {@link #rowCopy(int)} instead.</p>
+     * Returns the live array backing the specified row.
+     * Changes to the array are visible through the matrix and vice versa. After
+     * {@link #flipVerticallyInPlace()}, the array backs the row at the reflected index.
+     * Use {@link #rowCopy(int)} for an independent array.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -935,10 +925,11 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * matrix.rowView(2);    // throws IndexOutOfBoundsException (index >= rowCount)
      * }</pre>
      *
-     * @param rowIndex the index of the row to retrieve (0-based)
-     * @return the specified row array (direct reference to internal storage)
+     * @param rowIndex the row index (0-based)
+     * @return the live row array of length {@code columnCount}
      * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount}
      * @see #rowCopy(int)
+     * @see #unsafeBackingArray()
      */
     @Override
     public boolean[] rowView(final int rowIndex) throws IndexOutOfBoundsException {
@@ -948,8 +939,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a defensive copy of the specified row as a new {@code boolean[]}.
-     * Changes to the returned array do not affect this matrix and vice versa.
+     * Returns a copy of the specified row in left-to-right order.
+     * Replacing an entry in the returned array leaves the matrix unchanged.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -962,8 +953,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * matrix.rowCopy(2);    // throws IndexOutOfBoundsException (index >= rowCount)
      * }</pre>
      *
-     * @param rowIndex the index of the row to retrieve (0-based)
-     * @return a new boolean array containing the values from the specified row
+     * @param rowIndex the row index (0-based)
+     * @return a new array of length {@code columnCount}, empty when there are no columns
      * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount}
      * @see #rowView(int)
      * @see #columnCopy(int)
@@ -976,11 +967,12 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a defensive copy of the specified column as a new {@code boolean[]}.
+     * Returns a copy of the specified column in top-to-bottom order.
+     * Replacing an entry in the returned array leaves the matrix unchanged.
      *
-     * <p>Unlike {@link #rowView(int)}, this method always returns a new array copy since
-     * columns are not stored contiguously in memory. Modifications to the returned array
-     * will not affect the matrix.</p>
+     * <p>Each row has its own array, so a column spans multiple arrays. To traverse a single
+     * column without copying it, use
+     * {@link #columnMajorStream(int, int) columnMajorStream(columnIndex, columnIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -994,8 +986,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * matrix.columnCopy(3);    // throws IndexOutOfBoundsException (index >= columnCount)
      * }</pre>
      *
-     * @param columnIndex the index of the column to retrieve (0-based)
-     * @return a new boolean array containing the values from the specified column
+     * @param columnIndex the column index (0-based)
+     * @return a new array of length {@code rowCount}, empty when there are no rows
      * @throws IndexOutOfBoundsException if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
      * @see #rowCopy(int)
      * @see #rowView(int)
@@ -1014,11 +1006,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Sets the values of the specified row by copying from the provided array.
-     * All elements in the row are replaced with values from the provided array.
-     *
-     * <p>The values from the source array are copied into the matrix row.
-     * The source array must have exactly the same length as the number of columns in the matrix.</p>
+     * Copies the values of {@code row} into the specified row.
+     * The existing backing array stays in place, so a previously obtained {@link #rowView(int)}
+     * reflects the new values.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1032,10 +1022,11 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * matrix.setRow(0, (boolean[]) null);                 // throws IllegalArgumentException (null row)
      * }</pre>
      *
-     * @param rowIndex the index of the row to set (0-based)
-     * @param row the array of values to copy into the row; must have length equal to the number of columns
+     * @param rowIndex the row index (0-based)
+     * @param row the values to copy, in an array of length {@code columnCount}
      * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount}
-     * @throws IllegalArgumentException if {@code row} is {@code null} or if {@code row.length} does not match the column count
+     * @throws IllegalArgumentException if {@code row} is {@code null} or {@code row.length != columnCount}
+     * @see #rowCopy(int)
      */
     public void setRow(final int rowIndex, final boolean[] row) throws IndexOutOfBoundsException, IllegalArgumentException {
         checkRowIndex(rowIndex);
@@ -1050,14 +1041,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Sets the values of the specified column by copying from the provided array.
-     * All elements in the column are replaced with values from the provided array.
-     *
-     * <p>The values from the source array are copied into the matrix column.
-     * The source array must have exactly the same length as the number of rows in the matrix.</p>
-     *
-     * <p>The supplied array may be one of this matrix's live backing rows (for example a value returned
-     * by {@link #rowView(int)}); the values read are still the ones in place when this method was called.</p>
+     * Copies {@code column} into the specified column from top to bottom.
+     * If {@code column} is a {@link #rowView(int)} of this matrix, the operation uses the
+     * original values even when a write changes an entry that will be read later.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1071,10 +1057,11 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * matrix.setColumn(0, (boolean[]) null);            // throws IllegalArgumentException (null column)
      * }</pre>
      *
-     * @param columnIndex the index of the column to set (0-based)
-     * @param column the array of values to copy into the column; must have length equal to the number of rows
+     * @param columnIndex the column index (0-based)
+     * @param column the values to copy, in an array of length {@code rowCount}
      * @throws IndexOutOfBoundsException if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
-     * @throws IllegalArgumentException if {@code column} is {@code null} or if {@code column.length} does not match the row count
+     * @throws IllegalArgumentException if {@code column} is {@code null} or {@code column.length != rowCount}
+     * @see #columnCopy(int)
      */
     public void setColumn(final int columnIndex, final boolean[] column) throws IndexOutOfBoundsException, IllegalArgumentException {
         checkColumnIndex(columnIndex);
@@ -1104,14 +1091,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Updates all elements in a row in-place by applying the specified operator to each element.
-     * This modifies the matrix directly.
-     *
-     * <p>The operator is applied to each element in the specified row sequentially
-     * from left to right (column {@code 0} to column {@code columnCount - 1}).</p>
-     *
-     * <p>If {@code operator} throws, updates already completed are retained; this method does not
-     * roll back changes.</p>
+     * Updates the specified row in place by applying {@code operator} to each element.
+     * The operator runs sequentially from left to right. If an update fails, earlier
+     * updates remain in effect.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1127,13 +1109,12 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * matrix.updateRow(0, (Throwables.BooleanUnaryOperator<RuntimeException>) null); // throws IllegalArgumentException (null operator)
      * }</pre>
      *
-     * @param <E> the type of exception that the operator may throw
-     * @param rowIndex the index of the row to update (0-based)
-     * @param operator the operator to apply to each element in the row; receives the current
-     *             element value and returns the new value
+     * @param <E> the type of exception the operator may throw
+     * @param rowIndex the row index (0-based)
+     * @param operator the function that maps each current value to its replacement
      * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount}
      * @throws IllegalArgumentException if {@code operator} is {@code null}
-     * @throws E if {@code operator} throws while transforming a matrix element
+     * @throws E if {@code operator} throws while updating the row
      */
     public <E extends Exception> void updateRow(final int rowIndex, final Throwables.BooleanUnaryOperator<E> operator)
             throws IndexOutOfBoundsException, IllegalArgumentException, E {
@@ -1148,14 +1129,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Updates all elements in a column in-place by applying the specified operator to each element.
-     * This modifies the matrix directly.
-     *
-     * <p>The operator is applied to each element in the specified column sequentially
-     * from top to bottom (row {@code 0} to row {@code rowCount - 1}).</p>
-     *
-     * <p>If {@code operator} throws, updates already completed are retained; this method does not
-     * roll back changes.</p>
+     * Updates the specified column in place by applying {@code operator} to each element.
+     * The operator runs sequentially from top to bottom. If an update fails, earlier
+     * updates remain in effect.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1171,13 +1147,12 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * matrix.updateColumn(0, (Throwables.BooleanUnaryOperator<RuntimeException>) null); // throws IllegalArgumentException (null operator)
      * }</pre>
      *
-     * @param <E> the type of exception that the operator may throw
-     * @param columnIndex the index of the column to update (0-based)
-     * @param operator the operator to apply to each element in the column; receives the current
-     *             element value and returns the new value
+     * @param <E> the type of exception the operator may throw
+     * @param columnIndex the column index (0-based)
+     * @param operator the function that maps each current value to its replacement
      * @throws IndexOutOfBoundsException if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
      * @throws IllegalArgumentException if {@code operator} is {@code null}
-     * @throws E if {@code operator} throws while transforming a matrix element
+     * @throws E if {@code operator} throws while updating the column
      */
     public <E extends Exception> void updateColumn(final int columnIndex, final Throwables.BooleanUnaryOperator<E> operator)
             throws IndexOutOfBoundsException, IllegalArgumentException, E {
@@ -1190,11 +1165,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a copy of the main diagonal elements (upper-left to lower-right).
-     * Rectangular matrices are supported; the returned length is {@code min(rowCount, columnCount)}.
-     *
-     * <p>This method extracts the main diagonal elements at positions {@code (0,0), (1,1), (2,2), ...}.
-     * The returned array is a copy; modifications to it will not affect the matrix.</p>
+     * Returns a copy of the main diagonal in top-to-bottom order.
+     * The diagonal starts at the upper-left corner and follows {@code (i, i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1211,7 +1184,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * wide.mainDiagonalCopy();   // returns [true]
      * }</pre>
      *
-     * @return a new boolean array containing a copy of the main diagonal elements
+     * @return a new array of length {@code min(rowCount, columnCount)}, empty if either dimension is zero
+     * @see #mainDiagonalStream()
+     * @see #mainDiagonalPoints()
      */
     @Override
     public boolean[] mainDiagonalCopy() {
@@ -1226,15 +1201,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Sets the elements on the main diagonal (upper-left to lower-right).
-     * The diagonal array must have exactly {@code min(rowCount, columnCount)} elements.
-     *
-     * <p>This method sets the main diagonal elements at positions {@code (0,0), (1,1), (2,2), ...}.</p>
-     *
-     * <p>The supplied array may be one of this matrix's live backing rows (for example a value returned
-     * by {@link #rowView(int) rowView(k)}): no defensive snapshot is needed because iteration {@code i} writes only
-     * {@code (i, i)}, touching {@code rowView(k)} solely at {@code i == k} where {@code rowView(k)[k]}
-     * is copied onto itself without disturbing any unread element.</p>
+     * Copies {@code mainDiagonal} onto the main diagonal from top to bottom.
+     * Entry {@code i} supplies the value at {@code (i, i)}.
+     * If the input is a {@link #rowView(int)} of this matrix, the operation uses the
+     * original values of that row.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1253,9 +1223,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * wide.setMainDiagonal(new boolean[] {true});           // supported for a 1x3 matrix
      * }</pre>
      *
-     * @param mainDiagonal the new values; length must equal {@code min(rowCount, columnCount)}
+     * @param mainDiagonal the values to copy, in an array of length {@code min(rowCount, columnCount)}
      * @throws IllegalArgumentException if {@code mainDiagonal} is {@code null} or its length differs from
      *         {@code min(rowCount, columnCount)}
+     * @see #mainDiagonalCopy()
      */
     @Override
     public void setMainDiagonal(final boolean[] mainDiagonal) throws IllegalArgumentException {
@@ -1269,10 +1240,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Updates the values on the main diagonal (upper-left to lower-right) by applying the specified operator.
-     * The operator runs sequentially from top to bottom, once for each of the
-     * {@code min(rowCount, columnCount)} diagonal cells. If it throws, this method retains earlier
-     * updates and stops without writing the failing cell or any subsequent cell.
+     * Updates the main diagonal in place by applying {@code operator} from top to bottom.
+     * The diagonal starts at the upper-left corner and follows {@code (i, i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
+     * The operator runs sequentially. If an update fails, earlier updates remain in effect.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1290,10 +1261,11 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * wide.updateMainDiagonal(val -> !val);     // updates its single main-diagonal cell
      * }</pre>
      *
-     * @param <E> the type of exception that the operator may throw
-     * @param operator the operator to apply to each diagonal element; receives the current element value and returns the new value
+     * @param <E> the type of exception the operator may throw
+     * @param operator the function that maps each current value to its replacement
      * @throws IllegalArgumentException if {@code operator} is {@code null}
-     * @throws E if {@code operator} throws while transforming a matrix element
+     * @throws E if {@code operator} throws while updating the main diagonal
+     * @see #mainDiagonalCopy()
      */
     public <E extends Exception> void updateMainDiagonal(final Throwables.BooleanUnaryOperator<E> operator) throws IllegalArgumentException, E {
         N.checkArgNotNull(operator, cs.operator);
@@ -1306,13 +1278,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a copy of the elements on the anti-diagonal (upper-right to lower-left).
-     * Rectangular matrices are supported; the returned length is {@code min(rowCount, columnCount)}.
-     *
-     * <p>This method extracts the anti-diagonal (secondary diagonal) elements from
-     * top-right toward the lower-left, at positions {@code (0,columnCount-1)},
-     * {@code (1,columnCount-2)}, and so on.
-     * The returned array is a copy; modifications to it will not affect the matrix.</p>
+     * Returns a copy of the anti-diagonal in top-to-bottom order.
+     * The diagonal starts at the upper-right corner and follows {@code (i, columnCount - 1 - i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1329,7 +1297,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * wide.antiDiagonalCopy();   // returns [true] (the top-right cell)
      * }</pre>
      *
-     * @return a new boolean array containing a copy of the anti-diagonal elements
+     * @return a new array of length {@code min(rowCount, columnCount)}, empty if either dimension is zero
+     * @see #antiDiagonalStream()
+     * @see #antiDiagonalPoints()
      */
     @Override
     public boolean[] antiDiagonalCopy() {
@@ -1344,15 +1314,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Sets the elements on the anti-diagonal (upper-right to lower-left).
-     * The diagonal array must have exactly {@code min(rowCount, columnCount)} elements.
-     *
-     * <p>This method sets the anti-diagonal (secondary diagonal) elements from
-     * top-right toward the lower-left, at positions {@code (0,columnCount-1)},
-     * {@code (1,columnCount-2)}, and so on.</p>
-     *
-     * <p>The supplied array may be one of this matrix's live backing rows (for example a value returned
-     * by {@link #rowView(int)}); the values read are still the ones in place when this method was called.</p>
+     * Copies {@code antiDiagonal} onto the anti-diagonal from top to bottom.
+     * Entry {@code i} supplies the value at {@code (i, columnCount - 1 - i)}.
+     * If the input is a {@link #rowView(int)} of this matrix, the operation uses the
+     * original values of that row.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1371,9 +1336,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * wide.setAntiDiagonal(new boolean[] {true});           // supported for a 1x3 matrix
      * }</pre>
      *
-     * @param antiDiagonal the new values; length must equal {@code min(rowCount, columnCount)}
+     * @param antiDiagonal the values to copy, in an array of length {@code min(rowCount, columnCount)}
      * @throws IllegalArgumentException if {@code antiDiagonal} is {@code null} or its length differs from
      *         {@code min(rowCount, columnCount)}
+     * @see #antiDiagonalCopy()
      */
     @Override
     public void setAntiDiagonal(final boolean[] antiDiagonal) throws IllegalArgumentException {
@@ -1409,10 +1375,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Updates the values on the anti-diagonal (upper-right to lower-left) by applying the specified operator.
-     * The operator runs sequentially from top to bottom, once for each of the
-     * {@code min(rowCount, columnCount)} diagonal cells. If it throws, this method retains earlier
-     * updates and stops without writing the failing cell or any subsequent cell.
+     * Updates the anti-diagonal in place by applying {@code operator} from top to bottom.
+     * The diagonal starts at the upper-right corner and follows {@code (i, columnCount - 1 - i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
+     * The operator runs sequentially. If an update fails, earlier updates remain in effect.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1430,10 +1396,11 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * wide.updateAntiDiagonal(val -> !val);     // updates its single anti-diagonal cell
      * }</pre>
      *
-     * @param <E> the type of exception that the operator may throw
-     * @param operator the operator to apply to each anti-diagonal element; receives the current element value and returns the new value
+     * @param <E> the type of exception the operator may throw
+     * @param operator the function that maps each current value to its replacement
      * @throws IllegalArgumentException if {@code operator} is {@code null}
-     * @throws E if {@code operator} throws while transforming a matrix element
+     * @throws E if {@code operator} throws while updating the anti-diagonal
+     * @see #antiDiagonalCopy()
      */
     public <E extends Exception> void updateAntiDiagonal(final Throwables.BooleanUnaryOperator<E> operator) throws IllegalArgumentException, E {
         N.checkArgNotNull(operator, cs.operator);
@@ -1446,16 +1413,13 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Updates all elements in the matrix in-place by applying the specified operator.
-     * This modifies the matrix directly.
+     * Updates every cell in place by applying {@code operator} to the current cell value.
      *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
-     * When this operation is not parallelized, elements are processed in row-major order;
-     * when it is parallelized, the encounter order is unspecified.</p>
-     *
-     * <p>If {@code operator} throws, updates already completed are retained; this method does not
-     * roll back changes. Sequential traversal stops at the failing call. During parallel execution,
-     * other callbacks may already be running when a failure occurs.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code operator} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.
+     * Completed updates remain in effect.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1471,11 +1435,11 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.empty().updateAll(val -> !val);                               // no-op on empty matrix
      * }</pre>
      *
-     * @param <E> the type of exception that the operator may throw
-     * @param operator the operator to apply to each element; receives the current element value
-     *             and returns the new value
+     * @param <E> the type of exception the operator may throw
+     * @param operator the function that supplies the replacement for each cell
      * @throws IllegalArgumentException if {@code operator} is {@code null}
-     * @throws E if {@code operator} throws while transforming a matrix element
+     * @throws E if {@code operator} throws while computing a replacement
+     * @see #map(Throwables.BooleanUnaryOperator)
      */
     public <E extends Exception> void updateAll(final Throwables.BooleanUnaryOperator<E> operator) throws IllegalArgumentException, E {
         N.checkArgNotNull(operator, cs.operator);
@@ -1504,18 +1468,14 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Updates all elements in the matrix in-place based on their position (row and column indices).
-     * This modifies the matrix directly.
+     * Updates every cell in place by applying {@code mapper} to the zero-based row and column indexes.
+     * The returned {@code Boolean} is unboxed before it is stored.
      *
-     * <p>The mapper receives the row and column indices for each element and returns the new value
-     * for that position. This is useful for initializing matrices based on position patterns or
-     * mathematical formulas. The operation may be performed in parallel for large matrices. If parallelized, the supplied function must be thread-safe.
-     * When this operation is not parallelized, elements are processed in row-major order; when it is
-     * parallelized, the encounter order is unspecified.</p>
-     *
-     * <p>If {@code mapper} throws or returns {@code null}, completed updates are retained.
-     * Sequential traversal stops at the failing cell without writing it. During parallel execution,
-     * other callbacks may already be running when a failure occurs.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.
+     * Completed updates remain in effect.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1533,13 +1493,11 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * matrix.updateAll((i, j) -> (Boolean) null);                                   // throws NullPointerException (null auto-unboxing)
      * }</pre>
      *
-     * @param <E> the type of exception that the mapper may throw
-     * @param mapper the function that receives row index and column index (0-based) and returns
-     *             the new value for that position; the returned {@code Boolean} is unboxed, so it
-     *             must not be {@code null}
+     * @param <E> the type of exception the mapper may throw
+     * @param mapper the function that supplies the replacement for each cell
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
-     * @throws E if {@code mapper} throws while mapping matrix coordinates
-     * @throws NullPointerException if {@code mapper} returns {@code null} for any position
+     * @throws E if {@code mapper} throws while computing a replacement
+     * @throws NullPointerException if {@code mapper} returns {@code null}
      */
     public <E extends Exception> void updateAll(final Throwables.IntBiFunction<? extends Boolean, E> mapper)
             throws IllegalArgumentException, E, NullPointerException {
@@ -1571,17 +1529,14 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Conditionally replaces elements in-place based on a predicate.
-     * All elements that satisfy the predicate are replaced with the specified new value.
-     * This modifies the matrix directly.
+     * Replaces each matching cell in place with {@code newValue}.
+     * The predicate tests the current cell value. Nonmatching cells are left unchanged.
      *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
-     * When this operation is not parallelized, elements are processed in row-major order; when it is
-     * parallelized, the encounter order is unspecified.</p>
-     *
-     * <p>If {@code predicate} throws, updates already completed are retained; this method does not
-     * roll back changes. Sequential traversal stops at the failing call. During parallel execution,
-     * other callbacks may already be running when a failure occurs.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code predicate} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.
+     * Completed updates remain in effect.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1597,12 +1552,11 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.empty().replaceIf(val -> true, false);                          // no-op on empty matrix
      * }</pre>
      *
-     * @param <E> the type of exception that the predicate may throw
-     * @param predicate the condition to test each element; elements for which this returns
-     *                  {@code true} will be replaced
-     * @param newValue the value to use for replacing matching elements
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate the test that selects cells to replace
+     * @param newValue the replacement value
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
-     * @throws E if {@code predicate} throws while testing a matrix element
+     * @throws E if {@code predicate} throws while testing a cell
      */
     public <E extends Exception> void replaceIf(final Throwables.BooleanPredicate<E> predicate, final boolean newValue) throws IllegalArgumentException, E {
         N.checkArgNotNull(predicate, cs.predicate);
@@ -1635,20 +1589,14 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Conditionally replaces elements in-place based on their position (row and column indices).
-     * Elements at positions that satisfy the predicate are replaced with the specified new value.
-     * This modifies the matrix directly.
+     * Replaces each matching cell in place with {@code newValue}.
+     * The predicate tests the zero-based row and column indexes. Nonmatching cells are left unchanged.
      *
-     * <p>This is useful for position-based replacements such as setting diagonals, borders,
-     * or specific regions. The operation may be performed in parallel for large matrices. If parallelized, the supplied function must be thread-safe.
-     * When this operation is not parallelized, elements are processed in row-major order; when it is
-     * parallelized, the encounter order is unspecified.</p>
-     *
-     * <p>Nonmatching positions perform no write.</p>
-     *
-     * <p>If {@code predicate} throws, updates already completed are retained; this method does not
-     * roll back changes. Sequential traversal stops at the failing call. During parallel execution,
-     * other callbacks may already be running when a failure occurs.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code predicate} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.
+     * Completed updates remain in effect.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1664,12 +1612,11 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * matrix.replaceIf((Throwables.IntBiPredicate<RuntimeException>) null, true); // throws IllegalArgumentException (null predicate)
      * }</pre>
      *
-     * @param <E> the type of exception that the predicate may throw
-     * @param predicate the condition that tests row index and column index (0-based); elements
-     *                  at positions for which this returns {@code true} will be replaced
-     * @param newValue the value to use for replacing matching elements
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate the test that selects cells to replace
+     * @param newValue the replacement value
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
-     * @throws E if {@code predicate} throws while testing matrix coordinates
+     * @throws E if {@code predicate} throws while testing a cell
      */
     public <E extends Exception> void replaceIf(final Throwables.IntBiPredicate<E> predicate, final boolean newValue) throws IllegalArgumentException, E {
         N.checkArgNotNull(predicate, cs.predicate);
@@ -1704,13 +1651,13 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Creates a new {@code BooleanMatrix} by applying a transformation function to each element.
-     * The original matrix is not modified; a new matrix with transformed values is returned.
+     * Returns a matrix obtained by applying {@code mapper} to each cell value.
+     * The result has the same shape as this matrix and independent rows.
      *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
-     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
-     * If {@code mapper} throws, sequential traversal stops at the failing call; during parallel execution, other callbacks may already
-     * be running when a failure occurs. This is the non-mutating counterpart to {@link #updateAll(Throwables.BooleanUnaryOperator)}.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1726,13 +1673,12 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.empty().map(val -> !val).isEmpty();                     // returns true
      * }</pre>
      *
-     * @param <E> the type of exception that the function may throw
-     * @param mapper the function to apply to each element; receives the current element value
-     *             and returns the transformed value
-     * @return a new {@code BooleanMatrix} with transformed values (preserving {@code 0 x N} and {@code N x 0} shapes),
-     *         or the shared {@link #empty()} instance if this matrix is {@code 0 x 0}
+     * @param <E> the type of exception the mapper may throw
+     * @param mapper the function to apply to each cell value
+     * @return a matrix of the mapped values with the same shape as this matrix,
+     *         or {@link #empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
-     * @throws E if {@code mapper} throws while mapping a matrix element
+     * @throws E if {@code mapper} throws while mapping a cell
      * @see #updateAll(Throwables.BooleanUnaryOperator)
      */
     public <E extends Exception> BooleanMatrix map(final Throwables.BooleanUnaryOperator<E> mapper) throws IllegalArgumentException, E {
@@ -1785,12 +1731,15 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Creates a new {@code Matrix} by applying a function that converts boolean values to objects of type {@code R}.
+     * Returns a {@link Matrix} obtained by applying {@code mapper} to each cell value.
+     * The result has the same shape as this matrix and independent rows.
+     * The result retains the normalized {@code targetElementType} even when empty.
+     * A {@code null} result is stored as a {@code null} cell.
      *
-     * <p>This operation may be executed in parallel for better performance on large matrices. If parallelized, the supplied function must be thread-safe.
-     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
-     * If {@code mapper} throws, sequential traversal stops at the failing call; during parallel execution, other callbacks may already
-     * be running when a failure occurs.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1808,20 +1757,16 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.empty().mapToObj(val -> "x", String.class).isEmpty(); // returns true
      * }</pre>
      *
-     * @param <R> the type of elements in the resulting matrix
-     * @param <E> the type of exception that the function may throw
-     * @param mapper the function to convert boolean values to type {@code R}
-     * @param targetElementType the {@code Class} object for type {@code R} (used to allocate the
-     *        {@code R[][]} backing array); primitive scalar classes are normalized to their wrapper types,
-     *        while array types retain their exact runtime component type and must have fewer than 254 dimensions
-     *        so the two-dimensional backing array stays within the JVM 255-dimension limit; must not be {@code null}
-     *        or {@code void.class}
-     * @return a new {@code Matrix<R>} containing the converted values (preserving {@code 0 x N} and {@code N x 0} shapes)
+     * @param <R> the element type of the result
+     * @param <E> the type of exception the mapper may throw
+     * @param mapper the function to apply to each cell value
+     * @param targetElementType the runtime element type for the result, with primitive scalar types
+     *        normalized to their wrapper classes
+     * @return a matrix of the mapped values with the same shape as this matrix
      * @throws IllegalArgumentException if {@code mapper} or {@code targetElementType} is {@code null},
-     *         or if {@code targetElementType} is {@code void.class} or an array type with 254 or more dimensions
-     * @throws E if {@code mapper} throws while mapping a matrix element
-     * @throws ArrayStoreException if a mapped value cannot be stored in an array of {@code targetElementType}
-     *         (or its wrapper type for a primitive class)
+     *         or if {@code targetElementType} is {@code void.class} or an array type with at least 254 dimensions
+     * @throws E if {@code mapper} throws while mapping a cell
+     * @throws ArrayStoreException if a mapped value is incompatible with the normalized result element type
      */
     public <R, E extends Exception> Matrix<R> mapToObj(final Throwables.BooleanFunction<? extends R, E> mapper, final Class<R> targetElementType)
             throws IllegalArgumentException, E, ArrayStoreException {
@@ -1879,8 +1824,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Fills all elements in the matrix with the specified value.
-     * This method modifies the matrix in-place.
+     * Sets every cell of this matrix to {@code value} in place.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1895,7 +1839,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.empty().fill(true); // no-op on empty matrix (no exception)
      * }</pre>
      *
-     * @param value the boolean value to fill the matrix with
+     * @param value the value to store
      */
     public void fill(final boolean value) {
         if (isEmpty()) {
@@ -1908,14 +1852,12 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Copies values into this matrix from another two-dimensional array, starting at position {@code (0, 0)}.
-     * Equivalent to {@code copyFrom(0, 0, source)}.
-     * The source array can be smaller than this matrix; only the overlapping region is copied.
-     * If the source array is larger, only the portion that fits is copied. {@code null} rows in
-     * {@code source} are skipped (the corresponding row of this matrix is left unchanged).
-     * Source rows may be this matrix's own backing rows (for example arrays returned by {@link #rowView(int)});
-     * overlapping copies still read every source value as it was when this method was called.
-     * The matrix is modified in-place.
+     * Copies values from {@code source} into this matrix starting at {@code (0, 0)}.
+     * Each source row can have a different length. Only cells that fit are copied.
+     * A {@code null} row leaves the corresponding destination row unchanged.
+     *
+     * <p>Source rows may be live arrays returned by {@link #rowView(int)}.
+     * Overlapping copies use the row references and values in place when the call began.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1929,7 +1871,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * matrix.copyFrom(new boolean[0][0]);    // no-op (empty source copies nothing)
      * }</pre>
      *
-     * @param source the two-dimensional boolean array to copy values from; must not be {@code null}
+     * @param source the array of rows to copy
      * @throws IllegalArgumentException if {@code source} is {@code null}
      * @see #copyFrom(int, int, boolean[][])
      */
@@ -1938,13 +1880,13 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Copies values into a region of this matrix from another two-dimensional array, starting at the
-     * specified destination position.
-     * The source array can extend beyond this matrix's bounds; only the overlapping region is copied.
-     * The matrix is modified in-place. {@code null} rows in {@code source} are skipped (the
-     * corresponding destination row is left unchanged). Elements outside the matrix bounds are ignored.
-     * Source rows may be this matrix's own backing rows (for example arrays returned by {@link #rowView(int)});
-     * overlapping copies still read every source value as it was when this method was called.
+     * Copies values from {@code source} into this matrix starting at {@code (destRowIndex, destColumnIndex)}.
+     * Each source row can have a different length. Only cells that fit are copied.
+     * A {@code null} row leaves the corresponding destination row unchanged.
+     * Starting at {@code rowCount} or {@code columnCount} copies no cells.
+     *
+     * <p>Source rows may be live arrays returned by {@link #rowView(int)}.
+     * Overlapping copies use the row references and values in place when the call began.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1959,12 +1901,13 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * matrix.copyFrom(0, 0, (boolean[][]) null);                     // throws IllegalArgumentException (null source)
      * }</pre>
      *
-     * @param destRowIndex the target row index in this matrix (0-based, must satisfy {@code 0 <= destRowIndex <= rowCount})
-     * @param destColumnIndex the target column index in this matrix (0-based, must satisfy {@code 0 <= destColumnIndex <= columnCount})
-     * @param source the source array to copy values from; must not be {@code null}
-     * @throws IndexOutOfBoundsException if {@code destRowIndex < 0} or {@code destRowIndex > rowCount},
-     *         or if {@code destColumnIndex < 0} or {@code destColumnIndex > columnCount}
+     * @param destRowIndex the starting row index in {@code [0, rowCount]}
+     * @param destColumnIndex the starting column index in {@code [0, columnCount]}
+     * @param source the array of rows to copy
+     * @throws IndexOutOfBoundsException if {@code destRowIndex} is outside {@code [0, rowCount]}
+     *         or {@code destColumnIndex} is outside {@code [0, columnCount]}
      * @throws IllegalArgumentException if {@code source} is {@code null}
+     * @see #copyFrom(boolean[][])
      */
     public void copyFrom(final int destRowIndex, final int destColumnIndex, final boolean[][] source)
             throws IndexOutOfBoundsException, IllegalArgumentException {
@@ -1989,9 +1932,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a copy of this matrix.
-     * The returned matrix is a completely independent copy; modifications to one
-     * do not affect the other.
+     * Returns a copy of this matrix with independent rows.
+     * Replacing a cell in one matrix leaves the other matrix unchanged.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2005,8 +1948,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.empty().copy().isEmpty();   // returns true
      * }</pre>
      *
-     * @return a copy of this matrix with full independence guarantee, or the shared {@link #empty()} instance
-     *         if this matrix is {@code 0 x 0} (it has no cells to share)
+     * @return a matrix with the same shape and values as this matrix
+     * @see #copyRows(int, int)
+     * @see #copyColumns(int, int)
+     * @see #copyRegion(int, int, int, int)
      */
     @Override
     public BooleanMatrix copy() {
@@ -2014,8 +1959,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Creates a copy of a row range from this matrix.
-     * The returned matrix contains only the specified rows and is completely independent from the original matrix.
+     * Returns a copy of the rows in {@code [fromRowIndex, toRowIndex)}.
+     * The result has independent rows and retains the column count even when the range is empty.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2036,10 +1982,11 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      *
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
-     * @return a new {@code BooleanMatrix} containing the specified rows (preserving {@code 0 x N} and {@code N x 0} shapes),
-     *         or the shared {@link #empty()} instance if the result is {@code 0 x 0}
+     * @return a matrix of shape {@code (toRowIndex - fromRowIndex) x columnCount}
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
      *         or {@code fromRowIndex > toRowIndex}
+     * @see #copyColumns(int, int)
+     * @see #copyRegion(int, int, int, int)
      */
     @Override
     public BooleanMatrix copyRows(final int fromRowIndex, final int toRowIndex) throws IndexOutOfBoundsException {
@@ -2061,13 +2008,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Creates a copy of a rectangular region from this matrix.
-     * The returned matrix contains only the elements in the specified row and column range,
-     * preserving their relative positions from the original matrix.
-     *
-     * <p>This method is useful for extracting sub-matrices or working with specific regions
-     * of a larger matrix. The copy is independent of the original matrix - modifications to
-     * either will not affect the other.</p>
+     * Returns a copy of the rectangular region defined by the given row and column ranges.
+     * The result has independent rows. An empty range sets only its own dimension to zero.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2092,11 +2035,12 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * @param toRowIndex the ending row index (exclusive)
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @return a new {@code BooleanMatrix} containing the specified rectangular region (preserving {@code 0 x N}
-     *         and {@code N x 0} shapes for empty slices), or the shared {@link #empty()} singleton if the result is {@code 0 x 0}
+     * @return a matrix of shape {@code (toRowIndex - fromRowIndex) x (toColumnIndex - fromColumnIndex)}
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
      *         {@code fromRowIndex > toRowIndex}, {@code fromColumnIndex < 0},
      *         {@code toColumnIndex > columnCount}, or {@code fromColumnIndex > toColumnIndex}
+     * @see #copyRows(int, int)
+     * @see #copyColumns(int, int)
      */
     @Override
     public BooleanMatrix copyRegion(final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex)
@@ -2125,23 +2069,12 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a new matrix whose dimensions are exactly {@code newRowCount × newColumnCount},
-     * anchored at the top-left corner of this matrix. New cells are filled with {@code false}.
+     * Returns a matrix of the requested shape, keeping overlapping cells at their original coordinates.
+     * Rows and columns can grow or shrink independently. Excess rows are removed from the bottom
+     * and excess columns from the right. New cells are filled with {@code false}.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <ul>
-     *   <li><b>If a dimension shrinks</b> — elements beyond the new boundary are discarded
-     *       (excess rows removed from the bottom, excess columns removed from the right).</li>
-     *   <li><b>If a dimension grows</b> — new cells are filled with {@code false}.</li>
-     *   <li><b>Mixed case</b> — each dimension is treated independently, so it is valid
-     *       to grow rows while truncating columns, or vice versa.</li>
-     * </ul>
-     *
-     * <p>The original matrix is never modified; the result has independent cell storage.</p>
-     *
-     * <p><b>Comparison with {@link #pad(int, int, int, int)}:</b>
-     * {@code resize} takes <em>absolute</em> target dimensions and may truncate existing content.
-     * {@code pad} takes <em>relative</em> padding amounts per edge and <em>never truncates</em>.
-     * Use {@code pad} when the entire original content must be preserved.</p>
+     * <p>Use {@link #pad(int, int, int, int)} to add a border without discarding any cells.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2178,13 +2111,13 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * matrix.resize(-1, 2);            // throws IllegalArgumentException (negative dimension)
      * }</pre>
      *
-     * @param newRowCount the row count of the returned matrix; must be {@code >= 0}
-     * @param newColumnCount the column count of the returned matrix; must be {@code >= 0}
-     * @return a new {@code BooleanMatrix} with the specified dimensions (preserving {@code 0 x N} and {@code N x 0} shapes),
-     *         or the shared {@link #empty()} instance if both dimensions are zero
-     * @throws IllegalArgumentException if {@code newRowCount} or {@code newColumnCount} is negative
+     * @param newRowCount the non-negative number of rows in the result
+     * @param newColumnCount the non-negative number of columns in the result
+     * @return a matrix of shape {@code newRowCount x newColumnCount} with independent rows
+     * @throws IllegalArgumentException if either dimension is negative
      * @see #resize(int, int, boolean)
      * @see #pad(int, int, int, int)
+     * @see #reshape(int, int)
      */
     @Override
     public BooleanMatrix resize(final int newRowCount, final int newColumnCount) throws IllegalArgumentException {
@@ -2192,23 +2125,12 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a new matrix whose dimensions are exactly {@code newRowCount × newColumnCount},
-     * anchored at the top-left corner of this matrix.
+     * Returns a matrix of the requested shape, keeping overlapping cells at their original coordinates.
+     * Rows and columns can grow or shrink independently. Excess rows are removed from the bottom
+     * and excess columns from the right. New cells are filled with {@code defaultValue}.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <ul>
-     *   <li><b>If a dimension shrinks</b> — elements beyond the new boundary are discarded.
-     *       If neither dimension grows, {@code defaultValue} is not used.</li>
-     *   <li><b>If a dimension grows</b> — new cells are filled with {@code defaultValue}.</li>
-     *   <li><b>Mixed case</b> — each dimension is treated independently, so it is valid
-     *       to grow rows while truncating columns, or vice versa.</li>
-     * </ul>
-     *
-     * <p>The original matrix is never modified; the result has independent cell storage.</p>
-     *
-     * <p><b>Comparison with {@link #pad(int, int, int, int, boolean)}:</b>
-     * {@code resize} takes <em>absolute</em> target dimensions and may truncate existing content.
-     * {@code pad} takes <em>relative</em> padding amounts per edge and <em>never truncates</em>.
-     * Use {@code pad} when the entire original content must be preserved.</p>
+     * <p>Use {@link #pad(int, int, int, int)} to add a border without discarding any cells.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2238,13 +2160,11 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * matrix.resize(2, -1, true);            // throws IllegalArgumentException (negative dimension)
      * }</pre>
      *
-     * @param newRowCount the row count of the returned matrix; must be {@code >= 0}
-     * @param newColumnCount the column count of the returned matrix; must be {@code >= 0}
-     * @param defaultValue the value used to fill cells that are added when a dimension grows;
-     *        ignored when neither dimension grows
-     * @return a new {@code BooleanMatrix} with the specified dimensions (preserving {@code 0 x N} and {@code N x 0} shapes),
-     *         or the shared {@link #empty()} instance if both dimensions are zero
-     * @throws IllegalArgumentException if {@code newRowCount} or {@code newColumnCount} is negative
+     * @param newRowCount the non-negative number of rows in the result
+     * @param newColumnCount the non-negative number of columns in the result
+     * @param defaultValue the value for new cells
+     * @return a matrix of shape {@code newRowCount x newColumnCount} with independent rows
+     * @throws IllegalArgumentException if either dimension is negative
      * @see #resize(int, int)
      * @see #pad(int, int, int, int, boolean)
      */
@@ -2259,19 +2179,12 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a new matrix formed by surrounding this matrix with padding on all four edges.
-     * New cells are filled with {@code false}.
+     * Returns a copy of this matrix with padding on the four edges.
+     * The original cell at {@code (i, j)} appears at {@code (padTop + i, padLeft + j)}.
+     * All original cells are preserved. New cells are filled with {@code false}.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <p>Unlike {@link #resize(int, int)}, this method <b>never truncates</b>: the entire content
-     * of this matrix is always present in the result. Each parameter specifies how many rows or
-     * columns of padding to add on that edge. The original matrix occupies the interior starting
-     * at row {@code padTop}, column {@code padLeft}.</p>
-     *
-     * <p>Result dimensions:</p>
-     * <ul>
-     *   <li>Rows: {@code padTop + this.rowCount + padBottom}</li>
-     *   <li>Columns: {@code padLeft + this.columnCount + padRight}</li>
-     * </ul>
+     * <p>Use {@link #resize(int, int)} to specify the dimensions of the result directly.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2298,13 +2211,14 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * matrix.pad(-1, 0, 0, 0);                 // throws IllegalArgumentException (negative padding)
      * }</pre>
      *
-     * @param padTop number of padding rows to add above the original matrix; must be {@code >= 0}
-     * @param padBottom number of padding rows to add below the original matrix; must be {@code >= 0}
-     * @param padLeft number of padding columns to add to the left of the original matrix; must be {@code >= 0}
-     * @param padRight number of padding columns to add to the right of the original matrix; must be {@code >= 0}
-     * @return a new {@code BooleanMatrix} with dimensions {@code (padTop + rowCount + padBottom) × (padLeft + columnCount + padRight)}
-     *         (preserving {@code 0 x N} and {@code N x 0} shapes), or the shared {@link #empty()} instance if the result is {@code 0 x 0}
-     * @throws IllegalArgumentException if any padding parameter is negative or a resulting dimension overflows {@code int}
+     * @param padTop the non-negative number of rows to add above the matrix
+     * @param padBottom the non-negative number of rows to add below the matrix
+     * @param padLeft the non-negative number of columns to add on the left
+     * @param padRight the non-negative number of columns to add on the right
+     * @return a matrix of shape {@code (padTop + rowCount + padBottom) x (padLeft + columnCount + padRight)}
+     *         with independent rows
+     * @throws IllegalArgumentException if any padding width is negative or a resulting dimension exceeds
+     *         {@code Integer.MAX_VALUE}
      * @see #pad(int, int, int, int, boolean)
      * @see #resize(int, int)
      */
@@ -2314,22 +2228,12 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a new matrix formed by surrounding this matrix with padding on all four edges.
-     * New cells are filled with {@code defaultValue}.
+     * Returns a copy of this matrix with padding on the four edges.
+     * The original cell at {@code (i, j)} appears at {@code (padTop + i, padLeft + j)}.
+     * All original cells are preserved. New cells are filled with {@code defaultValue}.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <p>Unlike {@link #resize(int, int, boolean)}, this method <b>never truncates</b>: the entire
-     * content of this matrix is always present in the result. Each parameter specifies how many
-     * rows or columns of padding to add on that edge. The original matrix occupies the interior
-     * starting at row {@code padTop}, column {@code padLeft}.</p>
-     *
-     * <p>Result dimensions:</p>
-     * <ul>
-     *   <li>Rows: {@code padTop + this.rowCount + padBottom}</li>
-     *   <li>Columns: {@code padLeft + this.columnCount + padRight}</li>
-     * </ul>
-     *
-     * <p><b>Typical uses:</b> border padding in image/grid processing, adding margins around
-     * a data region, marking regions with sentinel values.</p>
+     * <p>Use {@link #resize(int, int)} to specify the dimensions of the result directly.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2355,14 +2259,15 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * matrix.pad(0, -1, 0, 0, true);                 // throws IllegalArgumentException (negative padding)
      * }</pre>
      *
-     * @param padTop number of padding rows to add above the original matrix; must be {@code >= 0}
-     * @param padBottom number of padding rows to add below the original matrix; must be {@code >= 0}
-     * @param padLeft number of padding columns to add to the left of the original matrix; must be {@code >= 0}
-     * @param padRight number of padding columns to add to the right of the original matrix; must be {@code >= 0}
-     * @param defaultValue the value to fill all new padding cells with
-     * @return a new {@code BooleanMatrix} with dimensions {@code (padTop + rowCount + padBottom) × (padLeft + columnCount + padRight)}
-     *         (preserving {@code 0 x N} and {@code N x 0} shapes), or the shared {@link #empty()} instance if the result is {@code 0 x 0}
-     * @throws IllegalArgumentException if any padding parameter is negative or a resulting dimension overflows {@code int}
+     * @param padTop the non-negative number of rows to add above the matrix
+     * @param padBottom the non-negative number of rows to add below the matrix
+     * @param padLeft the non-negative number of columns to add on the left
+     * @param padRight the non-negative number of columns to add on the right
+     * @param defaultValue the value for new cells
+     * @return a matrix of shape {@code (padTop + rowCount + padBottom) x (padLeft + columnCount + padRight)}
+     *         with independent rows
+     * @throws IllegalArgumentException if any padding width is negative or a resulting dimension exceeds
+     *         {@code Integer.MAX_VALUE}
      * @see #pad(int, int, int, int)
      * @see #resize(int, int, boolean)
      */
@@ -2423,11 +2328,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Reverses the order of elements in each row in-place (horizontal flip).
-     * This modifies the current matrix; each row is reversed left-to-right.
-     *
-     * <p>This is an in-place operation that modifies the current matrix.
-     * For a non-destructive version that returns a new matrix, use {@link #flipHorizontally()}.</p>
+     * Reverses the elements of each row in place.
+     * The element at {@code (i, j)} moves to {@code (i, columnCount - 1 - j)}.
+     * Existing {@linkplain #rowView(int) row views} reflect the reversed order.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2457,9 +2360,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Creates a horizontally flipped copy of this matrix.
-     * Each row is reversed left-to-right (the leftmost element becomes rightmost).
-     * Creates a new matrix; the original matrix is not modified.
+     * Returns a copy of this matrix with the elements of each row in reverse order.
+     * The element at {@code (i, j)} appears at {@code (i, columnCount - 1 - j)} in the result.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2472,8 +2375,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.empty().flipHorizontally().isEmpty();   // returns true
      * }</pre>
      *
-     * @return a new {@code BooleanMatrix} with each row reversed (preserving {@code 0 x N} and {@code N x 0} shapes),
-     *         or the shared {@link #empty()} instance if this matrix is {@code 0 x 0}
+     * @return a matrix of shape {@code rowCount x columnCount} with independent rows
      * @see #flipHorizontallyInPlace()
      * @see #flipVertically()
      * @see <a href="https://www.mathworks.com/help/matlab/ref/flip.html#btz149s-1">MATLAB flip function</a>
@@ -2484,9 +2386,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a new matrix that is a vertical flip of this matrix (rows in reversed order).
-     * The rows are reversed top-to-bottom (the topmost row becomes bottommost).
-     * Creates a new matrix; the original matrix is not modified.
+     * Returns a copy of this matrix with the rows in reverse order.
+     * The element at {@code (i, j)} appears at {@code (rowCount - 1 - i, j)} in the result.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2499,8 +2401,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.empty().flipVertically().isEmpty();   // returns true
      * }</pre>
      *
-     * @return a new {@code BooleanMatrix} with rows reversed (preserving {@code 0 x N} and {@code N x 0} shapes),
-     *         or the shared {@link #empty()} instance if this matrix is {@code 0 x 0}
+     * @return a matrix of shape {@code rowCount x columnCount} with independent rows
      * @see #flipVerticallyInPlace()
      * @see #flipHorizontally()
      * @see <a href="https://www.mathworks.com/help/matlab/ref/flip.html#btz149s-1">MATLAB flip function</a>
@@ -2521,10 +2422,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a new matrix that is this matrix rotated 90 degrees clockwise.
-     * The resulting matrix has dimensions swapped (rows become columns), with the first
-     * row of the result being the first column of the original read from bottom to top.
-     * Creates a new matrix; the original matrix is not modified.
+     * Returns a copy of this matrix rotated 90 degrees clockwise.
+     * The element at {@code (i, j)} appears at {@code (j, rowCount - 1 - i)} in the result.
+     * The dimensions swap even for empty matrices, so {@code 0 x N} becomes {@code N x 0} and vice versa.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2543,9 +2444,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.wrap(new boolean[3][0]).rotate90().isEmpty();   // returns true (3 x 0 becomes 0 x 3)
      * }</pre>
      *
-     * @return a new matrix rotated 90 degrees clockwise (dimensions {@code columnCount × rowCount});
-     *         an {@code N x 0} matrix becomes {@code 0 x N}, a {@code 0 x N} matrix becomes {@code N x 0},
-     *         and a {@code 0 x 0} matrix returns the shared {@link #empty()} instance
+     * @return a matrix of shape {@code columnCount x rowCount} with independent rows
      * @see #rotate180()
      * @see #rotate270()
      * @see #transpose()
@@ -2556,10 +2455,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a new matrix that is this matrix rotated 180 degrees.
-     * This is equivalent to flipping both horizontally and vertically, reversing the
-     * order of all elements. The resulting matrix has the same dimensions as the original.
-     * Creates a new matrix; the original matrix is not modified.
+     * Returns a copy of this matrix rotated 180 degrees.
+     * The element at {@code (i, j)} appears at {@code (rowCount - 1 - i, columnCount - 1 - j)} in the result.
+     * This is equivalent to {@code rotate90().rotate90()}.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2577,8 +2476,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.wrap(new boolean[3][0]).rotate180().columnCount();   // returns 0
      * }</pre>
      *
-     * @return a new matrix rotated 180 degrees (preserving {@code 0 x N} and {@code N x 0} shapes),
-     *         or the shared {@link #empty()} instance if this matrix is {@code 0 x 0}
+     * @return a matrix of shape {@code rowCount x columnCount} with independent rows
      * @see #rotate90()
      * @see #rotate270()
      */
@@ -2611,10 +2509,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a new matrix that is this matrix rotated 270 degrees clockwise (or 90 degrees counter-clockwise).
-     * The resulting matrix has dimensions swapped (rows become columns), with the first
-     * row of the result being the last column of the original read from top to bottom.
-     * Creates a new matrix; the original matrix is not modified.
+     * Returns a copy of this matrix rotated 270 degrees clockwise (90 degrees counterclockwise).
+     * The element at {@code (i, j)} appears at {@code (columnCount - 1 - j, i)} in the result.
+     * The dimensions swap even for empty matrices, so {@code 0 x N} becomes {@code N x 0} and vice versa.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2633,9 +2531,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.wrap(new boolean[3][0]).rotate270().isEmpty();   // returns true (3 x 0 becomes 0 x 3)
      * }</pre>
      *
-     * @return a new matrix rotated 270 degrees clockwise (dimensions {@code columnCount × rowCount});
-     *         an {@code N x 0} matrix becomes {@code 0 x N}, a {@code 0 x N} matrix becomes {@code N x 0},
-     *         and a {@code 0 x 0} matrix returns the shared {@link #empty()} instance
+     * @return a matrix of shape {@code columnCount x rowCount} with independent rows
      * @see #rotate90()
      * @see #rotate180()
      * @see #transpose()
@@ -2646,9 +2542,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a new matrix that is the transpose of this matrix.
-     * The element at position {@code (i, j)} in this matrix appears at position {@code (j, i)}
-     * in the result. The resulting matrix has dimensions swapped: {@code columnCount x rowCount}.
+     * Returns the transpose of this matrix.
+     * The element at {@code (i, j)} appears at {@code (j, i)} in the result.
+     * The dimensions swap even for empty matrices, so {@code 0 x N} becomes {@code N x 0} and vice versa.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2668,8 +2565,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.wrap(new boolean[3][0]).transpose().columnCount();  // returns 3 (N x 0 -> 0 x N)
      * }</pre>
      *
-     * @return a new matrix with dimensions {@code columnCount × rowCount}; an {@code N x 0} matrix becomes {@code 0 x N},
-     *         a {@code 0 x N} matrix becomes {@code N x 0}, and a {@code 0 x 0} matrix returns the shared {@link #empty()} instance
+     * @return a matrix of shape {@code columnCount x rowCount} with independent rows
+     * @see #rotate90()
+     * @see #rotate270()
      */
     @Override
     public BooleanMatrix transpose() {
@@ -2756,13 +2654,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Reshapes this matrix to the specified dimensions.
-     * Elements are read from the original matrix in row-major order (row by row, left to right)
-     * and placed into the new matrix shape in the same order. The new shape must have at least
-     * as many total elements as the original ({@code (long) newRowCount * newColumnCount >= elementCount()}).
-     *
-     * <p>If the new shape has greater capacity than the number of source elements, trailing positions
-     * in the result are left as {@code false}. The original matrix is not modified.</p>
+     * Returns a matrix with the requested shape, preserving all elements in row-major order.
+     * The requested shape must satisfy {@code (long) newRowCount * newColumnCount >= elementCount()}.
+     * Trailing cells are filled with {@code false}.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2778,12 +2673,14 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * matrix.reshapeAndPad(-1, 4);                         // throws IllegalArgumentException (negative dimension)
      * }</pre>
      *
-     * @param newRowCount the number of rows in the reshaped matrix; must be non-negative
-     * @param newColumnCount the number of columns in the reshaped matrix; must be non-negative
-     * @return a new {@code BooleanMatrix} with the specified dimensions (preserving {@code 0 x N} and {@code N x 0} shapes),
-     *         or the shared {@link #empty()} instance if both dimensions are zero
-     * @throws IllegalArgumentException if {@code newRowCount} or {@code newColumnCount} is negative, or if the new shape is too small
-     *         to hold every existing element
+     * @param newRowCount the non-negative number of rows in the result
+     * @param newColumnCount the non-negative number of columns in the result
+     * @return a matrix of shape {@code newRowCount x newColumnCount} with independent rows
+     * @throws IllegalArgumentException if either dimension is negative or the requested shape is too small
+     *         to hold all existing elements
+     * @see #reshape(int, int)
+     * @see #reshapeAndPadToColumnCount(int)
+     * @see #resize(int, int)
      */
     @Override
     public BooleanMatrix reshapeAndPad(final int newRowCount, final int newColumnCount) throws IllegalArgumentException {
@@ -2880,8 +2777,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Repeats each element in the matrix the specified number of times in both dimensions.
-     * Each element is expanded into a {@code rowRepeats × columnRepeats} block.
+     * Returns a matrix in which each element expands into a {@code rowRepeats x columnRepeats} block.
+     * Each dimension scales independently, even when the other dimension is zero.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2899,12 +2797,11 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * matrix.repeatElements(1, 0);   // throws IllegalArgumentException (columnRepeats not positive)
      * }</pre>
      *
-     * @param rowRepeats number of times to repeat each element vertically; must be {@code > 0}
-     * @param columnRepeats number of times to repeat each element horizontally; must be {@code > 0}
-     * @return a new {@code BooleanMatrix} with dimensions {@code (rowCount * rowRepeats) × (columnCount * columnRepeats)}
-     *         (preserving multiplied {@code 0 x N} and {@code N x 0} shapes), or the shared {@link #empty()} instance if this matrix is {@code 0 x 0}
-     * @throws IllegalArgumentException if {@code rowRepeats} or {@code columnRepeats} is not positive,
-     *         or if either resulting dimension would overflow {@code Integer.MAX_VALUE}
+     * @param rowRepeats the positive number of rows in each block
+     * @param columnRepeats the positive number of columns in each block
+     * @return a matrix of shape {@code (rowCount * rowRepeats) x (columnCount * columnRepeats)} with independent rows
+     * @throws IllegalArgumentException if either repeat count is less than one or a resulting dimension exceeds
+     *         {@code Integer.MAX_VALUE}
      * @see #repeatMatrix(int, int)
      * @see <a href="https://www.mathworks.com/help/matlab/ref/repelem.html">MATLAB repelem function</a>
      */
@@ -2965,10 +2862,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Repeats the entire matrix the specified number of times in both dimensions.
-     * The matrix is repeated {@code rowRepeats} times vertically and {@code columnRepeats} times horizontally.
-     *
-     * <p>Zero-row or zero-column matrices retain the multiplied dimensions, even though they contain no cells.</p>
+     * Returns a matrix formed by tiling this entire matrix {@code rowRepeats} times vertically
+     * and {@code columnRepeats} times horizontally.
+     * Each dimension scales independently, even when the other dimension is zero.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2986,12 +2883,11 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * matrix.repeatMatrix(1, 0);   // throws IllegalArgumentException (columnRepeats not positive)
      * }</pre>
      *
-     * @param rowRepeats number of times to repeat the matrix vertically; must be {@code > 0}
-     * @param columnRepeats number of times to repeat the matrix horizontally; must be {@code > 0}
-     * @return a new {@code BooleanMatrix} with dimensions {@code (rowCount * rowRepeats) × (columnCount * columnRepeats)}
-     *         (preserving multiplied {@code 0 x N} and {@code N x 0} shapes), or the shared {@link #empty()} instance if this matrix is {@code 0 x 0}
-     * @throws IllegalArgumentException if {@code rowRepeats} or {@code columnRepeats} is not positive,
-     *         or if either resulting dimension would overflow {@code Integer.MAX_VALUE}
+     * @param rowRepeats the positive number of times to repeat the matrix vertically
+     * @param columnRepeats the positive number of times to repeat the matrix horizontally
+     * @return a matrix of shape {@code (rowCount * rowRepeats) x (columnCount * columnRepeats)} with independent rows
+     * @throws IllegalArgumentException if either repeat count is less than one or a resulting dimension exceeds
+     *         {@code Integer.MAX_VALUE}
      * @see #repeatElements(int, int)
      * @see <a href="https://www.mathworks.com/help/matlab/ref/repmat.html">MATLAB repmat function</a>
      */
@@ -3034,8 +2930,11 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a new {@link BooleanList} containing all elements of this matrix in row-major order.
-     * The returned list owns its data; modifications to it do not affect this matrix.
+     * Returns a list of all elements in row-major order.
+     * The list has independent storage. Replacing an entry in the list leaves the matrix unchanged.
+     *
+     * <p>For a single pass over the elements, {@link #rowMajorStream()} avoids allocating
+     * storage for the entire list.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3048,9 +2947,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.empty().flatten().size();   // returns 0
      * }</pre>
      *
-     * @return a new {@code BooleanList} of all elements in row-major order
-     * @throws IllegalStateException if {@code (long) rowCount * columnCount > Integer.MAX_VALUE}
+     * @return a list of {@link #elementCount()} elements in row-major order
+     * @throws IllegalStateException if {@code elementCount()} exceeds {@link Integer#MAX_VALUE}
      * @see #rowMajorStream()
+     * @see #mutateViaFlatArray(Throwables.Consumer)
      */
     @Override
     public BooleanList flatten() throws IllegalStateException {
@@ -3077,17 +2977,13 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Exposes the elements of this matrix to {@code action} as a single one-dimensional array
-     * laid out in row-major order, then propagates any modifications back into the matrix.
+     * Passes a temporary array of all elements in row-major order to {@code action}.
+     * If the action returns normally, the matrix copies the values back in the same order.
+     * If the action throws, the matrix skips this step. Changes made directly through other
+     * references to the matrix remain in effect.
      *
-     * <p>This enables operations that need all matrix elements together (e.g., sorting all
-     * elements across the entire matrix). The shape of this matrix is preserved; only element
-     * values change.</p>
-     *
-     * <p>The action receives a temporary array. Its mutations are copied back only if the action
-     * returns normally; if the action throws, those mutations are discarded. An action is not invoked
-     * when this matrix has zero rows, while an {@code n x 0} matrix with {@code n > 0} invokes it once
-     * with an empty array.</p>
+     * <p>A matrix with no rows skips the action. A matrix with at least one row and no columns
+     * calls the action once with a zero-length array.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3104,11 +3000,12 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * // seen[0] is still 4
      * }</pre>
      *
-     * @param <E> the type of exception that the operation may throw
-     * @param action the operation to apply to the temporary flattened array; must not be {@code null}
+     * @param <E> the type of exception the action may throw
+     * @param action the action to perform on the temporary array
      * @throws IllegalArgumentException if {@code action} is {@code null}
      * @throws IllegalStateException if {@code elementCount()} exceeds {@link Integer#MAX_VALUE}
-     * @throws E if {@code action} throws while modifying the temporary flattened array
+     * @throws E if {@code action} throws while processing the array
+     * @see #flatten()
      * @see Arrays#mutateViaFlatArray(boolean[][], Throwables.Consumer)
      */
     @Override
@@ -3140,8 +3037,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Performs element-wise logical AND of this matrix with another matrix.
-     * The matrices must have the same dimensions. The original matrices are not modified.
+     * Applies logical AND to corresponding cells of this matrix and {@code other}.
+     * The matrices must have the same shape. Both inputs remain unchanged.
      *
      * <p>The operation may be performed in parallel for large matrices.</p>
      *
@@ -3158,10 +3055,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * a.and(BooleanMatrix.wrap(new boolean[][] {{true}}));           // throws IllegalArgumentException (shape mismatch)
      * }</pre>
      *
-     * @param other the matrix to AND with this matrix
-     * @return a new {@code BooleanMatrix} containing the element-wise logical AND (preserving {@code 0 x N} and {@code N x 0} shapes),
-     *         or the shared {@link #empty()} instance if both matrices are {@code 0 x 0}
-     * @throws IllegalArgumentException if {@code other} is {@code null} or the matrices have different dimensions
+     * @param other the right operand, with the same shape as this matrix
+     * @return the element-wise logical AND with the same shape as the inputs,
+     *         or {@link #empty()} for a {@code 0 x 0} result
+     * @throws IllegalArgumentException if {@code other} is {@code null} or has a different shape
      * @see #or(BooleanMatrix)
      * @see #xor(BooleanMatrix)
      * @see #zipWith(BooleanMatrix, Throwables.BooleanBinaryOperator)
@@ -3215,8 +3112,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Performs element-wise logical OR of this matrix with another matrix.
-     * The matrices must have the same dimensions. The original matrices are not modified.
+     * Applies logical OR to corresponding cells of this matrix and {@code other}.
+     * The matrices must have the same shape. Both inputs remain unchanged.
      *
      * <p>The operation may be performed in parallel for large matrices.</p>
      *
@@ -3233,10 +3130,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * a.or(BooleanMatrix.wrap(new boolean[][] {{true}}));           // throws IllegalArgumentException (shape mismatch)
      * }</pre>
      *
-     * @param other the matrix to OR with this matrix
-     * @return a new {@code BooleanMatrix} containing the element-wise logical OR (preserving {@code 0 x N} and {@code N x 0} shapes),
-     *         or the shared {@link #empty()} instance if both matrices are {@code 0 x 0}
-     * @throws IllegalArgumentException if {@code other} is {@code null} or the matrices have different dimensions
+     * @param other the right operand, with the same shape as this matrix
+     * @return the element-wise logical OR with the same shape as the inputs,
+     *         or {@link #empty()} for a {@code 0 x 0} result
+     * @throws IllegalArgumentException if {@code other} is {@code null} or has a different shape
      * @see #and(BooleanMatrix)
      * @see #xor(BooleanMatrix)
      * @see #zipWith(BooleanMatrix, Throwables.BooleanBinaryOperator)
@@ -3287,8 +3184,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Performs element-wise logical XOR of this matrix with another matrix.
-     * The matrices must have the same dimensions. The original matrices are not modified.
+     * Applies logical XOR to corresponding cells of this matrix and {@code other}.
+     * The matrices must have the same shape. Both inputs remain unchanged.
      *
      * <p>The operation may be performed in parallel for large matrices.</p>
      *
@@ -3305,10 +3202,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * a.xor(BooleanMatrix.wrap(new boolean[][] {{true}}));           // throws IllegalArgumentException (shape mismatch)
      * }</pre>
      *
-     * @param other the matrix to XOR with this matrix
-     * @return a new {@code BooleanMatrix} containing the element-wise logical XOR (preserving {@code 0 x N} and {@code N x 0} shapes),
-     *         or the shared {@link #empty()} instance if both matrices are {@code 0 x 0}
-     * @throws IllegalArgumentException if {@code other} is {@code null} or the matrices have different dimensions
+     * @param other the right operand, with the same shape as this matrix
+     * @return the element-wise logical XOR with the same shape as the inputs,
+     *         or {@link #empty()} for a {@code 0 x 0} result
+     * @throws IllegalArgumentException if {@code other} is {@code null} or has a different shape
      * @see #and(BooleanMatrix)
      * @see #or(BooleanMatrix)
      * @see #zipWith(BooleanMatrix, Throwables.BooleanBinaryOperator)
@@ -3705,12 +3602,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Stacks this matrix vertically with another matrix (vertical concatenation).
-     * The matrices must have the same number of columns. The result has rows from this matrix
-     * on top and rows from the other matrix below.
-     *
-     * <p>This operation is also known as vertical concatenation or rbind (bind by rows).
-     * Creates a new matrix; the original matrices are not modified.</p>
+     * Returns a matrix formed by placing {@code other} below this matrix.
+     * The matrices must have the same column count. The result has independent rows.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3730,12 +3624,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * top.stackVertically(BooleanMatrix.wrap(new boolean[][] {{true}}));   // throws IllegalArgumentException (column mismatch)
      * }</pre>
      *
-     * @param other the matrix to stack below this matrix (must have the same column count)
-     * @return a new {@code BooleanMatrix} with dimensions {@code (this.rowCount + other.rowCount) × this.columnCount}
-     *         (preserving {@code 0 x N} and {@code N x 0} shapes), or the shared {@link #empty()} instance if the result is {@code 0 x 0}
-     * @throws IllegalArgumentException if {@code other} is {@code null}, if
-     *         {@code this.columnCount != other.columnCount}, or if the merged row count would
-     *         overflow {@code Integer.MAX_VALUE}
+     * @param other the matrix to place below this matrix
+     * @return a matrix of shape {@code (rowCount + other.rowCount) x columnCount}
+     * @throws IllegalArgumentException if {@code other} is {@code null}, has a different column count,
+     *         or the combined row count exceeds {@code Integer.MAX_VALUE}
      * @see #stackHorizontally(BooleanMatrix)
      */
     @Override
@@ -3761,12 +3653,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Stacks this matrix horizontally with another matrix (horizontal concatenation).
-     * The matrices must have the same number of rows. The result has columns from this matrix
-     * on the left and columns from the other matrix on the right.
-     *
-     * <p>This operation is also known as horizontal concatenation or cbind (bind by columns).
-     * Creates a new matrix; the original matrices are not modified.</p>
+     * Returns a matrix formed by placing {@code other} to the right of this matrix.
+     * The matrices must have the same row count. The result has independent rows.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3786,12 +3675,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * left.stackHorizontally(BooleanMatrix.wrap(new boolean[][] {{true}}));    // throws IllegalArgumentException (row mismatch)
      * }</pre>
      *
-     * @param other the matrix to stack to the right of this matrix (must have the same row count)
-     * @return a new {@code BooleanMatrix} with dimensions {@code this.rowCount × (this.columnCount + other.columnCount)}
-     *         (preserving {@code 0 x N} and {@code N x 0} shapes), or the shared {@link #empty()} instance if the result is {@code 0 x 0}
-     * @throws IllegalArgumentException if {@code other} is {@code null}, if
-     *         {@code this.rowCount != other.rowCount}, or if the merged column count would
-     *         overflow {@code Integer.MAX_VALUE}
+     * @param other the matrix to place to the right of this matrix
+     * @return a matrix of shape {@code rowCount x (columnCount + other.columnCount)}
+     * @throws IllegalArgumentException if {@code other} is {@code null}, has a different row count,
+     *         or the combined column count exceeds {@code Integer.MAX_VALUE}
      * @see #stackVertically(BooleanMatrix)
      */
     @Override
@@ -3819,12 +3706,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Converts this primitive boolean matrix to a boxed {@link Matrix Matrix&lt;Boolean&gt;}.
-     * Each {@code boolean} value is converted to its corresponding {@code Boolean} wrapper object.
-     *
-     * <p>This conversion is useful when you need to work with APIs that require
-     * object types rather than primitives, or when you need {@code null} values in the matrix.
-     * Note that boxing incurs memory overhead and may impact performance.</p>
+     * Returns a {@code Matrix<Boolean>} containing the boxed values of this matrix.
+     * The conversion preserves both dimensions and may run in parallel.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3838,8 +3721,6 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      *
      * BooleanMatrix.empty().boxed().isEmpty();   // returns true
      * }</pre>
-     *
-     * <p>The operation may be performed in parallel for large matrices.</p>
      *
      * @return a new {@code Matrix<Boolean>} with independent rows and the same shape and values,
      *         retaining {@code Boolean.class} as its element type even when empty
@@ -3884,10 +3765,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Converts this {@code BooleanMatrix} to an {@link IntMatrix} by mapping {@code false} to {@code 0}
-     * and {@code true} to {@code 1}.
+     * Converts each cell to {@code int} and returns the result in an {@link IntMatrix}.
+     * The value {@code false} becomes {@code 0} and {@code true} becomes {@code 1}.
      *
-     * <p>The operation may be performed in parallel for large matrices.</p>
+     * <p>The conversion preserves both dimensions and may run in parallel.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3899,8 +3780,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.empty().toIntMatrix().isEmpty();   // returns true
      * }</pre>
      *
-     * @return a new {@link IntMatrix} of the same shape with {@code 0} for {@code false} and {@code 1} for {@code true}
-     *         (preserving {@code 0 x N} and {@code N x 0} shapes), or {@link IntMatrix#empty()} if this matrix is {@code 0 x 0}
+     * @return a matrix with the same shape and independent rows, or {@link IntMatrix#empty()} for a {@code 0 x 0} input
      * @see #boxed()
      */
     public IntMatrix toIntMatrix() {
@@ -3944,14 +3824,14 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Performs element-wise operation on two matrices using a binary operator.
-     * The matrices must have the same dimensions. Corresponding elements from both matrices
-     * are combined using the provided function to produce the result matrix.
+     * Combines corresponding cells of two matrices of the same shape.
+     * At each position, {@code zipFunction} receives the values from
+     * this matrix and {@code other}, in that order. The result has independent rows.
      *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
-     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
-     * If {@code zipFunction} throws, sequential traversal stops at the failing call; during parallel execution, other callbacks may already
-     * be running when a failure occurs. Creates a new matrix; the original matrices are not modified.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code zipFunction} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3969,17 +3849,17 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * a.zipWith(b, (Throwables.BooleanBinaryOperator<RuntimeException>) null); // throws IllegalArgumentException (null function)
      * }</pre>
      *
-     * @param <E> the type of exception that the function may throw
-     * @param other the second matrix (must have the same dimensions as this matrix)
-     * @param zipFunction the binary operator to apply to corresponding elements; receives the
-     *                    element from this matrix as first argument and the element from
-     *                    {@code other} as second argument
-     * @return a new {@code BooleanMatrix} with the results of the element-wise operation (preserving {@code 0 x N} and {@code N x 0} shapes),
-     *         or the shared {@link #empty()} instance if both matrices are {@code 0 x 0}
-     * @throws IllegalArgumentException if {@code other} is {@code null} or its shape differs from this matrix's shape,
-     *         or if {@code zipFunction} is {@code null}
-     * @throws E if {@code zipFunction} throws while combining corresponding matrix elements
+     * @param <E> the type of exception the zip function may throw
+     * @param other the second matrix
+     * @param zipFunction the function to apply to corresponding values
+     * @return a matrix of the combined values with the same shape as the inputs,
+     *         or {@link #empty()} for a {@code 0 x 0} result
+     * @throws IllegalArgumentException if an input matrix or {@code zipFunction} is {@code null} or the shapes differ
+     * @throws E if {@code zipFunction} throws while combining values
      * @see #zipWith(BooleanMatrix, BooleanMatrix, Throwables.BooleanTernaryOperator)
+     * @see #and(BooleanMatrix)
+     * @see #or(BooleanMatrix)
+     * @see #xor(BooleanMatrix)
      */
     public <E extends Exception> BooleanMatrix zipWith(final BooleanMatrix other, final Throwables.BooleanBinaryOperator<E> zipFunction)
             throws IllegalArgumentException, E {
@@ -4035,17 +3915,14 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Performs element-wise operation on three matrices using a ternary operator.
-     * All matrices must have the same dimensions. Corresponding elements from all three matrices
-     * are combined using the provided function to produce the result matrix.
+     * Combines corresponding cells of three matrices of the same shape.
+     * At each position, {@code zipFunction} receives the values from
+     * this matrix, {@code other} and {@code third}, in that order. The result has independent rows.
      *
-     * <p>This is useful for operations that combine three matrices, such as majority vote,
-     * conditional selection, or other three-operand logical expressions.</p>
-     *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. If parallelized, the supplied function must be thread-safe.
-     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
-     * If {@code zipFunction} throws, sequential traversal stops at the failing call; during parallel execution, other callbacks may already
-     * be running when a failure occurs. Creates a new matrix; the original matrices are not modified.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code zipFunction} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4064,18 +3941,14 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * a.zipWith(b, BooleanMatrix.wrap(new boolean[][] {{true}}), (x, y, z) -> x); // throws IllegalArgumentException (shape mismatch)
      * }</pre>
      *
-     * @param <E> the type of exception that the function may throw
-     * @param other the second matrix (must have the same dimensions as this matrix)
-     * @param third the third matrix (must have the same dimensions as this matrix)
-     * @param zipFunction the ternary operator to apply to corresponding elements; receives the
-     *                    element from this matrix as first argument, the element from {@code other}
-     *                    as second argument, and the element from {@code third} as third argument
-     * @return a new {@code BooleanMatrix} with the results of the element-wise operation (preserving {@code 0 x N} and {@code N x 0} shapes),
-     *         or the shared {@link #empty()} instance if all three matrices are {@code 0 x 0}
-     * @throws IllegalArgumentException if {@code other} is {@code null} or its shape differs from this matrix's shape,
-     *         if {@code third} is {@code null} or its shape differs from this matrix's shape,
-     *         or if {@code zipFunction} is {@code null}
-     * @throws E if {@code zipFunction} throws while combining corresponding matrix elements
+     * @param <E> the type of exception the zip function may throw
+     * @param other the second matrix
+     * @param third the third matrix
+     * @param zipFunction the function to apply to corresponding values
+     * @return a matrix of the combined values with the same shape as the inputs,
+     *         or {@link #empty()} for a {@code 0 x 0} result
+     * @throws IllegalArgumentException if an input matrix or {@code zipFunction} is {@code null} or the shapes differ
+     * @throws E if {@code zipFunction} throws while combining values
      * @see #zipWith(BooleanMatrix, Throwables.BooleanBinaryOperator)
      */
     public <E extends Exception> BooleanMatrix zipWith(final BooleanMatrix other, final BooleanMatrix third,
@@ -4135,17 +4008,12 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a stream of Boolean values from the main diagonal (upper-left to lower-right).
-     * Rectangular matrices are supported; the stream length is {@code min(rowCount, columnCount)}.
-     *
-     * <p>This method streams the diagonal elements starting from position (0,0) and
-     * proceeding for {@code min(rowCount, columnCount)} positions.
-     * This is useful for operations on diagonal matrices or extracting diagonal elements.
-     * Because there is no primitive {@code BooleanStream}, this returns a {@code Stream<Boolean>}
-     * with boxed values.</p>
-     *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does not
-     * snapshot cell values. Changes made before an element is read are visible in the traversal.</p>
+     * Returns a stream of the main diagonal elements in top-to-bottom order.
+     * The diagonal starts at the upper-left corner and follows {@code (i, i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
+     * The stream contains boxed {@code Boolean} values.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4162,8 +4030,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * wide.mainDiagonalStream().toList();   // returns [true]
      * }</pre>
      *
-     * @return a {@code Stream<Boolean>} containing the diagonal elements from top-left toward the lower-right,
-     *         or an empty stream if the matrix has no diagonal
+     * @return a stream of {@code min(rowCount, columnCount)} elements, empty if either dimension is zero
+     * @see #mainDiagonalCopy()
+     * @see #mainDiagonalPoints()
      */
     @Override
     public Stream<Boolean> mainDiagonalStream() {
@@ -4187,17 +4056,12 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a stream of Boolean values from the anti-diagonal (upper-right to lower-left).
-     * Rectangular matrices are supported; the stream length is {@code min(rowCount, columnCount)}.
-     *
-     * <p>This method streams the anti-diagonal elements starting at
-     * {@code (0,columnCount-1)} and moving one row down and one column left.
-     * This is useful for operations involving the secondary diagonal of a matrix.
-     * Because there is no primitive {@code BooleanStream}, this returns a {@code Stream<Boolean>}
-     * with boxed values.</p>
-     *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does not
-     * snapshot cell values. Changes made before an element is read are visible in the traversal.</p>
+     * Returns a stream of the anti-diagonal elements in top-to-bottom order.
+     * The diagonal starts at the upper-right corner and follows {@code (i, columnCount - 1 - i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
+     * The stream contains boxed {@code Boolean} values.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4214,8 +4078,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * wide.antiDiagonalStream().toList();   // returns [true]
      * }</pre>
      *
-     * @return a {@code Stream<Boolean>} containing the anti-diagonal elements from top-right toward the lower-left,
-     *         or an empty stream if the matrix has no diagonal
+     * @return a stream of {@code min(rowCount, columnCount)} elements, empty if either dimension is zero
+     * @see #antiDiagonalCopy()
+     * @see #antiDiagonalPoints()
      */
     @Override
     public Stream<Boolean> antiDiagonalStream() {
@@ -4325,18 +4190,14 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a stream of all elements in this matrix, traversed in row-major order (left to right, top to bottom).
-     * Elements are streamed row by row from left to right, starting from the
-     * top-left corner and proceeding to the bottom-right corner.
+     * Returns a stream of all elements in row-major order.
+     * The stream visits rows from top to bottom and reads each row from left to right.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
+     * The stream contains boxed {@code Boolean} values.
      *
-     * <p>This method is useful for processing all matrix elements sequentially
-     * without concern for their row/column positions. Because there is no primitive
-     * {@code BooleanStream}, this returns a {@code Stream<Boolean>} with boxed values.</p>
-     *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does not
-     * snapshot cell values. Changes made before an element is read are visible in the traversal.
-     * Calling {@code toArray()} or {@code toList()} directly on this stream throws {@link IllegalStateException}
-     * if more than {@link Integer#MAX_VALUE} elements remain.</p>
+     * <p>Calling {@code toArray()} or {@code toList()} directly on this stream throws
+     * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4348,7 +4209,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.empty().rowMajorStream().count();   // returns 0 (empty stream)
      * }</pre>
      *
-     * @return a {@code Stream<Boolean>} of all elements in row-major order, or an empty stream if the matrix is empty
+     * @return a stream of the elements, empty if the matrix is empty
+     * @see #rowMajorStream(int, int)
+     * @see #rowStreams()
+     * @see #rowMajorPoints()
      */
     @Override
     public Stream<Boolean> rowMajorStream() {
@@ -4356,18 +4220,14 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a stream of elements from a range of rows in row-major order.
-     * Elements are streamed row by row from the starting row (inclusive) to
-     * the ending row (exclusive), with each row streamed from left to right.
+     * Returns a stream of elements from the rows in {@code [fromRowIndex, toRowIndex)} in row-major order.
+     * The stream visits rows from top to bottom and reads each row from left to right.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
+     * The stream contains boxed {@code Boolean} values.
      *
-     * <p>This method allows for efficient processing of a subset of matrix rows.
-     * The stream maintains the row-major order, meaning all elements from one row
-     * are streamed before moving to the next row.</p>
-     *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does not
-     * snapshot cell values. Changes made before an element is read are visible in the traversal.
-     * Calling {@code toArray()} or {@code toList()} directly on this stream throws {@link IllegalStateException}
-     * if more than {@link Integer#MAX_VALUE} elements remain.</p>
+     * <p>Calling {@code toArray()} or {@code toList()} directly on this stream throws
+     * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4386,9 +4246,12 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      *
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
-     * @return a {@code Stream<Boolean>} of elements from the specified row range, or an empty stream if the range or matrix is empty
+     * @return a stream of the selected elements, empty if the range or the matrix is empty
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
      *         or {@code fromRowIndex > toRowIndex}
+     * @see #rowMajorStream()
+     * @see #rowStreams(int, int)
+     * @see #rowMajorPoints(int, int)
      */
     @Override
     public Stream<Boolean> rowMajorStream(final int fromRowIndex, final int toRowIndex) throws IndexOutOfBoundsException {
@@ -4558,18 +4421,14 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a stream of all elements in this matrix, traversed in column-major order (top to bottom, left to right).
-     * Elements are streamed column by column from top to bottom, starting from
-     * the leftmost column and proceeding to the rightmost column.
+     * Returns a stream of all elements in column-major order.
+     * The stream visits columns from left to right and reads each column from top to bottom.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
+     * The stream contains boxed {@code Boolean} values.
      *
-     * <p>This method provides an alternative way to iterate through matrix
-     * elements compared to the row-major order of {@link #rowMajorStream()}. Because there is no primitive
-     * {@code BooleanStream}, this returns a {@code Stream<Boolean>} with boxed values.</p>
-     *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does not
-     * snapshot cell values. Changes made before an element is read are visible in the traversal.
-     * Calling {@code toArray()} or {@code toList()} directly on this stream throws {@link IllegalStateException}
-     * if more than {@link Integer#MAX_VALUE} elements remain.</p>
+     * <p>Calling {@code toArray()} or {@code toList()} directly on this stream throws
+     * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4581,7 +4440,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.empty().columnMajorStream().count();   // returns 0 (empty stream)
      * }</pre>
      *
-     * @return a {@code Stream<Boolean>} of all elements in column-major order, or an empty stream if the matrix is empty
+     * @return a stream of the elements, empty if the matrix is empty
+     * @see #columnMajorStream(int, int)
+     * @see #columnStreams()
+     * @see #columnMajorPoints()
      */
     @Override
     public Stream<Boolean> columnMajorStream() {
@@ -4589,17 +4451,14 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a stream of elements from a range of columns in column-major order.
-     * Elements are streamed column by column from the starting column (inclusive)
-     * to the ending column (exclusive), with each column streamed from top to bottom.
+     * Returns a stream of elements from the columns in {@code [fromColumnIndex, toColumnIndex)} in column-major order.
+     * The stream visits columns from left to right and reads each column from top to bottom.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
+     * The stream contains boxed {@code Boolean} values.
      *
-     * <p>This method allows for efficient processing of a
-     * subset of matrix columns in column-major order.</p>
-     *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does not
-     * snapshot cell values. Changes made before an element is read are visible in the traversal.
-     * Calling {@code toArray()} or {@code toList()} directly on this stream throws {@link IllegalStateException}
-     * if more than {@link Integer#MAX_VALUE} elements remain.</p>
+     * <p>Calling {@code toArray()} or {@code toList()} directly on this stream throws
+     * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4617,10 +4476,12 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      *
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @return a {@code Stream<Boolean>} of elements from the specified column range in column-major order,
-     *         or an empty stream if the range or matrix is empty
+     * @return a stream of the selected elements, empty if the range or the matrix is empty
      * @throws IndexOutOfBoundsException if {@code fromColumnIndex < 0}, {@code toColumnIndex > columnCount},
      *         or {@code fromColumnIndex > toColumnIndex}
+     * @see #columnMajorStream()
+     * @see #columnStreams(int, int)
+     * @see #columnMajorPoints(int, int)
      */
     @Override
     public Stream<Boolean> columnMajorStream(final int fromColumnIndex, final int toColumnIndex) throws IndexOutOfBoundsException {
@@ -4838,20 +4699,16 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a stream of {@code Stream<Boolean>} objects, where each inner stream represents a complete row.
-     * This creates a stream of streams, allowing for row-by-row processing of the matrix.
+     * Returns one stream per row, from top to bottom.
+     * Each inner stream reads its row from left to right.
+     * Each value is boxed as a {@code Boolean}.
      *
-     * <p>This method is useful for operations that need to process entire rows as units,
-     * such as row-wise transformations, filtering rows based on conditions, or mapping
-     * rows to other values. Because there is no primitive {@code BooleanStream}, each inner
-     * stream is a {@code Stream<Boolean>} with boxed values.</p>
+     * <p>Each inner stream stays attached to the row array selected when the outer stream
+     * produces it, even after {@link #flipVerticallyInPlace()}. Changes to unread cells
+     * in that array remain visible.</p>
      *
-     * <p>This yields one stream per row. To instead stream the elements of a single row as one
-     * flat stream, use {@link #rowMajorStream(int, int) rowMajorStream(rowIndex, rowIndex + 1)}.</p>
-     *
-     * <p>Each nonempty inner stream stays attached to the row selected when the outer stream
-     * produces it. Later row swaps leave that choice unchanged. Updates to unconsumed cells
-     * in the selected row remain visible.</p>
+     * <p>For a single row as a flat stream, use
+     * {@link #rowMajorStream(int, int) rowMajorStream(rowIndex, rowIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4872,10 +4729,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.empty().rowStreams().count();   // returns 0 (empty stream)
      * }</pre>
      *
-     * @return a {@code Stream<Stream<Boolean>>}, one inner stream per row in the matrix,
-     *         or an empty stream when there are no rows (an {@code N x 0} matrix still yields one
-     *         empty stream per row)
+     * @return one stream per row, with empty inner streams when there are no columns
      * @see #rowMajorStream(int, int)
+     * @see #rowStreams(int, int)
+     * @see #rowPoints()
      */
     @Override
     public Stream<Stream<Boolean>> rowStreams() {
@@ -4883,15 +4740,16 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a stream of {@code Stream<Boolean>} objects for a range of rows.
-     * Each inner stream in the result represents a complete row within the specified range.
+     * Returns one stream per row in {@code [fromRowIndex, toRowIndex)}, from top to bottom.
+     * Each inner stream reads its row from left to right.
+     * Each value is boxed as a {@code Boolean}.
      *
-     * <p>This method allows for processing a subset of rows while maintaining the
-     * ability to work with complete rows as individual streams.</p>
+     * <p>Each inner stream stays attached to the row array selected when the outer stream
+     * produces it, even after {@link #flipVerticallyInPlace()}. Changes to unread cells
+     * in that array remain visible.</p>
      *
-     * <p>Each nonempty inner stream stays attached to the row selected when the outer stream
-     * produces it. Later row swaps leave that choice unchanged. Updates to unconsumed cells
-     * in the selected row remain visible.</p>
+     * <p>For a single row as a flat stream, use
+     * {@link #rowMajorStream(int, int) rowMajorStream(rowIndex, rowIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4913,11 +4771,12 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      *
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
-     * @return a {@code Stream<Stream<Boolean>>} for the specified row range,
-     *         or an empty stream if the range is empty (an {@code N x 0} matrix still yields one
-     *         empty stream per row in the range)
+     * @return one stream per selected row, with empty inner streams when there are no columns
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
      *         or {@code fromRowIndex > toRowIndex}
+     * @see #rowMajorStream(int, int)
+     * @see #rowStreams()
+     * @see #rowPoints(int, int)
      */
     @Override
     public Stream<Stream<Boolean>> rowStreams(final int fromRowIndex, final int toRowIndex) throws IndexOutOfBoundsException {
@@ -4937,19 +4796,15 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a stream of {@code Stream<Boolean>} objects, where each inner stream represents a complete column.
-     * This creates a stream of streams, allowing for column-by-column processing of the matrix.
+     * Returns one stream per column, from left to right.
+     * Each inner stream reads its column from top to bottom.
+     * Each value is boxed as a {@code Boolean}.
      *
-     * <p>This method is useful for operations that need to process
-     * entire columns as units, such as column-wise statistics, transformations, or filtering
-     * columns based on conditions. Because there is no primitive {@code BooleanStream}, each inner
-     * stream is a {@code Stream<Boolean>} with boxed values.</p>
+     * <p>Each inner stream reads its column from the matrix as it goes. Changes to unread
+     * cells and changes to row order, including {@link #flipVerticallyInPlace()}, remain visible.</p>
      *
-     * <p>This yields one stream per column. To instead stream the elements of a single column as one
-     * flat stream, use {@link #columnMajorStream(int, int) columnMajorStream(columnIndex, columnIndex + 1)}.</p>
-     *
-     * <p>Each inner stream reads its column from this matrix as it is consumed, so later cell changes
-     * and row swaps are visible.</p>
+     * <p>For a single column as a flat stream, use
+     * {@link #columnMajorStream(int, int) columnMajorStream(columnIndex, columnIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4970,8 +4825,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.empty().columnStreams().count();   // returns 0 (empty stream)
      * }</pre>
      *
-     * @return a {@code Stream<Stream<Boolean>>}, one inner stream per column in the matrix,
-     *         with empty inner streams when the matrix has no rows
+     * @return one stream per column, with empty inner streams when there are no rows
+     * @see #columnMajorStream(int, int)
+     * @see #columnStreams(int, int)
+     * @see #columnPoints()
      */
     @Override
     public Stream<Stream<Boolean>> columnStreams() {
@@ -4979,14 +4836,15 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a stream of {@code Stream<Boolean>} objects for a range of columns.
-     * Each inner stream in the result represents a complete column within the specified range.
+     * Returns one stream per column in {@code [fromColumnIndex, toColumnIndex)}, from left to right.
+     * Each inner stream reads its column from top to bottom.
+     * Each value is boxed as a {@code Boolean}.
      *
-     * <p>This method allows for processing a subset of columns
-     * while maintaining the ability to work with complete columns as individual streams.</p>
+     * <p>Each inner stream reads its column from the matrix as it goes. Changes to unread
+     * cells and changes to row order, including {@link #flipVerticallyInPlace()}, remain visible.</p>
      *
-     * <p>Each inner stream reads its column from this matrix as it is consumed, so later cell changes
-     * and row swaps are visible.</p>
+     * <p>For a single column as a flat stream, use
+     * {@link #columnMajorStream(int, int) columnMajorStream(columnIndex, columnIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5007,10 +4865,12 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      *
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @return a {@code Stream<Stream<Boolean>>} for the specified column range,
-     *         with empty inner streams when the matrix has no rows
+     * @return one stream per selected column, with empty inner streams when there are no rows
      * @throws IndexOutOfBoundsException if {@code fromColumnIndex < 0}, {@code toColumnIndex > columnCount},
      *         or {@code fromColumnIndex > toColumnIndex}
+     * @see #columnMajorStream(int, int)
+     * @see #columnStreams()
+     * @see #columnPoints(int, int)
      */
     @Override
     public Stream<Stream<Boolean>> columnStreams(final int fromColumnIndex, final int toColumnIndex) throws IndexOutOfBoundsException {
@@ -5046,20 +4906,13 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Performs the specified action for each element in this matrix.
-     * Elements are processed in row-major order (row by row, left to right) when executed sequentially.
+     * Calls {@code action} with the cell value
+     * for each cell in this matrix.
      *
-     * <p>The operation may be parallelized internally for large matrices to improve performance,
-     * based on internal heuristics. If parallelized, the order of execution is not guaranteed,
-     * but all elements are processed exactly once on successful completion. If parallelized,
-     * {@code action} must be thread-safe.</p>
-     *
-     * <p>If {@code action} throws, sequential traversal stops at the failing call. During parallel
-     * execution, other callbacks may already be running when a failure occurs.</p>
-     *
-     * <p><b>Note:</b> This method is for side-effect operations only (like printing, collecting,
-     * or accumulating). Use {@link #map(Throwables.BooleanUnaryOperator)} to create a new matrix,
-     * or {@link #updateAll(Throwables.BooleanUnaryOperator)} to modify this matrix in place.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code action} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5077,28 +4930,26 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.empty().forEach(value -> trueCount.incrementAndGet()); // no-op on empty matrix
      * }</pre>
      *
-     * @param <E> the type of exception that the action may throw
-     * @param action the action to be performed for each element; receives each element value
+     * @param <E> the type of exception the action may throw
+     * @param action the action to perform for each cell
      * @throws IllegalArgumentException if {@code action} is {@code null}
-     * @throws E if {@code action} throws while processing a matrix element
+     * @throws E if {@code action} throws while processing a cell
      * @see #forEach(int, int, int, int, Throwables.BooleanConsumer)
+     * @see #map(Throwables.BooleanUnaryOperator)
+     * @see #updateAll(Throwables.BooleanUnaryOperator)
      */
     public <E extends Exception> void forEach(final Throwables.BooleanConsumer<E> action) throws IllegalArgumentException, E {
         forEach(0, rowCount, 0, columnCount, action);
     }
 
     /**
-     * Performs the specified action for each element in the specified sub-matrix region.
-     * Elements are processed in row-major order within the specified bounds when executed sequentially.
+     * Calls {@code action} with the cell value
+     * for each cell in the specified rectangular region.
      *
-     * <p>This method allows for processing a rectangular subset of the matrix.
-     * The operation may be parallelized internally if the sub-matrix is large enough
-     * to benefit from parallel processing; if parallelized, the order in which elements are
-     * visited is unspecified and the action must be thread-safe, but every selected element is
-     * visited exactly once on successful completion.</p>
-     *
-     * <p>If {@code action} throws, sequential traversal stops at the failing call. During parallel
-     * execution, other callbacks may already be running when a failure occurs.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code action} must be thread-safe.
+     * On normal completion, each selected cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5122,17 +4973,18 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * matrix.forEach(0, 2, 0, 2, (Throwables.BooleanConsumer<RuntimeException>) null); // throws IllegalArgumentException (null action)
      * }</pre>
      *
-     * @param <E> the type of exception that the action may throw
+     * @param <E> the type of exception the action may throw
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @param action the action to be performed for each element in the sub-matrix
+     * @param action the action to perform for each selected cell
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
      *         {@code fromRowIndex > toRowIndex}, {@code fromColumnIndex < 0},
      *         {@code toColumnIndex > columnCount}, or {@code fromColumnIndex > toColumnIndex}
      * @throws IllegalArgumentException if {@code action} is {@code null}
-     * @throws E if {@code action} throws while processing a matrix element
+     * @throws E if {@code action} throws while processing a cell
+     * @see #forEach(Throwables.BooleanConsumer)
      */
     public <E extends Exception> void forEach(final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex,
             final Throwables.BooleanConsumer<E> action) throws IndexOutOfBoundsException, IllegalArgumentException, E {
@@ -5177,12 +5029,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a hash code value for this matrix.
-     * The hash code is computed from the deep contents of the internal two-dimensional array. A matrix
-     * with no rows but some columns has no contents to hash, so its column count participates instead, keeping
-     * {@code 0 x 3} and {@code 0 x 5} -- which {@code equals} distinguishes -- apart.
-     * Matrices with the same dimensions and element values will have equal hash codes,
-     * consistent with the {@link #equals(Object)} method.
+     * Returns a hash code based on the shape and values of this matrix.
+     * For a matrix with zero rows, the hash includes the logical column count.
+     * Changing a cell can change the hash code.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5195,7 +5044,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.empty().hashCode();                                               // returns 1 (stable hash of the empty matrix)
      * }</pre>
      *
-     * @return a hash code value for this matrix
+     * @return a hash code consistent with {@link #equals(Object)}
      */
     @Override
     public int hashCode() {
@@ -5219,9 +5068,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Compares this matrix to the specified object for equality.
-     * Returns {@code true} if and only if the given object is also a {@code BooleanMatrix} with the
-     * same dimensions and all corresponding elements are equal. Consistent with {@link #hashCode()}.
+     * Compares this matrix with the specified object by type, shape and cell values.
+     * Only another {@code BooleanMatrix} with the same dimensions and equal corresponding cells
+     * can be equal to this matrix. Both dimensions matter even when the matrices are empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5236,9 +5085,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * m1.equals("not a matrix");                                    // returns false
      * }</pre>
      *
-     * @param obj the object to compare with; may be {@code null}
-     * @return {@code true} if {@code obj} is a {@code BooleanMatrix} of the same shape and content,
-     *         {@code false} otherwise
+     * @param obj the object to compare with this matrix, possibly {@code null}
+     * @return {@code true} if the types, dimensions and corresponding values match
+     * @see #hashCode()
      */
     @Override
     public boolean equals(final Object obj) {
@@ -5268,13 +5117,12 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a string representation of this matrix in a compact two-dimensional array format.
-     * The output shows all matrix elements with rows enclosed in brackets and
-     * elements separated by commas and spaces; any zero-row matrix (including {@code 0 x 0} and
-     * {@code 0 x N}) renders as {@code "[]"}.
+     * Returns a compact representation of this matrix in two-dimensional array format.
+     * Each row is enclosed in brackets, with elements separated by a comma and a space.
+     * A matrix with no rows renders as {@code "[]"}. A matrix with no columns shows each
+     * empty row, for example {@code "[[], []]"} for a {@code 2 x 0} matrix.
      *
-     * <p>The format is suitable for debugging and logging. For pretty-printed output
-     * with each row on a separate line, use {@link #println()} instead.</p>
+     * <p>Use {@link #println()} to print each row on a separate line.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5285,7 +5133,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.empty().toString();   // returns "[]"
      * }</pre>
      *
-     * @return a string representation of this matrix in two-dimensional array format ({@code "[]"} when {@code rowCount == 0})
+     * @return the formatted matrix
      * @see #println()
      */
     @Override

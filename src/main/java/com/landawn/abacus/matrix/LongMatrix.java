@@ -41,13 +41,16 @@ import com.landawn.abacus.util.stream.Stream;
  * directions. Replacing a row in the caller's outer array leaves the matrix unchanged.
  * {@link #copyOf(long[]...)} copies each row separately, even when a row appears more than once.</p>
  *
- * <p>Row and column indexes start at zero. {@link #resize(int, int)} and
- * {@link #reshapeAndPad(int, int)} fill new cells with {@code 0L}. {@link #reshape(int, int)}
- * preserves the cell count.</p>
+ * <p>Row and column indexes start at zero. Row and column ranges include the start and
+ * exclude the end. {@link #rowView(int)} shares a row with the matrix.
+ * {@link #rowCopy(int)} and {@link #columnCopy(int)} return independent arrays.</p>
+ *
+ * <p>{@link #resize(int, int)} and {@link #reshapeAndPad(int, int)} fill new cells with
+ * {@code 0L}. {@link #reshape(int, int)} preserves the cell count.</p>
  *
  * <p>Maps and conversions allocate independent rows and preserve both dimensions, including
  * {@code 0 x N} and {@code N x 0}. A {@code 0 x 0} primitive result uses the result type's
- * shared {@link #empty()} instance.</p>
+ * shared empty instance, such as {@link #empty()} for this type.</p>
  *
  * <h2>Arithmetic and reductions</h2>
  *
@@ -101,11 +104,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     private static final LongMatrix EMPTY_LONG_MATRIX = new LongMatrix(new long[0][0]);
 
     /**
-     * Constructs a {@code LongMatrix} backed by the supplied two-dimensional array.
-     *
-     * <p><b>&#9888;&#65039; Shared rows:</b> The outer array is copied, but its row arrays are shared.
-     * Mutating a row element through either view is visible through the other; replacing a row in the
-     * caller's outer array is not. Call {@link #copy()} for independently owned rows.</p>
+     * Constructs a matrix that shares the supplied row arrays.
+     * The constructor copies the outer array. Replacing a row in {@code a} leaves the matrix
+     * unchanged. Changes to a shared row are visible to both the caller and the matrix.
+     * Use {@link #copyOf(long[]...)} for independent rows.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -119,9 +121,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * new LongMatrix(new long[][] {{1L}, {2L, 3L}}); // throws IllegalArgumentException (non-rectangular)
      * }</pre>
      *
-     * @param a the two-dimensional long array to wrap, must not be {@code null}
-     * @throws IllegalArgumentException if {@code a} is {@code null}, if any row of {@code a} is {@code null}, or if the rows have
-     *         different lengths (i.e. the array is not rectangular), or if two positions reference the same row array
+     * @param a the rectangular array of distinct rows to share
+     * @throws IllegalArgumentException if {@code a} or any row is {@code null}, the rows have different lengths,
+     *         or two positions reference the same row array
+     * @see #wrap(long[]...)
      */
     public LongMatrix(final long[][] a) throws IllegalArgumentException {
         super(a, long.class);
@@ -196,7 +199,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns the shared empty {@code 0x0} matrix instance.
+     * Returns the shared {@code 0 x 0} matrix.
+     * A matrix with only one zero dimension is also empty and retains its other dimension.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -207,18 +211,17 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * boolean sameSingleton = LongMatrix.empty() == LongMatrix.empty(); // true (shared singleton)
      * }</pre>
      *
-     * @return the shared empty {@code LongMatrix} singleton
+     * @return the shared {@code 0 x 0} matrix
+     * @see #isEmpty()
      */
     public static LongMatrix empty() {
         return EMPTY_LONG_MATRIX;
     }
 
     /**
-     * Wraps the supplied two-dimensional long array as {@code LongMatrix}.
-     *
-     * <p><b>&#9888;&#65039; Shared rows:</b> For a non-empty input, the outer array is copied while its
-     * row arrays remain shared. Cell changes are visible in both directions, but later row replacement
-     * in the caller's outer array is not. A zero-row input is canonicalized to the shared empty matrix.</p>
+     * Wraps the supplied rows in a matrix.
+     * The outer array is copied. Replacing a row in {@code a} leaves the matrix unchanged.
+     * Changes to a shared row are visible to both the caller and the matrix.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -231,10 +234,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.wrap(new long[][] {{1L, 2L}, {3L}}); // throws IllegalArgumentException (non-rectangular)
      * }</pre>
      *
-     * @param a the two-dimensional long array to wrap, or empty for an empty matrix; must not be {@code null}
-     * @return a new {@code LongMatrix} sharing {@code a}'s rows, or the shared empty matrix if {@code a} has no rows ({@code a.length == 0})
-     * @throws IllegalArgumentException if {@code a} is {@code null}, if any row of {@code a} is {@code null}, or if the rows have
-     *         different lengths (i.e. the array is not rectangular), or if two positions reference the same row array
+     * @param a the rectangular array of distinct rows to share
+     * @return a matrix sharing the supplied rows, or {@link #empty()} if {@code a} has no rows
+     * @throws IllegalArgumentException if {@code a} or any row is {@code null}, the rows have different lengths,
+     *         or two positions reference the same row array
      * @see #copyOf(long[]...)
      */
     public static LongMatrix wrap(final long[]... a) throws IllegalArgumentException {
@@ -243,12 +246,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Creates a {@code LongMatrix} from the supplied two-dimensional array.
-     *
-     * <p>For a non-empty input, unlike {@link #wrap(long[]...)}, which copies the outer array but shares the caller's rows, this factory clones
-     * every row and stores those clones in a newly allocated outer array. Subsequent modifications to {@code a} (or its rows)
-     * are therefore <b>not</b> visible through the returned matrix, and vice versa. A zero-row input is canonicalized to the
-     * shared empty matrix, so the identity of the supplied outer array is not retained.</p>
+     * Copies the supplied rows into a matrix with independent storage.
+     * Each row is copied separately, so the same input array can appear in multiple positions.
+     * Changing a cell in the input or the matrix leaves the other unchanged.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -261,13 +261,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.copyOf(new long[][] {{1L, 2L}, {3L}}); // throws IllegalArgumentException (non-rectangular)
      * }</pre>
      *
-     * <p>Because every row is cloned, an input that repeats the same row array is accepted here,
-     * while {@code wrap(...)} would reject it.</p>
-     *
-     * @param a the two-dimensional long array to copy, or empty for an empty matrix; must not be {@code null}
+     * @param a the rectangular array of rows to copy
      * @return a matrix with independent copies of the rows, or {@link #empty()} if {@code a} has no rows
-     * @throws IllegalArgumentException if {@code a} is {@code null}, if any row of {@code a} is {@code null}, or if the rows have
-     *         different lengths (i.e. the array is not rectangular)
+     * @throws IllegalArgumentException if {@code a} or any row is {@code null} or the rows have different lengths
      * @see #wrap(long[]...)
      * @see #copy()
      */
@@ -289,12 +285,11 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Creates a {@code LongMatrix} from a two-dimensional {@code int} array by widening each
-     * {@code int} to {@code long} (the conversion preserves the exact numeric value, with no data loss).
+     * Creates a matrix by converting the supplied {@code int} values to {@code long}.
+     * Java's widening conversion preserves the value and sign of every {@code int}.
      *
-     * <p>All rows must have the same length as the first row (rectangular array required). The
-     * returned matrix owns a freshly-allocated backing array; modifications to {@code a} after
-     * construction do not affect it.</p>
+     * <p>Each input row is copied into an independent result row. Changes to the source
+     * array leave the matrix unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -306,11 +301,13 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.from(new int[][] {{1}, {2, 3}});      // throws IllegalArgumentException (jagged rows)
      * }</pre>
      *
-     * @param a the two-dimensional int array to convert, or empty for an empty matrix; must not be {@code null}
-     * @return a new {@code LongMatrix} with the widened values, or the shared empty matrix if {@code a} has no rows ({@code a.length == 0})
-     * @throws IllegalArgumentException if {@code a} is {@code null}, if the first row is {@code null}, or if any other row is {@code null}
-     *         or has a length different from the first row
+     * @param a the rectangular array of rows to convert
+     * @return a matrix with the converted values, or {@link #empty()} if {@code a} has no rows
+     * @throws IllegalArgumentException if {@code a} or any row is {@code null} or the rows have different lengths
      * @see IntMatrix#toLongMatrix()
+     * @see #from(char[]...)
+     * @see #from(byte[]...)
+     * @see #from(short[]...)
      */
     public static LongMatrix from(final int[]... a) throws IllegalArgumentException {
         N.checkArgNotNull(a, cs.a);
@@ -382,12 +379,12 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Creates a {@code LongMatrix} from a two-dimensional {@code char} array by widening each
-     * {@code char} to {@code long} using its unsigned 16-bit numeric value (for example {@code 'A'} becomes {@code 65L}).
+     * Creates a matrix by converting the supplied {@code char} values to {@code long}.
+     * Each UTF-16 code unit becomes its unsigned numeric value in {@code [0, 65535]}.
+     * For example, {@code 'A'} has the value {@code 65}. The conversion is exact.
      *
-     * <p>All rows must have the same length as the first row (rectangular array required). The
-     * returned matrix owns a freshly-allocated backing array; modifications to {@code a} after
-     * construction do not affect it.</p>
+     * <p>Each input row is copied into an independent result row. Changes to the source
+     * array leave the matrix unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -399,11 +396,13 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.from(new char[][] {{'A'}, {'B', 'C'}}); // throws IllegalArgumentException (jagged rows)
      * }</pre>
      *
-     * @param a the two-dimensional char array to convert, or empty for an empty matrix; must not be {@code null}
-     * @return a new {@code LongMatrix} with the widened values, or the shared empty matrix if {@code a} has no rows ({@code a.length == 0})
-     * @throws IllegalArgumentException if {@code a} is {@code null}, if the first row is {@code null}, or if any other row is {@code null}
-     *         or has a length different from the first row
+     * @param a the rectangular array of rows to convert
+     * @return a matrix with the converted values, or {@link #empty()} if {@code a} has no rows
+     * @throws IllegalArgumentException if {@code a} or any row is {@code null} or the rows have different lengths
      * @see CharMatrix#toLongMatrix()
+     * @see #from(int[]...)
+     * @see #from(byte[]...)
+     * @see #from(short[]...)
      */
     public static LongMatrix from(final char[]... a) throws IllegalArgumentException {
         N.checkArgNotNull(a, cs.a);
@@ -475,12 +474,11 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Creates a {@code LongMatrix} from a two-dimensional {@code byte} array by sign-extending each
-     * {@code byte} to {@code long} (negative bytes therefore yield negative longs).
+     * Creates a matrix by converting the supplied {@code byte} values to {@code long}.
+     * Java's widening conversion preserves the value and sign of every {@code byte}.
      *
-     * <p>All rows must have the same length as the first row (rectangular array required). The
-     * returned matrix owns a freshly-allocated backing array; modifications to {@code a} after
-     * construction do not affect it.</p>
+     * <p>Each input row is copied into an independent result row. Changes to the source
+     * array leave the matrix unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -495,11 +493,13 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.from(new byte[][] {{1}, {2, 3}}); // throws IllegalArgumentException (jagged rows)
      * }</pre>
      *
-     * @param a the two-dimensional byte array to convert, or empty for an empty matrix; must not be {@code null}
-     * @return a new {@code LongMatrix} with the widened values, or the shared empty matrix if {@code a} has no rows ({@code a.length == 0})
-     * @throws IllegalArgumentException if {@code a} is {@code null}, if the first row is {@code null}, or if any other row is {@code null}
-     *         or has a length different from the first row
+     * @param a the rectangular array of rows to convert
+     * @return a matrix with the converted values, or {@link #empty()} if {@code a} has no rows
+     * @throws IllegalArgumentException if {@code a} or any row is {@code null} or the rows have different lengths
      * @see ByteMatrix#toLongMatrix()
+     * @see #from(int[]...)
+     * @see #from(char[]...)
+     * @see #from(short[]...)
      */
     public static LongMatrix from(final byte[]... a) throws IllegalArgumentException {
         N.checkArgNotNull(a, cs.a);
@@ -571,12 +571,11 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Creates a {@code LongMatrix} from a two-dimensional {@code short} array by sign-extending each
-     * {@code short} to {@code long} (negative shorts therefore yield negative longs).
+     * Creates a matrix by converting the supplied {@code short} values to {@code long}.
+     * Java's widening conversion preserves the value and sign of every {@code short}.
      *
-     * <p>All rows must have the same length as the first row (rectangular array required). The
-     * returned matrix owns a freshly-allocated backing array; modifications to {@code a} after
-     * construction do not affect it.</p>
+     * <p>Each input row is copied into an independent result row. Changes to the source
+     * array leave the matrix unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -590,11 +589,13 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.from(new short[][] {{1}, {2, 3}}); // throws IllegalArgumentException (jagged rows)
      * }</pre>
      *
-     * @param a the two-dimensional short array to convert, or empty for an empty matrix; must not be {@code null}
-     * @return a new {@code LongMatrix} with the widened values, or the shared empty matrix if {@code a} has no rows ({@code a.length == 0})
-     * @throws IllegalArgumentException if {@code a} is {@code null}, if the first row is {@code null}, or if any other row is {@code null}
-     *         or has a length different from the first row
+     * @param a the rectangular array of rows to convert
+     * @return a matrix with the converted values, or {@link #empty()} if {@code a} has no rows
+     * @throws IllegalArgumentException if {@code a} or any row is {@code null} or the rows have different lengths
      * @see ShortMatrix#toLongMatrix()
+     * @see #from(int[]...)
+     * @see #from(char[]...)
+     * @see #from(byte[]...)
      */
     public static LongMatrix from(final short[]... a) throws IllegalArgumentException {
         N.checkArgNotNull(a, cs.a);
@@ -666,9 +667,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Creates a new {@code 1 x columnCount} matrix filled with pseudo-random {@code long} values
-     * drawn uniformly from the entire {@code long} range from left to right (row-major order).
-     * When {@code columnCount} is {@code 0}, the default generator is not invoked.
+     * Creates a {@code 1 x columnCount} matrix of random {@code long} values.
+     * Values are uniformly distributed over the full {@code long} range.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -680,8 +680,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.randomRow(-1);                // throws IllegalArgumentException (negative columnCount)
      * }</pre>
      *
-     * @param columnCount the number of columns in the new matrix; must be {@code >= 0}
-     * @return a new {@code LongMatrix} of dimensions {@code 1 x columnCount} filled with random values
+     * @param columnCount the non-negative number of columns
+     * @return a matrix of shape {@code 1 x columnCount}, including {@code 1 x 0} when the row is empty
      * @throws IllegalArgumentException if {@code columnCount} is negative
      * @see #randomRow(int, RandomGenerator)
      * @see #random(int, int)
@@ -691,9 +691,13 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Creates a {@code 1 x columnCount} matrix using the caller-supplied random source, drawing values
-     * from left to right (row-major order). Supplying the source makes generation reproducible when it
-     * has a fixed seed. When {@code columnCount} is {@code 0}, the generator is not invoked.
+     * Creates a {@code 1 x columnCount} matrix of random {@code long} values using the supplied generator.
+     * Values are uniformly distributed over the full {@code long} range.
+     *
+     * <p>Each cell uses one call to {@link RandomGenerator#nextLong()}
+     * from left to right.
+     * An empty matrix consumes no random values. Use a deterministically seeded generator
+     * for reproducible results.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -706,11 +710,11 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.randomRow(4, null);                                    // throws IllegalArgumentException
      * }</pre>
      *
-     * @param columnCount the number of columns; must be non-negative
-     * @param randomGenerator the random source; must not be {@code null}
-     * @return a new {@code 1 x columnCount} matrix
-     * @throws IllegalArgumentException if {@code columnCount} is negative, or if {@code randomGenerator} is {@code null}
-     * @throws RuntimeException if {@code randomGenerator} throws while generating a matrix element
+     * @param columnCount the non-negative number of columns
+     * @param randomGenerator the source of random values
+     * @return a matrix of shape {@code 1 x columnCount}, including {@code 1 x 0} when the row is empty
+     * @throws IllegalArgumentException if {@code columnCount} is negative or {@code randomGenerator} is {@code null}
+     * @throws RuntimeException if the generator throws while producing a value
      * @see #randomRow(int)
      * @see #random(int, int, RandomGenerator)
      */
@@ -719,9 +723,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Creates a new matrix of the specified dimensions filled with pseudo-random {@code long} values
-     * drawn uniformly from the entire {@code long} range in row-major order.
-     * When either dimension is {@code 0} (zero elements), the default generator is not invoked.
+     * Creates a {@code rowCount x columnCount} matrix of random {@code long} values.
+     * Values are uniformly distributed over the full {@code long} range.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -734,11 +737,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.random(-1, 2);             // throws IllegalArgumentException (negative rowCount)
      * }</pre>
      *
-     * @param rowCount the number of rows in the new matrix; must be {@code >= 0}
-     * @param columnCount the number of columns in the new matrix; must be {@code >= 0}
-     * @return a new {@code LongMatrix} with the requested shape (preserving {@code 0 x columnCount}
-     *         and {@code rowCount x 0} shapes), or the shared {@link #empty()} singleton when both dimensions are zero
-     * @throws IllegalArgumentException if {@code rowCount} or {@code columnCount} is negative
+     * @param rowCount the non-negative number of rows
+     * @param columnCount the non-negative number of columns
+     * @return a matrix of shape {@code rowCount x columnCount}, or {@link #empty()} when both dimensions are zero
+     * @throws IllegalArgumentException if either dimension is negative
      * @see #random(int, int, RandomGenerator)
      * @see #randomRow(int)
      */
@@ -747,9 +749,13 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Creates a {@code rowCount x columnCount} matrix using the caller-supplied random source.
-     * The source is consumed once per cell in row-major order, so a fixed seed reproduces the matrix.
-     * When either dimension is {@code 0} (zero elements), the generator is not invoked.
+     * Creates a {@code rowCount x columnCount} matrix of random {@code long} values using the supplied generator.
+     * Values are uniformly distributed over the full {@code long} range.
+     *
+     * <p>Each cell uses one call to {@link RandomGenerator#nextLong()}
+     * in row-major order.
+     * An empty matrix consumes no random values. Use a deterministically seeded generator
+     * for reproducible results.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -761,13 +767,12 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.random(2, 3, null);                                            // throws IllegalArgumentException
      * }</pre>
      *
-     * @param rowCount the number of rows; must be non-negative
-     * @param columnCount the number of columns; must be non-negative
-     * @param randomGenerator the random source; must not be {@code null}
-     * @return a new matrix with the requested shape (including {@code 0 x columnCount} and {@code rowCount x 0}),
-     *         or the shared {@link #empty()} singleton when both dimensions are zero
-     * @throws IllegalArgumentException if {@code rowCount} or {@code columnCount} is negative, or if {@code randomGenerator} is {@code null}
-     * @throws RuntimeException if {@code randomGenerator} throws while generating a matrix element
+     * @param rowCount the non-negative number of rows
+     * @param columnCount the non-negative number of columns
+     * @param randomGenerator the source of random values
+     * @return a matrix of shape {@code rowCount x columnCount}, or {@link #empty()} when both dimensions are zero
+     * @throws IllegalArgumentException if either dimension is negative or {@code randomGenerator} is {@code null}
+     * @throws RuntimeException if the generator throws while producing a value
      * @see #random(int, int)
      * @see #randomRow(int, RandomGenerator)
      */
@@ -801,9 +806,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Creates a 1-row {@code LongMatrix} containing the half-open range
-     * {@code [startInclusive, endExclusive)} with step {@code 1}.
-     * If {@code startInclusive >= endExclusive}, a {@code 1x0} matrix is returned.
+     * Creates a single row of consecutive values starting at {@code startInclusive} with increment {@code 1}.
+     * The row excludes {@code endExclusive}.
+     * The result has shape {@code 1 x 0} if {@code startInclusive >= endExclusive}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -816,9 +821,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      *
      * @param startInclusive the starting value (inclusive)
      * @param endExclusive the ending value (exclusive)
-     * @return a new {@code 1xn} {@code LongMatrix} where {@code n} is the mathematical count
+     * @return a matrix of shape {@code 1 x n} where {@code n} is the mathematical count
      *         {@code max(0, endExclusive - startInclusive)} (without 64-bit {@code long} wrap-around)
      * @throws IllegalArgumentException if the resulting range would contain more than {@code Integer.MAX_VALUE} elements
+     * @see #rangeClosed(long, long)
      */
     public static LongMatrix range(final long startInclusive, final long endExclusive) throws IllegalArgumentException {
         final long[] row = ownedRangeRow(Array.range(startInclusive, endExclusive));
@@ -826,11 +832,11 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Creates a 1-row {@code LongMatrix} containing the half-open range
-     * {@code [startInclusive, endExclusive)} stepped by {@code step}.
-     * The step size can be positive (for ascending sequences) or negative (for descending sequences).
-     * If the step direction does not advance from {@code startInclusive} toward {@code endExclusive},
-     * a {@code 1x0} matrix is returned.
+     * Creates a single row of values starting at {@code startInclusive} with increment {@code step}.
+     * The row excludes {@code endExclusive}.
+     * A positive step produces ascending values and a negative step produces descending values.
+     * If the step points away from the end, the result has shape {@code 1 x 0}.
+     * Equal bounds produce an empty row for any nonzero step.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -843,9 +849,11 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      *
      * @param startInclusive the starting value (inclusive)
      * @param endExclusive the ending value (exclusive)
-     * @param step the step size (must not be zero; positive for ascending, negative for descending)
-     * @return a new {@code 1xn} {@code LongMatrix} of values from {@code startInclusive} stepped by {@code step}
-     * @throws IllegalArgumentException if {@code step} is zero, or if the resulting range would contain more than {@code Integer.MAX_VALUE} elements
+     * @param step the nonzero increment
+     * @return a matrix with one row containing the generated values
+     * @throws IllegalArgumentException if {@code step} is zero or the range would contain more than
+     *         {@code Integer.MAX_VALUE} elements
+     * @see #rangeClosed(long, long, long)
      */
     public static LongMatrix range(final long startInclusive, final long endExclusive, final long step) throws IllegalArgumentException {
         N.checkArgument(step != 0, "Parameter '{}' cannot be zero", cs.step);
@@ -854,10 +862,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Creates a 1-row {@code LongMatrix} containing the closed range
-     * {@code [startInclusive, endInclusive]} with step {@code 1}.
-     * Unlike {@link #range(long, long)} this includes {@code endInclusive}.
-     * If {@code startInclusive > endInclusive}, a {@code 1x0} matrix is returned.
+     * Creates a single row of consecutive values starting at {@code startInclusive} with increment {@code 1}.
+     * The row includes {@code endInclusive}.
+     * The result has shape {@code 1 x 0} if {@code startInclusive > endInclusive}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -870,9 +877,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      *
      * @param startInclusive the starting value (inclusive)
      * @param endInclusive the ending value (inclusive)
-     * @return a new {@code 1xn} {@code LongMatrix} where {@code n} is the mathematical count
+     * @return a matrix of shape {@code 1 x n} where {@code n} is the mathematical count
      *         {@code max(0, endInclusive - startInclusive + 1)} (without 64-bit {@code long} wrap-around)
      * @throws IllegalArgumentException if the resulting range would contain more than {@code Integer.MAX_VALUE} elements
+     * @see #range(long, long)
      */
     public static LongMatrix rangeClosed(final long startInclusive, final long endInclusive) throws IllegalArgumentException {
         final long[] row = ownedRangeRow(Array.rangeClosed(startInclusive, endInclusive));
@@ -880,14 +888,11 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Creates a 1-row {@code LongMatrix} containing the closed range
-     * {@code [startInclusive, endInclusive]} stepped by {@code step}.
-     * The step size can be positive (for ascending sequences) or negative (for descending sequences).
-     * {@code endInclusive} is included only if it is reachable from {@code startInclusive} via {@code step};
-     * otherwise the last element is the reachable value nearest to {@code endInclusive} without stepping past it.
-     * Equal endpoints produce a {@code 1x1} matrix containing that endpoint for any nonzero step.
-     * If the endpoints differ and the step direction does not advance toward {@code endInclusive},
-     * a {@code 1x0} matrix is returned.
+     * Creates a single row of values starting at {@code startInclusive} with increment {@code step}.
+     * The row includes {@code endInclusive} only if a step lands on it.
+     * A positive step produces ascending values and a negative step produces descending values.
+     * If the step points away from the end, the result has shape {@code 1 x 0}.
+     * Equal bounds produce one value for any nonzero step.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -899,10 +904,12 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * }</pre>
      *
      * @param startInclusive the starting value (inclusive)
-     * @param endInclusive the ending value (inclusive, if reachable by stepping)
-     * @param step the step size (must not be zero; positive for ascending, negative for descending)
-     * @return a new {@code 1xn} {@code LongMatrix} of values from {@code startInclusive} stepped by {@code step}
-     * @throws IllegalArgumentException if {@code step} is zero, or if the resulting range would contain more than {@code Integer.MAX_VALUE} elements
+     * @param endInclusive the ending value (inclusive if reached)
+     * @param step the nonzero increment
+     * @return a matrix with one row containing the generated values
+     * @throws IllegalArgumentException if {@code step} is zero or the range would contain more than
+     *         {@code Integer.MAX_VALUE} elements
+     * @see #range(long, long, long)
      */
     public static LongMatrix rangeClosed(final long startInclusive, final long endInclusive, final long step) throws IllegalArgumentException {
         N.checkArgument(step != 0, "Parameter '{}' cannot be zero", cs.step);
@@ -924,8 +931,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Creates a square matrix from the specified main diagonal elements (upper-left to lower-right).
-     * All other elements are set to zero.
+     * Creates a square matrix by copying {@code mainDiagonal} onto the main diagonal.
+     * The values run from top to bottom starting at the upper-left corner.
+     * All other cells contain {@code 0L}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -939,10 +947,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.ofMainDiagonal(new long[0]).isEmpty();   // returns true
      * }</pre>
      *
-     * @param mainDiagonal the array of main-diagonal elements; must not be {@code null}, but may be empty
-     * @return a new {@code n x n} {@code LongMatrix} (where {@code n = mainDiagonal.length}) with
-     *         the supplied values on the main diagonal and {@code 0L} elsewhere; the shared empty
-     *         matrix if {@code mainDiagonal} is empty
+     * @param mainDiagonal the values of the main diagonal, in row order
+     * @return a square matrix of side length {@code mainDiagonal.length}, or {@link #empty()} for an empty array
      * @throws IllegalArgumentException if {@code mainDiagonal} is {@code null}
      * @see #ofAntiDiagonal(long[])
      * @see #ofDiagonals(long[], long[])
@@ -954,8 +960,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Creates a square matrix from the specified anti-diagonal elements (upper-right to lower-left).
-     * All other elements are set to zero.
+     * Creates a square matrix by copying {@code antiDiagonal} onto the anti-diagonal.
+     * The values run from top to bottom starting at the upper-right corner.
+     * All other cells contain {@code 0L}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -969,10 +976,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.ofAntiDiagonal(new long[0]).isEmpty();   // returns true
      * }</pre>
      *
-     * @param antiDiagonal the array of anti-diagonal elements; must not be {@code null}, but may be empty
-     * @return a new {@code n x n} {@code LongMatrix} (where {@code n = antiDiagonal.length}) with
-     *         the supplied values on the anti-diagonal and {@code 0L} elsewhere; the shared empty
-     *         matrix if {@code antiDiagonal} is empty
+     * @param antiDiagonal the values of the anti-diagonal, in row order
+     * @return a square matrix of side length {@code antiDiagonal.length}, or {@link #empty()} for an empty array
      * @throws IllegalArgumentException if {@code antiDiagonal} is {@code null}
      * @see #ofMainDiagonal(long[])
      * @see #ofDiagonals(long[], long[])
@@ -986,7 +991,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     /**
      * Creates a square matrix by copying each diagonal from top to bottom. The main diagonal
      * starts at the upper left and the anti-diagonal starts at the upper right. All other cells
-     * contain zero.
+     * contain {@code 0L}.
      *
      * <p>At least one array must be non-{@code null}. A {@code null} or empty array leaves
      * that diagonal unspecified. If both arrays contain elements, they must have equal length
@@ -1044,10 +1049,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Converts a boxed {@link Matrix Matrix&lt;Long&gt;} to a primitive {@code LongMatrix}.
-     * {@code null} elements in the source are converted to {@code 0L}.
-     *
-     * <p>The operation may be performed in parallel for large matrices.</p>
+     * Converts a {@code Matrix<Long>} to a primitive {@code LongMatrix}.
+     * Each {@code null} cell becomes {@code 0L}. The conversion preserves both dimensions
+     * and may run in parallel.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1061,9 +1065,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.unbox((Matrix<Long>) null);    // throws IllegalArgumentException
      * }</pre>
      *
-     * @param x the boxed {@code Long} matrix to convert; must not be {@code null}
-     * @return a {@code LongMatrix} with the same shape as {@code x}, using the shared {@link #empty()}
-     *         instance for {@code 0 x 0} and independent rows for every other shape
+     * @param x the boxed matrix to convert
+     * @return a matrix with the same shape as {@code x} and independent rows,
+     *         or {@link #empty()} for a {@code 0 x 0} input
      * @throws IllegalArgumentException if {@code x} is {@code null}
      * @throws ClassCastException if an unchecked conversion left a non-null cell of a type other than {@code Long}
      * @see #boxed()
@@ -1124,7 +1128,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns the element at the specified row and column indices.
+     * Returns the element at {@code (rowIndex, columnIndex)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1138,9 +1142,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      *
      * @param rowIndex the row index (0-based)
      * @param columnIndex the column index (0-based)
-     * @return the element at position {@code (rowIndex, columnIndex)}
-     * @throws ArrayIndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount},
-     *         or {@code columnIndex < 0} or {@code columnIndex >= columnCount}
+     * @return the element at {@code (rowIndex, columnIndex)}
+     * @throws ArrayIndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #get(Point)
      */
     public long get(final int rowIndex, final int columnIndex) throws ArrayIndexOutOfBoundsException {
         return a[rowIndex][columnIndex];
@@ -1148,7 +1153,6 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
 
     /**
      * Returns the element at the specified point.
-     * This is a convenience method that accepts a Point object instead of separate row and column indices.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1160,10 +1164,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.get(Point.of(5, 0));             // throws ArrayIndexOutOfBoundsException (row out of range)
      * }</pre>
      *
-     * @param point the point containing row and column indices (must not be {@code null})
-     * @return the long element at the specified point
+     * @param point the zero-based row and column indexes
+     * @return the element at the specified point
      * @throws IllegalArgumentException if {@code point} is {@code null}
-     * @throws ArrayIndexOutOfBoundsException if {@code point.rowIndex()} is outside {@code [0, rowCount)},
+     * @throws ArrayIndexOutOfBoundsException if {@code point.rowIndex()} is outside {@code [0, rowCount)}
      *         or {@code point.columnIndex()} is outside {@code [0, columnCount)}
      * @see #get(int, int)
      */
@@ -1174,7 +1178,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Sets the element at the specified row and column indices.
+     * Sets the element at {@code (rowIndex, columnIndex)} to {@code value}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1190,17 +1194,17 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      *
      * @param rowIndex the row index (0-based)
      * @param columnIndex the column index (0-based)
-     * @param value the value to set
-     * @throws ArrayIndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount},
-     *         or {@code columnIndex < 0} or {@code columnIndex >= columnCount}
+     * @param value the value to store
+     * @throws ArrayIndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #set(Point, long)
      */
     public void set(final int rowIndex, final int columnIndex, final long value) throws ArrayIndexOutOfBoundsException {
         a[rowIndex][columnIndex] = value;
     }
 
     /**
-     * Sets the element at the specified point to the given value.
-     * This is a convenience method that accepts a Point object instead of separate row and column indices.
+     * Sets the element at the specified point to {@code value}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1214,10 +1218,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.set(Point.of(5, 0), 1L);         // throws ArrayIndexOutOfBoundsException (row out of range)
      * }</pre>
      *
-     * @param point the point containing row and column indices (must not be {@code null})
-     * @param value the new long value to set at the specified point
+     * @param point the zero-based row and column indexes
+     * @param value the value to store
      * @throws IllegalArgumentException if {@code point} is {@code null}
-     * @throws ArrayIndexOutOfBoundsException if {@code point.rowIndex()} is outside {@code [0, rowCount)},
+     * @throws ArrayIndexOutOfBoundsException if {@code point.rowIndex()} is outside {@code [0, rowCount)}
      *         or {@code point.columnIndex()} is outside {@code [0, columnCount)}
      * @see #set(int, int, long)
      */
@@ -1228,10 +1232,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns the element directly above the specified position, or an empty {@link OptionalLong}
-     * if the position is on the top edge of the matrix.
-     * This method provides safe edge handling: an empty {@code OptionalLong} is returned for the top
-     * row instead of an out-of-bounds exception.
+     * Returns the element directly above the specified cell, if present.
+     * The specified cell must be within the matrix.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1243,12 +1245,13 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.valueAbove(2, 0);                // throws IndexOutOfBoundsException (row out of range)
      * }</pre>
      *
-     * @param rowIndex the row index of the reference cell (0-based)
-     * @param columnIndex the column index of the reference cell (0-based)
-     * @return an {@link OptionalLong} containing the element at position {@code (rowIndex - 1, columnIndex)},
-     *         or empty if {@code rowIndex == 0}
-     * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount},
-     *         or {@code columnIndex < 0} or {@code columnIndex >= columnCount}
+     * @param rowIndex the row index (0-based)
+     * @param columnIndex the column index (0-based)
+     * @return an {@link OptionalLong} containing the value at {@code (rowIndex - 1, columnIndex)},
+     *         or an empty result if the specified cell is on the top edge
+     * @throws IndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #adjacent4Points(int, int)
      */
     public OptionalLong valueAbove(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowColumnIndex(rowIndex, columnIndex);
@@ -1257,10 +1260,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns the element directly below the specified position, or an empty {@link OptionalLong}
-     * if the position is on the bottom edge of the matrix.
-     * This method provides safe edge handling: an empty {@code OptionalLong} is returned for the
-     * bottom row instead of an out-of-bounds exception.
+     * Returns the element directly below the specified cell, if present.
+     * The specified cell must be within the matrix.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1272,12 +1273,13 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.valueBelow(2, 0);                // throws IndexOutOfBoundsException (row out of range)
      * }</pre>
      *
-     * @param rowIndex the row index of the reference cell (0-based)
-     * @param columnIndex the column index of the reference cell (0-based)
-     * @return an {@link OptionalLong} containing the element at position {@code (rowIndex + 1, columnIndex)},
-     *         or empty if {@code rowIndex == rowCount - 1}
-     * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount},
-     *         or {@code columnIndex < 0} or {@code columnIndex >= columnCount}
+     * @param rowIndex the row index (0-based)
+     * @param columnIndex the column index (0-based)
+     * @return an {@link OptionalLong} containing the value at {@code (rowIndex + 1, columnIndex)},
+     *         or an empty result if the specified cell is on the bottom edge
+     * @throws IndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #adjacent4Points(int, int)
      */
     public OptionalLong valueBelow(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowColumnIndex(rowIndex, columnIndex);
@@ -1286,10 +1288,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns the element directly to the left of the specified position, or an empty
-     * {@link OptionalLong} if the position is on the leftmost edge of the matrix.
-     * This method provides safe edge handling: an empty {@code OptionalLong} is returned for the
-     * leftmost column instead of an out-of-bounds exception.
+     * Returns the element directly to the left of the specified cell, if present.
+     * The specified cell must be within the matrix.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1301,12 +1301,13 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.valueLeft(0, 2);                 // throws IndexOutOfBoundsException (column out of range)
      * }</pre>
      *
-     * @param rowIndex the row index of the reference cell (0-based)
-     * @param columnIndex the column index of the reference cell (0-based)
-     * @return an {@link OptionalLong} containing the element at position {@code (rowIndex, columnIndex - 1)},
-     *         or empty if {@code columnIndex == 0}
-     * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount},
-     *         or {@code columnIndex < 0} or {@code columnIndex >= columnCount}
+     * @param rowIndex the row index (0-based)
+     * @param columnIndex the column index (0-based)
+     * @return an {@link OptionalLong} containing the value at {@code (rowIndex, columnIndex - 1)},
+     *         or an empty result if the specified cell is on the left edge
+     * @throws IndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #adjacent4Points(int, int)
      */
     public OptionalLong valueLeft(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowColumnIndex(rowIndex, columnIndex);
@@ -1315,10 +1316,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns the element directly to the right of the specified position, or an empty
-     * {@link OptionalLong} if the position is on the rightmost edge of the matrix.
-     * This method provides safe edge handling: an empty {@code OptionalLong} is returned for the
-     * rightmost column instead of an out-of-bounds exception.
+     * Returns the element directly to the right of the specified cell, if present.
+     * The specified cell must be within the matrix.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1330,12 +1329,13 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.valueRight(0, 2);                // throws IndexOutOfBoundsException (column out of range)
      * }</pre>
      *
-     * @param rowIndex the row index of the reference cell (0-based)
-     * @param columnIndex the column index of the reference cell (0-based)
-     * @return an {@link OptionalLong} containing the element at position {@code (rowIndex, columnIndex + 1)},
-     *         or empty if {@code columnIndex == columnCount - 1}
-     * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount},
-     *         or {@code columnIndex < 0} or {@code columnIndex >= columnCount}
+     * @param rowIndex the row index (0-based)
+     * @param columnIndex the column index (0-based)
+     * @return an {@link OptionalLong} containing the value at {@code (rowIndex, columnIndex + 1)},
+     *         or an empty result if the specified cell is on the right edge
+     * @throws IndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
+     *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #adjacent4Points(int, int)
      */
     public OptionalLong valueRight(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowColumnIndex(rowIndex, columnIndex);
@@ -1344,11 +1344,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns the specified row as a live reference to the underlying {@code long[]} storage.
-     *
-     * <p><b>&#9888;&#65039; Live view:</b> This method returns the internal array, not a copy. Modifications to the
-     * returned array will affect the matrix and vice versa. Use {@link #rowCopy(int)} if you need
-     * an independent copy.</p>
+     * Returns the live array backing the specified row.
+     * Changes to the array are visible through the matrix and vice versa. After
+     * {@link #flipVerticallyInPlace()}, the array backs the row at the reflected index.
+     * Use {@link #rowCopy(int)} for an independent array.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1364,10 +1363,11 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.rowView(2);                      // throws IndexOutOfBoundsException (rowIndex >= rowCount)
      * }</pre>
      *
-     * @param rowIndex the index of the row to retrieve (0-based)
-     * @return the specified row as a direct reference to internal storage
+     * @param rowIndex the row index (0-based)
+     * @return the live row array of length {@code columnCount}
      * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount}
      * @see #rowCopy(int)
+     * @see #unsafeBackingArray()
      */
     @Override
     public long[] rowView(final int rowIndex) throws IndexOutOfBoundsException {
@@ -1377,8 +1377,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns a defensive copy of the specified row as a new {@code long[]}.
-     * Changes to the returned array do not affect this matrix and vice versa.
+     * Returns a copy of the specified row in left-to-right order.
+     * Replacing an entry in the returned array leaves the matrix unchanged.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1394,8 +1394,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.rowCopy(2);                      // throws IndexOutOfBoundsException (rowIndex >= rowCount)
      * }</pre>
      *
-     * @param rowIndex the index of the row to retrieve (0-based)
-     * @return a new long array of length {@code columnCount} containing the values of the specified row
+     * @param rowIndex the row index (0-based)
+     * @return a new array of length {@code columnCount}, empty when there are no columns
      * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount}
      * @see #rowView(int)
      * @see #columnCopy(int)
@@ -1408,11 +1408,12 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns a defensive copy of the specified column as a new {@code long[]}.
+     * Returns a copy of the specified column in top-to-bottom order.
+     * Replacing an entry in the returned array leaves the matrix unchanged.
      *
-     * <p>Unlike {@link #rowView(int)}, this method always returns a new array copy since
-     * columns are not stored contiguously in memory. Modifications to the returned array
-     * will not affect the matrix.</p>
+     * <p>Each row has its own array, so a column spans multiple arrays. To traverse a single
+     * column without copying it, use
+     * {@link #columnMajorStream(int, int) columnMajorStream(columnIndex, columnIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1428,8 +1429,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.columnCopy(3);                   // throws IndexOutOfBoundsException (columnIndex >= columnCount)
      * }</pre>
      *
-     * @param columnIndex the index of the column to retrieve (0-based)
-     * @return a new long array of length {@code rowCount} containing the values of the specified column
+     * @param columnIndex the column index (0-based)
+     * @return a new array of length {@code rowCount}, empty when there are no rows
      * @throws IndexOutOfBoundsException if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
      * @see #rowCopy(int)
      * @see #rowView(int)
@@ -1448,11 +1449,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Sets the values of the specified row by copying from the provided array.
-     * All elements in the row are replaced with values from the provided array.
-     *
-     * <p>The values from the source array are copied into the matrix row.
-     * The source array must have exactly the same length as the number of columns in the matrix.</p>
+     * Copies the values of {@code row} into the specified row.
+     * The existing backing array stays in place, so a previously obtained {@link #rowView(int)}
+     * reflects the new values.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1467,10 +1466,11 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.setRow(5, new long[] {1L, 2L, 3L});  // throws IndexOutOfBoundsException (rowIndex out of bounds)
      * }</pre>
      *
-     * @param rowIndex the index of the row to set (0-based)
-     * @param row the array of values to copy into the row; must be non-{@code null} and of length {@code columnCount}
+     * @param rowIndex the row index (0-based)
+     * @param row the values to copy, in an array of length {@code columnCount}
      * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount}
-     * @throws IllegalArgumentException if {@code row} is {@code null} or if {@code row.length != columnCount}
+     * @throws IllegalArgumentException if {@code row} is {@code null} or {@code row.length != columnCount}
+     * @see #rowCopy(int)
      */
     public void setRow(final int rowIndex, final long[] row) throws IndexOutOfBoundsException, IllegalArgumentException {
         checkRowIndex(rowIndex);
@@ -1487,14 +1487,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Sets the values of the specified column by copying from the provided array.
-     * All elements in the column are replaced with values from the provided array.
-     *
-     * <p>The values from the source array are copied into the matrix column.
-     * The source array must have exactly the same length as the number of rows in the matrix.</p>
-     *
-     * <p>If the supplied array is one of this matrix's live backing rows (for example a value returned
-     * by {@link #rowView(int)}), the values read are still the ones in place when this method was called.</p>
+     * Copies {@code column} into the specified column from top to bottom.
+     * If {@code column} is a {@link #rowView(int)} of this matrix, the operation uses the
+     * original values even when a write changes an entry that will be read later.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1509,10 +1504,11 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.setColumn(5, new long[] {1L, 2L});     // throws IndexOutOfBoundsException (columnIndex out of bounds)
      * }</pre>
      *
-     * @param columnIndex the index of the column to set (0-based)
-     * @param column the array of values to copy into the column; must be non-{@code null} and of length {@code rowCount}
+     * @param columnIndex the column index (0-based)
+     * @param column the values to copy, in an array of length {@code rowCount}
      * @throws IndexOutOfBoundsException if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
-     * @throws IllegalArgumentException if {@code column} is {@code null} or if {@code column.length != rowCount}
+     * @throws IllegalArgumentException if {@code column} is {@code null} or {@code column.length != rowCount}
+     * @see #columnCopy(int)
      */
     public void setColumn(final int columnIndex, final long[] column) throws IndexOutOfBoundsException, IllegalArgumentException {
         checkColumnIndex(columnIndex);
@@ -1538,14 +1534,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Updates all elements in a row in-place by applying the specified operator to each element.
-     * This modifies the matrix directly.
-     *
-     * <p>The operator is applied to each element in the specified row sequentially
-     * from left to right (column {@code 0} to column {@code columnCount - 1}).</p>
-     *
-     * <p>If the operator throws, updates already completed are retained; this method does not
-     * roll them back.</p>
+     * Updates the specified row in place by applying {@code operator} to each element.
+     * The operator runs sequentially from left to right. If an update fails, earlier
+     * updates remain in effect.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1560,13 +1551,12 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.updateRow(0, (Throwables.LongUnaryOperator<RuntimeException>) null);  // throws IllegalArgumentException (operator is null)
      * }</pre>
      *
-     * @param <E> the type of exception that the operator may throw
-     * @param rowIndex the index of the row to update (0-based)
-     * @param operator the operator to apply to each element in the row; receives the current
-     *             element value and returns the new value
+     * @param <E> the type of exception the operator may throw
+     * @param rowIndex the row index (0-based)
+     * @param operator the function that maps each current value to its replacement
      * @throws IndexOutOfBoundsException if {@code rowIndex < 0} or {@code rowIndex >= rowCount}
      * @throws IllegalArgumentException if {@code operator} is {@code null}
-     * @throws E if {@code operator} throws while updating an element in the selected row
+     * @throws E if {@code operator} throws while updating the row
      */
     public <E extends Exception> void updateRow(final int rowIndex, final Throwables.LongUnaryOperator<E> operator)
             throws IndexOutOfBoundsException, IllegalArgumentException, E {
@@ -1581,14 +1571,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Updates all elements in a column in-place by applying the specified operator to each element.
-     * This modifies the matrix directly.
-     *
-     * <p>The operator is applied to each element in the specified column sequentially
-     * from top to bottom (row {@code 0} to row {@code rowCount - 1}).</p>
-     *
-     * <p>If the operator throws, updates already completed are retained; this method does not
-     * roll them back.</p>
+     * Updates the specified column in place by applying {@code operator} to each element.
+     * The operator runs sequentially from top to bottom. If an update fails, earlier
+     * updates remain in effect.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1603,13 +1588,12 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.updateColumn(0, (Throwables.LongUnaryOperator<RuntimeException>) null);  // throws IllegalArgumentException (operator is null)
      * }</pre>
      *
-     * @param <E> the type of exception that the operator may throw
-     * @param columnIndex the index of the column to update (0-based)
-     * @param operator the operator to apply to each element in the column; receives the current
-     *             element value and returns the new value
+     * @param <E> the type of exception the operator may throw
+     * @param columnIndex the column index (0-based)
+     * @param operator the function that maps each current value to its replacement
      * @throws IndexOutOfBoundsException if {@code columnIndex < 0} or {@code columnIndex >= columnCount}
      * @throws IllegalArgumentException if {@code operator} is {@code null}
-     * @throws E if {@code operator} throws while updating an element in the selected column
+     * @throws E if {@code operator} throws while updating the column
      */
     public <E extends Exception> void updateColumn(final int columnIndex, final Throwables.LongUnaryOperator<E> operator)
             throws IndexOutOfBoundsException, IllegalArgumentException, E {
@@ -1623,10 +1607,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns the {@code min(rowCount, columnCount)} main-diagonal elements as an independent array.
-     *
-     * <p>This method extracts the main diagonal elements at positions (0,0), (1,1), (2,2), etc.
-     * The returned array is a copy; modifications to it will not affect the matrix.</p>
+     * Returns a copy of the main diagonal in top-to-bottom order.
+     * The diagonal starts at the upper-left corner and follows {@code (i, i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1641,7 +1624,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * rectangular.mainDiagonalCopy();         // returns [1, 5]
      * }</pre>
      *
-     * @return a new long array containing a copy of the main diagonal elements
+     * @return a new array of length {@code min(rowCount, columnCount)}, empty if either dimension is zero
+     * @see #mainDiagonalStream()
+     * @see #mainDiagonalPoints()
      */
     @Override
     public long[] mainDiagonalCopy() {
@@ -1656,14 +1641,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Sets all {@code min(rowCount, columnCount)} main-diagonal elements.
-     *
-     * <p>This method sets the main diagonal elements at positions (0,0), (1,1), (2,2), etc.</p>
-     *
-     * <p>The supplied array may be one of this matrix's live backing rows (for example a value returned
-     * by {@link #rowView(int) rowView(k)}): no defensive snapshot is needed because iteration {@code i} writes only
-     * {@code (i, i)}, touching {@code rowView(k)} solely at {@code i == k} where {@code rowView(k)[k]}
-     * is copied onto itself without disturbing any unread element.</p>
+     * Copies {@code mainDiagonal} onto the main diagonal from top to bottom.
+     * Entry {@code i} supplies the value at {@code (i, i)}.
+     * If the input is a {@link #rowView(int)} of this matrix, the operation uses the
+     * original values of that row.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1677,9 +1658,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * rectangular.setMainDiagonal(new long[] {7L, 8L}); // supported; updates (0,0) and (1,1)
      * }</pre>
      *
-     * @param mainDiagonal the new values; length must equal {@code min(rowCount, columnCount)}
-     * @throws IllegalArgumentException if {@code mainDiagonal} is {@code null} or its length is not
+     * @param mainDiagonal the values to copy, in an array of length {@code min(rowCount, columnCount)}
+     * @throws IllegalArgumentException if {@code mainDiagonal} is {@code null} or its length differs from
      *         {@code min(rowCount, columnCount)}
+     * @see #mainDiagonalCopy()
      */
     @Override
     public void setMainDiagonal(final long[] mainDiagonal) throws IllegalArgumentException {
@@ -1693,10 +1675,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Updates all {@code min(rowCount, columnCount)} main-diagonal values.
-     *
-     * <p>If the operator throws, updates already completed are retained; this method does not
-     * roll them back.</p>
+     * Updates the main diagonal in place by applying {@code operator} from top to bottom.
+     * The diagonal starts at the upper-left corner and follows {@code (i, i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
+     * The operator runs sequentially. If an update fails, earlier updates remain in effect.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1710,10 +1692,11 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * rectangular.updateMainDiagonal(x -> x + 1); // supported; updates two cells
      * }</pre>
      *
-     * @param <E> the type of exception that the operator may throw
-     * @param operator the operator to apply to each diagonal element; receives current element value and returns new value
+     * @param <E> the type of exception the operator may throw
+     * @param operator the function that maps each current value to its replacement
      * @throws IllegalArgumentException if {@code operator} is {@code null}
-     * @throws E if {@code operator} throws while updating a main-diagonal element
+     * @throws E if {@code operator} throws while updating the main diagonal
+     * @see #mainDiagonalCopy()
      */
     public <E extends Exception> void updateMainDiagonal(final Throwables.LongUnaryOperator<E> operator) throws IllegalArgumentException, E {
         N.checkArgNotNull(operator, cs.operator);
@@ -1727,13 +1710,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns the {@code min(rowCount, columnCount)} anti-diagonal elements, beginning at the
-     * upper-right corner, as an independent array.
-     *
-     * <p>This method extracts the anti-diagonal (secondary diagonal) elements from
-     * the top-right corner toward the lower-left, at positions {@code (i, columnCount - 1 - i)}
+     * Returns a copy of the anti-diagonal in top-to-bottom order.
+     * The diagonal starts at the upper-right corner and follows {@code (i, columnCount - 1 - i)}
      * for {@code 0 <= i < min(rowCount, columnCount)}.
-     * The returned array is a copy; modifications to it will not affect the matrix.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1748,7 +1727,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * rectangular.antiDiagonalCopy();         // returns [3, 5]
      * }</pre>
      *
-     * @return a new long array containing a copy of the anti-diagonal elements
+     * @return a new array of length {@code min(rowCount, columnCount)}, empty if either dimension is zero
+     * @see #antiDiagonalStream()
+     * @see #antiDiagonalPoints()
      */
     @Override
     public long[] antiDiagonalCopy() {
@@ -1763,14 +1744,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Sets all {@code min(rowCount, columnCount)} anti-diagonal elements, beginning at the upper-right corner.
-     *
-     * <p>This method sets the anti-diagonal (secondary diagonal) elements from
-     * the top-right corner toward the lower-left, at positions {@code (i, columnCount - 1 - i)}
-     * for {@code 0 <= i < min(rowCount, columnCount)}.</p>
-     *
-     * <p>The supplied array may be one of this matrix's live backing rows (for example a value returned
-     * by {@link #rowView(int)}); the values read are still the ones in place when this method was called.</p>
+     * Copies {@code antiDiagonal} onto the anti-diagonal from top to bottom.
+     * Entry {@code i} supplies the value at {@code (i, columnCount - 1 - i)}.
+     * If the input is a {@link #rowView(int)} of this matrix, the operation uses the
+     * original values of that row.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1784,9 +1761,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * rectangular.setAntiDiagonal(new long[] {7L, 8L}); // supported; updates (0,2) and (1,1)
      * }</pre>
      *
-     * @param antiDiagonal the new values for the anti-diagonal; must be non-{@code null} and of length {@code min(rowCount, columnCount)}
-     * @throws IllegalArgumentException if {@code antiDiagonal} is {@code null} or its length is not
+     * @param antiDiagonal the values to copy, in an array of length {@code min(rowCount, columnCount)}
+     * @throws IllegalArgumentException if {@code antiDiagonal} is {@code null} or its length differs from
      *         {@code min(rowCount, columnCount)}
+     * @see #antiDiagonalCopy()
      */
     @Override
     public void setAntiDiagonal(final long[] antiDiagonal) throws IllegalArgumentException {
@@ -1817,10 +1795,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Updates all {@code min(rowCount, columnCount)} anti-diagonal values.
-     *
-     * <p>If the operator throws, updates already completed are retained; this method does not
-     * roll them back.</p>
+     * Updates the anti-diagonal in place by applying {@code operator} from top to bottom.
+     * The diagonal starts at the upper-right corner and follows {@code (i, columnCount - 1 - i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
+     * The operator runs sequentially. If an update fails, earlier updates remain in effect.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1834,10 +1812,11 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * rectangular.updateAntiDiagonal(x -> -x); // supported; updates two cells
      * }</pre>
      *
-     * @param <E> the type of exception that the operator may throw
-     * @param operator the operator to apply to each anti-diagonal element; receives current element value and returns new value
+     * @param <E> the type of exception the operator may throw
+     * @param operator the function that maps each current value to its replacement
      * @throws IllegalArgumentException if {@code operator} is {@code null}
-     * @throws E if {@code operator} throws while updating an anti-diagonal element
+     * @throws E if {@code operator} throws while updating the anti-diagonal
+     * @see #antiDiagonalCopy()
      */
     public <E extends Exception> void updateAntiDiagonal(final Throwables.LongUnaryOperator<E> operator) throws IllegalArgumentException, E {
         N.checkArgNotNull(operator, cs.operator);
@@ -1852,16 +1831,13 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Updates all elements in the matrix in-place by applying the specified operator.
-     * This modifies the matrix directly.
+     * Updates every cell in place by applying {@code operator} to the current cell value.
      *
-     * <p>The supplied function must be thread-safe when the operation runs in parallel.
-     * When this operation is not parallelized, elements are processed in row-major order; when it is
-     * parallelized, the encounter order is unspecified.</p>
-     *
-     * <p>If evaluating the operator fails, completed updates are retained;
-     * this method does not roll them back. Sequential execution stops at the failing element in
-     * row-major order. With parallel execution, the set of completed updates is unspecified.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code operator} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.
+     * Completed updates remain in effect.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1877,11 +1853,11 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.updateAll((Throwables.LongUnaryOperator<RuntimeException>) null); // throws IllegalArgumentException
      * }</pre>
      *
-     * @param <E> the type of exception that the operator may throw
-     * @param operator the operator to apply to each element; receives the current element value
-     *             and returns the new value
+     * @param <E> the type of exception the operator may throw
+     * @param operator the function that supplies the replacement for each cell
      * @throws IllegalArgumentException if {@code operator} is {@code null}
-     * @throws E if {@code operator} throws while updating a matrix element
+     * @throws E if {@code operator} throws while computing a replacement
+     * @see #map(Throwables.LongUnaryOperator)
      */
     public <E extends Exception> void updateAll(final Throwables.LongUnaryOperator<E> operator) throws IllegalArgumentException, E {
         N.checkArgNotNull(operator, cs.operator);
@@ -1910,18 +1886,14 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Updates all elements in the matrix in-place based on their position (row and column indices).
-     * This modifies the matrix directly.
+     * Updates every cell in place by applying {@code mapper} to the zero-based row and column indexes.
+     * The returned {@code Long} is unboxed before it is stored.
      *
-     * <p>The mapper receives the row and column indices for each element and returns the new value
-     * for that position. This is useful for initializing matrices based on position patterns or
-     * mathematical formulas. The mapper must be thread-safe when the operation runs in parallel.
-     * When this operation is not parallelized, positions are visited in row-major order; when it is
-     * parallelized, the encounter order is unspecified.</p>
-     *
-     * <p>If evaluating a callback or storing its result fails, completed updates are retained;
-     * this method does not roll them back. Sequential execution stops at the failing element in
-     * row-major order. With parallel execution, the set of completed updates is unspecified.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.
+     * Completed updates remain in effect.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1938,13 +1910,11 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.updateAll((i, j) -> (Long) null);                                   // throws NullPointerException (null auto-unboxing)
      * }</pre>
      *
-     * @param <E> the type of exception that the mapper may throw
-     * @param mapper the function that receives row index and column index (0-based) and returns
-     *             the new value for that position; the returned {@code Long} is unboxed, so it
-     *             must not be {@code null}
+     * @param <E> the type of exception the mapper may throw
+     * @param mapper the function that supplies the replacement for each cell
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
-     * @throws E if {@code mapper} throws while computing a value for a matrix position
-     * @throws NullPointerException if {@code mapper} returns {@code null} for a matrix position
+     * @throws E if {@code mapper} throws while computing a replacement
+     * @throws NullPointerException if {@code mapper} returns {@code null}
      */
     public <E extends Exception> void updateAll(final Throwables.IntBiFunction<? extends Long, E> mapper)
             throws IllegalArgumentException, E, NullPointerException {
@@ -1976,17 +1946,14 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Conditionally replaces elements in-place based on a predicate.
-     * All elements that satisfy the predicate are replaced with the specified new value.
-     * This modifies the matrix directly.
+     * Replaces each matching cell in place with {@code newValue}.
+     * The predicate tests the current cell value. Nonmatching cells are left unchanged.
      *
-     * <p>The supplied function must be thread-safe when the operation runs in parallel.
-     * When this operation is not parallelized, elements are visited in row-major order; when it is
-     * parallelized, the encounter order is unspecified.</p>
-     *
-     * <p>If evaluating the predicate fails, completed updates are retained;
-     * this method does not roll them back. Sequential execution stops at the failing element in
-     * row-major order. With parallel execution, the set of completed updates is unspecified.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code predicate} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.
+     * Completed updates remain in effect.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2002,12 +1969,11 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.replaceIf((Throwables.LongPredicate<RuntimeException>) null, 0L); // throws IllegalArgumentException
      * }</pre>
      *
-     * @param <E> the type of exception that the predicate may throw
-     * @param predicate the condition to test each element; elements for which this returns
-     *                  {@code true} will be replaced
-     * @param newValue the value to use for replacing matching elements
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate the test that selects cells to replace
+     * @param newValue the replacement value
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
-     * @throws E if {@code predicate} throws while testing a matrix element
+     * @throws E if {@code predicate} throws while testing a cell
      */
     public <E extends Exception> void replaceIf(final Throwables.LongPredicate<E> predicate, final long newValue) throws IllegalArgumentException, E {
         N.checkArgNotNull(predicate, cs.predicate);
@@ -2040,20 +2006,14 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Conditionally replaces elements in-place based on their position (row and column indices).
-     * Elements at positions that satisfy the predicate are replaced with the specified new value.
-     * This modifies the matrix directly.
+     * Replaces each matching cell in place with {@code newValue}.
+     * The predicate tests the zero-based row and column indexes. Nonmatching cells are left unchanged.
      *
-     * <p>This is useful for position-based replacements such as setting diagonals, borders,
-     * or specific regions. The operation may be performed in parallel for large matrices. If parallelized, the supplied function must be thread-safe.
-     * When this operation is not parallelized, positions are visited in row-major order; when it is
-     * parallelized, the encounter order is unspecified.</p>
-     *
-     * <p>Nonmatching positions perform no write.</p>
-     *
-     * <p>If evaluating the predicate fails, completed updates are retained;
-     * this method does not roll them back. Sequential execution stops at the failing element in
-     * row-major order. With parallel execution, the set of completed updates is unspecified.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code predicate} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.
+     * Completed updates remain in effect.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2070,12 +2030,11 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.replaceIf((Throwables.IntBiPredicate<RuntimeException>) null, 0L); // throws IllegalArgumentException
      * }</pre>
      *
-     * @param <E> the type of exception that the predicate may throw
-     * @param predicate the condition that tests row index and column index (0-based); elements
-     *                  at positions for which this returns {@code true} will be replaced
-     * @param newValue the value to use for replacing matching elements
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate the test that selects cells to replace
+     * @param newValue the replacement value
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
-     * @throws E if {@code predicate} throws while testing a matrix position
+     * @throws E if {@code predicate} throws while testing a cell
      */
     public <E extends Exception> void replaceIf(final Throwables.IntBiPredicate<E> predicate, final long newValue) throws IllegalArgumentException, E {
         N.checkArgNotNull(predicate, cs.predicate);
@@ -2110,12 +2069,13 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Creates a new LongMatrix by applying a transformation function to each element.
-     * The original matrix is not modified; a new matrix with transformed values is returned.
+     * Returns a matrix obtained by applying {@code mapper} to each cell value.
+     * The result has the same shape as this matrix and independent rows.
      *
-     * <p>The supplied function must be thread-safe when the operation runs in parallel.
-     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
-     * Unlike {@link #updateAll(Throwables.LongUnaryOperator)}, this method leaves the source matrix unchanged.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2131,12 +2091,12 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.map((Throwables.LongUnaryOperator<RuntimeException>) null); // throws IllegalArgumentException
      * }</pre>
      *
-     * @param <E> the type of exception that the function may throw
-     * @param mapper the function to apply to each element; receives the current element value
-     *             and returns the transformed value
-     * @return a new {@code LongMatrix} with transformed values
+     * @param <E> the type of exception the mapper may throw
+     * @param mapper the function to apply to each cell value
+     * @return a matrix of the mapped values with the same shape as this matrix,
+     *         or {@link #empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
-     * @throws E if {@code mapper} throws while converting a matrix element
+     * @throws E if {@code mapper} throws while mapping a cell
      * @see #updateAll(Throwables.LongUnaryOperator)
      */
     public <E extends Exception> LongMatrix map(final Throwables.LongUnaryOperator<E> mapper) throws IllegalArgumentException, E {
@@ -2189,9 +2149,14 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Creates a new IntMatrix by applying a function that converts long values to int.
-     * The supplied function must be thread-safe when the operation runs in parallel.
-     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
+     * Returns an {@link IntMatrix} obtained by applying {@code mapper} to each cell value.
+     * The result has the same shape as this matrix and independent rows.
+     * The mapper controls how values are converted to {@code int}.
+     *
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2207,11 +2172,12 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.mapToInt((Throwables.LongToIntFunction<RuntimeException>) null); // throws IllegalArgumentException
      * }</pre>
      *
-     * @param <E> the type of exception that the function may throw
-     * @param mapper the function to convert long values to int
-     * @return a new {@link IntMatrix} with the converted values
+     * @param <E> the type of exception the mapper may throw
+     * @param mapper the function to apply to each cell value
+     * @return a matrix of the mapped values with the same shape as this matrix,
+     *         or {@link IntMatrix#empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
-     * @throws E if {@code mapper} throws while converting a matrix element
+     * @throws E if {@code mapper} throws while mapping a cell
      * @see #toIntMatrix()
      */
     public <E extends Exception> IntMatrix mapToInt(final Throwables.LongToIntFunction<E> mapper) throws IllegalArgumentException, E {
@@ -2263,9 +2229,14 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Creates a new DoubleMatrix by applying a function that converts long values to double.
-     * The supplied function must be thread-safe when the operation runs in parallel.
-     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
+     * Returns a {@link DoubleMatrix} obtained by applying {@code mapper} to each cell value.
+     * The result has the same shape as this matrix and independent rows.
+     * The mapper controls how values are converted to {@code double}.
+     *
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2280,11 +2251,12 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.mapToDouble((Throwables.LongToDoubleFunction<RuntimeException>) null); // throws IllegalArgumentException
      * }</pre>
      *
-     * @param <E> the type of exception that the function may throw
-     * @param mapper the function to convert long values to double
-     * @return a new {@link DoubleMatrix} with the converted values
+     * @param <E> the type of exception the mapper may throw
+     * @param mapper the function to apply to each cell value
+     * @return a matrix of the mapped values with the same shape as this matrix,
+     *         or {@link DoubleMatrix#empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
-     * @throws E if {@code mapper} throws while converting a matrix element
+     * @throws E if {@code mapper} throws while mapping a cell
      * @see #toDoubleMatrix()
      */
     public <E extends Exception> DoubleMatrix mapToDouble(final Throwables.LongToDoubleFunction<E> mapper) throws IllegalArgumentException, E {
@@ -2336,9 +2308,15 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Creates a new Matrix by applying a function that converts long values to objects of type R.
-     * The supplied function must be thread-safe when the operation runs in parallel.
-     * When executed sequentially, elements are processed in row-major order; when parallelized, the encounter order is unspecified.
+     * Returns a {@link Matrix} obtained by applying {@code mapper} to each cell value.
+     * The result has the same shape as this matrix and independent rows.
+     * The result retains the normalized {@code targetElementType} even when empty.
+     * A {@code null} result is stored as a {@code null} cell.
+     *
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2354,18 +2332,16 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.mapToObj((Throwables.LongFunction<String, RuntimeException>) null, String.class); // throws IllegalArgumentException
      * }</pre>
      *
-     * @param <R> the element type of the resulting matrix
-     * @param <E> the type of exception that the function may throw
-     * @param mapper the function to convert long values to type {@code R}
-     * @param targetElementType the {@code Class} object for type {@code R} (used to allocate the
-     *        {@code R[][]} backing array); must not be {@code null} or {@code void.class},
-     *        and must have fewer than 254 array dimensions
-     * @return a new {@link Matrix Matrix&lt;R&gt;} containing the mapped values
+     * @param <R> the element type of the result
+     * @param <E> the type of exception the mapper may throw
+     * @param mapper the function to apply to each cell value
+     * @param targetElementType the runtime element type for the result, with primitive scalar types
+     *        normalized to their wrapper classes
+     * @return a matrix of the mapped values with the same shape as this matrix
      * @throws IllegalArgumentException if {@code mapper} or {@code targetElementType} is {@code null},
-     *         or {@code targetElementType} is {@code void.class} or an array type with at least 254 dimensions
-     * @throws E if {@code mapper} throws while converting a matrix element
-     * @throws ArrayStoreException if a non-null value returned by {@code mapper} is incompatible with
-     *         {@code targetElementType}, after a primitive scalar type is replaced by its wrapper type
+     *         or if {@code targetElementType} is {@code void.class} or an array type with at least 254 dimensions
+     * @throws E if {@code mapper} throws while mapping a cell
+     * @throws ArrayStoreException if a mapped value is incompatible with the normalized result element type
      */
     public <R, E extends Exception> Matrix<R> mapToObj(final Throwables.LongFunction<? extends R, E> mapper, final Class<R> targetElementType)
             throws IllegalArgumentException, E, ArrayStoreException {
@@ -2424,8 +2400,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Fills all elements of the matrix with the specified value.
-     * The matrix is modified in-place.
+     * Sets every cell of this matrix to {@code value} in place.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2442,7 +2417,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.empty().fill(7L);           // no-op on empty matrix
      * }</pre>
      *
-     * @param value the value to fill the matrix with
+     * @param value the value to store
      */
     public void fill(final long value) {
         if (isEmpty()) {
@@ -2455,14 +2430,12 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Copies values into this matrix from another two-dimensional array, starting at position {@code (0, 0)}.
-     * Equivalent to {@code copyFrom(0, 0, source)}.
-     * The source array can be smaller than this matrix; only the overlapping region is copied.
-     * If the source array is larger, only the portion that fits is copied. {@code null} rows in
-     * {@code source} are skipped (the corresponding row of this matrix is left unchanged).
-     * The matrix is modified in-place.
-     * Source rows may be this matrix's own live backing rows (for example arrays returned by {@link #rowView(int)});
-     * overlapping copies still read every source value as it was when this method was called.
+     * Copies values from {@code source} into this matrix starting at {@code (0, 0)}.
+     * Each source row can have a different length. Only cells that fit are copied.
+     * A {@code null} row leaves the corresponding destination row unchanged.
+     *
+     * <p>Source rows may be live arrays returned by {@link #rowView(int)}.
+     * Overlapping copies use the row references and values in place when the call began.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2479,7 +2452,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.copyFrom((long[][]) null);          // throws IllegalArgumentException (source is null)
      * }</pre>
      *
-     * @param source the two-dimensional array to copy values from; must not be {@code null}
+     * @param source the array of rows to copy
      * @throws IllegalArgumentException if {@code source} is {@code null}
      * @see #copyFrom(int, int, long[][])
      */
@@ -2488,13 +2461,13 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Copies values into a region of this matrix from another two-dimensional array, starting at the
-     * specified destination position.
-     * The source array can extend beyond this matrix's bounds; only the overlapping region is copied.
-     * The matrix is modified in-place. {@code null} rows in {@code source} are skipped (the
-     * corresponding destination row is left unchanged). Elements outside the matrix bounds are ignored.
-     * Source rows may be this matrix's own backing rows (for example arrays returned by {@link #rowView(int)});
-     * overlapping copies still read every source value as it was when this method was called.
+     * Copies values from {@code source} into this matrix starting at {@code (destRowIndex, destColumnIndex)}.
+     * Each source row can have a different length. Only cells that fit are copied.
+     * A {@code null} row leaves the corresponding destination row unchanged.
+     * Starting at {@code rowCount} or {@code columnCount} copies no cells.
+     *
+     * <p>Source rows may be live arrays returned by {@link #rowView(int)}.
+     * Overlapping copies use the row references and values in place when the call began.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2510,12 +2483,13 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.copyFrom(0, 5, new long[][] {{1L}});            // throws IndexOutOfBoundsException (destColumnIndex > columnCount)
      * }</pre>
      *
-     * @param destRowIndex the target row index in this matrix (0-based, must satisfy {@code 0 <= destRowIndex <= rowCount})
-     * @param destColumnIndex the target column index in this matrix (0-based, must satisfy {@code 0 <= destColumnIndex <= columnCount})
-     * @param source the source array to copy values from; must not be {@code null}
-     * @throws IndexOutOfBoundsException if {@code destRowIndex < 0} or {@code destRowIndex > rowCount},
-     *         or if {@code destColumnIndex < 0} or {@code destColumnIndex > columnCount}
+     * @param destRowIndex the starting row index in {@code [0, rowCount]}
+     * @param destColumnIndex the starting column index in {@code [0, columnCount]}
+     * @param source the array of rows to copy
+     * @throws IndexOutOfBoundsException if {@code destRowIndex} is outside {@code [0, rowCount]}
+     *         or {@code destColumnIndex} is outside {@code [0, columnCount]}
      * @throws IllegalArgumentException if {@code source} is {@code null}
+     * @see #copyFrom(long[][])
      */
     public void copyFrom(final int destRowIndex, final int destColumnIndex, final long[][] source) throws IndexOutOfBoundsException, IllegalArgumentException {
         copyRowsFrom(destRowIndex, destColumnIndex, source);
@@ -2539,9 +2513,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns a copy of this matrix.
-     * The returned matrix is a completely independent copy; modifications to one
-     * do not affect the other.
+     * Returns a copy of this matrix with independent rows.
+     * Replacing a cell in one matrix leaves the other matrix unchanged.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2557,8 +2531,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.empty().copy().isEmpty();    // returns true
      * }</pre>
      *
-     * @return a copy of this matrix with full independence guarantee, or the shared {@link #empty()} instance
-     *         if this matrix is {@code 0 x 0} (it has no cells to share)
+     * @return a matrix with the same shape and values as this matrix
+     * @see #copyRows(int, int)
+     * @see #copyColumns(int, int)
+     * @see #copyRegion(int, int, int, int)
      */
     @Override
     public LongMatrix copy() {
@@ -2566,8 +2542,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Creates a copy of a row range from this matrix.
-     * The returned matrix contains only the specified rows and is completely independent from the original matrix.
+     * Returns a copy of the rows in {@code [fromRowIndex, toRowIndex)}.
+     * The result has independent rows and retains the column count even when the range is empty.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2584,10 +2561,11 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      *
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
-     * @return a new {@code LongMatrix} containing the specified rows (an empty range preserves the
-     *         {@code 0 x columnCount} shape, or returns the shared {@link #empty()} singleton when {@code columnCount == 0})
+     * @return a matrix of shape {@code (toRowIndex - fromRowIndex) x columnCount}
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
      *         or {@code fromRowIndex > toRowIndex}
+     * @see #copyColumns(int, int)
+     * @see #copyRegion(int, int, int, int)
      */
     @Override
     public LongMatrix copyRows(final int fromRowIndex, final int toRowIndex) throws IndexOutOfBoundsException {
@@ -2609,7 +2587,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Creates a copy of a submatrix defined by row and column ranges.
+     * Returns a copy of the rectangular region defined by the given row and column ranges.
+     * The result has independent rows. An empty range sets only its own dimension to zero.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2628,12 +2608,12 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * @param toRowIndex the ending row index (exclusive)
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @return a new {@code LongMatrix} containing the specified submatrix (preserving degenerate
-     *         {@code 0 x N} and {@code N x 0} shapes), or the shared {@link #empty()} singleton when
-     *         both selected dimensions are zero
+     * @return a matrix of shape {@code (toRowIndex - fromRowIndex) x (toColumnIndex - fromColumnIndex)}
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
      *         {@code fromRowIndex > toRowIndex}, {@code fromColumnIndex < 0},
      *         {@code toColumnIndex > columnCount}, or {@code fromColumnIndex > toColumnIndex}
+     * @see #copyRows(int, int)
+     * @see #copyColumns(int, int)
      */
     @Override
     public LongMatrix copyRegion(final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex)
@@ -2662,24 +2642,12 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns a new matrix whose dimensions are exactly {@code newRowCount × newColumnCount},
-     * anchored at the top-left corner of this matrix. New cells are filled with {@code 0L}.
+     * Returns a matrix of the requested shape, keeping overlapping cells at their original coordinates.
+     * Rows and columns can grow or shrink independently. Excess rows are removed from the bottom
+     * and excess columns from the right. New cells are filled with {@code 0L}.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <ul>
-     *   <li><b>If a dimension shrinks</b> — elements beyond the new boundary are discarded
-     *       (excess rows removed from the bottom, excess columns removed from the right).</li>
-     *   <li><b>If a dimension grows</b> — new cells are filled with {@code 0L}.</li>
-     *   <li><b>Mixed case</b> — each dimension is treated independently, so it is valid
-     *       to grow rows while truncating columns, or vice versa.</li>
-     * </ul>
-     *
-     * <p>The original matrix is never modified. The result has independent cell storage; a
-     * {@code 0 x 0} result uses the shared empty matrix.</p>
-     *
-     * <p><b>Comparison with {@link #pad(int, int, int, int)}:</b>
-     * {@code resize} takes <em>absolute</em> target dimensions and may truncate existing content.
-     * {@code pad} takes <em>relative</em> padding amounts per edge and <em>never truncates</em>.
-     * Use {@code pad} when the entire original content must be preserved.</p>
+     * <p>Use {@link #pad(int, int, int, int)} to add a border without discarding any cells.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2701,12 +2669,13 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.resize(-1, 2);                   // throws IllegalArgumentException (negative dimension)
      * }</pre>
      *
-     * @param newRowCount the row count of the returned matrix; must be {@code >= 0}
-     * @param newColumnCount the column count of the returned matrix; must be {@code >= 0}
-     * @return a new LongMatrix with the specified dimensions
-     * @throws IllegalArgumentException if {@code newRowCount} or {@code newColumnCount} is negative
+     * @param newRowCount the non-negative number of rows in the result
+     * @param newColumnCount the non-negative number of columns in the result
+     * @return a matrix of shape {@code newRowCount x newColumnCount} with independent rows
+     * @throws IllegalArgumentException if either dimension is negative
      * @see #resize(int, int, long)
      * @see #pad(int, int, int, int)
+     * @see #reshape(int, int)
      */
     @Override
     public LongMatrix resize(final int newRowCount, final int newColumnCount) throws IllegalArgumentException {
@@ -2714,24 +2683,12 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns a new matrix whose dimensions are exactly {@code newRowCount × newColumnCount},
-     * anchored at the top-left corner of this matrix.
+     * Returns a matrix of the requested shape, keeping overlapping cells at their original coordinates.
+     * Rows and columns can grow or shrink independently. Excess rows are removed from the bottom
+     * and excess columns from the right. New cells are filled with {@code defaultValue}.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <ul>
-     *   <li><b>If a dimension shrinks</b> — elements beyond the new boundary are discarded.
-     *       If neither dimension grows, {@code defaultValue} is not used.</li>
-     *   <li><b>If a dimension grows</b> — new cells are filled with {@code defaultValue}.</li>
-     *   <li><b>Mixed case</b> — each dimension is treated independently, so it is valid
-     *       to grow rows while truncating columns, or vice versa.</li>
-     * </ul>
-     *
-     * <p>The original matrix is never modified. The result has independent cell storage; a
-     * {@code 0 x 0} result uses the shared empty matrix.</p>
-     *
-     * <p><b>Comparison with {@link #pad(int, int, int, int, long)}:</b>
-     * {@code resize} takes <em>absolute</em> target dimensions and may truncate existing content.
-     * {@code pad} takes <em>relative</em> padding amounts per edge and <em>never truncates</em>.
-     * Use {@code pad} when the entire original content must be preserved.</p>
+     * <p>Use {@link #pad(int, int, int, int)} to add a border without discarding any cells.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2750,12 +2707,11 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.resize(2, -1, 9L);              // throws IllegalArgumentException (negative dimension)
      * }</pre>
      *
-     * @param newRowCount the row count of the returned matrix; must be {@code >= 0}
-     * @param newColumnCount the column count of the returned matrix; must be {@code >= 0}
-     * @param defaultValue the value used to fill cells that are added when a dimension grows;
-     *        ignored when neither dimension grows
-     * @return a new LongMatrix with the specified dimensions
-     * @throws IllegalArgumentException if {@code newRowCount} or {@code newColumnCount} is negative
+     * @param newRowCount the non-negative number of rows in the result
+     * @param newColumnCount the non-negative number of columns in the result
+     * @param defaultValue the value for new cells
+     * @return a matrix of shape {@code newRowCount x newColumnCount} with independent rows
+     * @throws IllegalArgumentException if either dimension is negative
      * @see #resize(int, int)
      * @see #pad(int, int, int, int, long)
      */
@@ -2770,19 +2726,12 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns a new matrix formed by surrounding this matrix with padding on all four edges.
-     * New cells are filled with {@code 0L}.
+     * Returns a copy of this matrix with padding on the four edges.
+     * The original cell at {@code (i, j)} appears at {@code (padTop + i, padLeft + j)}.
+     * All original cells are preserved. New cells are filled with {@code 0L}.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <p>Unlike {@link #resize(int, int)}, this method <b>never truncates</b>: the entire content
-     * of this matrix is always present in the result. Each parameter specifies how many rows or
-     * columns of padding to add on that edge. The original matrix occupies the interior starting
-     * at row {@code padTop}, column {@code padLeft}.</p>
-     *
-     * <p>Result dimensions:</p>
-     * <ul>
-     *   <li>Rows: {@code padTop + this.rowCount + padBottom}</li>
-     *   <li>Columns: {@code padLeft + this.columnCount + padRight}</li>
-     * </ul>
+     * <p>Use {@link #resize(int, int)} to specify the dimensions of the result directly.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2802,14 +2751,14 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.pad(-1, 0, 0, 0);               // throws IllegalArgumentException (negative padding)
      * }</pre>
      *
-     * @param padTop number of padding rows to add above the original matrix; must be {@code >= 0}
-     * @param padBottom number of padding rows to add below the original matrix; must be {@code >= 0}
-     * @param padLeft number of padding columns to add to the left of the original matrix; must be {@code >= 0}
-     * @param padRight number of padding columns to add to the right of the original matrix; must be {@code >= 0}
-     * @return a new {@code LongMatrix} with dimensions {@code (padTop + rowCount + padBottom) × (padLeft + columnCount + padRight)},
-     *         or the shared {@link #empty()} instance when both resulting dimensions are zero
-     * @throws IllegalArgumentException if any padding parameter is negative or if a resulting
-     *         dimension would overflow {@code Integer.MAX_VALUE}
+     * @param padTop the non-negative number of rows to add above the matrix
+     * @param padBottom the non-negative number of rows to add below the matrix
+     * @param padLeft the non-negative number of columns to add on the left
+     * @param padRight the non-negative number of columns to add on the right
+     * @return a matrix of shape {@code (padTop + rowCount + padBottom) x (padLeft + columnCount + padRight)}
+     *         with independent rows
+     * @throws IllegalArgumentException if any padding width is negative or a resulting dimension exceeds
+     *         {@code Integer.MAX_VALUE}
      * @see #pad(int, int, int, int, long)
      * @see #resize(int, int)
      */
@@ -2819,22 +2768,12 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns a new matrix formed by surrounding this matrix with padding on all four edges.
-     * New cells are filled with {@code defaultValue}.
+     * Returns a copy of this matrix with padding on the four edges.
+     * The original cell at {@code (i, j)} appears at {@code (padTop + i, padLeft + j)}.
+     * All original cells are preserved. New cells are filled with {@code defaultValue}.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <p>Unlike {@link #resize(int, int, long)}, this method <b>never truncates</b>: the entire
-     * content of this matrix is always present in the result. Each parameter specifies how many
-     * rows or columns of padding to add on that edge. The original matrix occupies the interior
-     * starting at row {@code padTop}, column {@code padLeft}.</p>
-     *
-     * <p>Result dimensions:</p>
-     * <ul>
-     *   <li>Rows: {@code padTop + this.rowCount + padBottom}</li>
-     *   <li>Columns: {@code padLeft + this.columnCount + padRight}</li>
-     * </ul>
-     *
-     * <p><b>Typical uses:</b> border padding in image/grid processing, adding margins around
-     * a data region, creating convolution-safe buffers.</p>
+     * <p>Use {@link #resize(int, int)} to specify the dimensions of the result directly.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2854,15 +2793,15 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.pad(-1, 0, 0, 0, 9L);        // throws IllegalArgumentException (negative padding)
      * }</pre>
      *
-     * @param padTop number of padding rows to add above the original matrix; must be {@code >= 0}
-     * @param padBottom number of padding rows to add below the original matrix; must be {@code >= 0}
-     * @param padLeft number of padding columns to add to the left of the original matrix; must be {@code >= 0}
-     * @param padRight number of padding columns to add to the right of the original matrix; must be {@code >= 0}
-     * @param defaultValue the value to fill all new padding cells with
-     * @return a new {@code LongMatrix} with dimensions {@code (padTop + rowCount + padBottom) × (padLeft + columnCount + padRight)},
-     *         or the shared {@link #empty()} instance when both resulting dimensions are zero
-     * @throws IllegalArgumentException if any padding parameter is negative or if a resulting
-     *         dimension would overflow {@code Integer.MAX_VALUE}
+     * @param padTop the non-negative number of rows to add above the matrix
+     * @param padBottom the non-negative number of rows to add below the matrix
+     * @param padLeft the non-negative number of columns to add on the left
+     * @param padRight the non-negative number of columns to add on the right
+     * @param defaultValue the value for new cells
+     * @return a matrix of shape {@code (padTop + rowCount + padBottom) x (padLeft + columnCount + padRight)}
+     *         with independent rows
+     * @throws IllegalArgumentException if any padding width is negative or a resulting dimension exceeds
+     *         {@code Integer.MAX_VALUE}
      * @see #pad(int, int, int, int)
      * @see #resize(int, int, long)
      */
@@ -2917,11 +2856,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Reverses the order of elements in each row in-place (horizontal flip).
-     * This modifies the current matrix; each row is reversed left-to-right.
-     *
-     * <p>This is an in-place operation that modifies the current matrix.
-     * For a non-destructive version that returns a new matrix, use {@link #flipHorizontally()}.</p>
+     * Reverses the elements of each row in place.
+     * The element at {@code (i, j)} moves to {@code (i, columnCount - 1 - j)}.
+     * Existing {@linkplain #rowView(int) row views} reflect the reversed order.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2951,9 +2888,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns a new matrix that is a horizontal flip of this matrix (columns in reversed order).
-     * Each row is reversed left-to-right (the leftmost element becomes rightmost).
-     * The original matrix is not modified.
+     * Returns a copy of this matrix with the elements of each row in reverse order.
+     * The element at {@code (i, j)} appears at {@code (i, columnCount - 1 - j)} in the result.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2967,7 +2904,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.empty().flipHorizontally().isEmpty(); // returns true
      * }</pre>
      *
-     * @return a new LongMatrix with each row reversed
+     * @return a matrix of shape {@code rowCount x columnCount} with independent rows
      * @see #flipHorizontallyInPlace()
      * @see #flipVertically()
      * @see <a href="https://www.mathworks.com/help/matlab/ref/flip.html#btz149s-1">MATLAB flip function</a>
@@ -2978,9 +2915,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns a new matrix that is a vertical flip of this matrix (rows in reversed order).
-     * The topmost row becomes bottommost.
-     * The original matrix is not modified.
+     * Returns a copy of this matrix with the rows in reverse order.
+     * The element at {@code (i, j)} appears at {@code (rowCount - 1 - i, j)} in the result.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2994,7 +2931,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.empty().flipVertically().isEmpty(); // returns true
      * }</pre>
      *
-     * @return a new LongMatrix with rows reversed
+     * @return a matrix of shape {@code rowCount x columnCount} with independent rows
      * @see #flipVerticallyInPlace()
      * @see #flipHorizontally()
      * @see <a href="https://www.mathworks.com/help/matlab/ref/flip.html#btz149s-1">MATLAB flip function</a>
@@ -3015,10 +2952,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns a new matrix that is this matrix rotated 90 degrees clockwise.
-     * The resulting matrix has dimensions swapped (rows become columns), with the first
-     * row of the result being the first column of the original read from bottom to top.
-     * The original matrix is not modified.
+     * Returns a copy of this matrix rotated 90 degrees clockwise.
+     * The element at {@code (i, j)} appears at {@code (j, rowCount - 1 - i)} in the result.
+     * The dimensions swap even for empty matrices, so {@code 0 x N} becomes {@code N x 0} and vice versa.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3034,9 +2971,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.empty().rotate90().isEmpty(); // returns true
      * }</pre>
      *
-     * @return a new matrix rotated 90 degrees clockwise (dimensions {@code columnCount × rowCount});
-     *         an {@code N x 0} matrix becomes {@code 0 x N} (retaining {@code N} as its logical column count),
-     *         a {@code 0 x N} matrix becomes {@code N x 0}, and a {@code 0 x 0} matrix returns the shared {@link #empty()} singleton
+     * @return a matrix of shape {@code columnCount x rowCount} with independent rows
      * @see #rotate180()
      * @see #rotate270()
      * @see #transpose()
@@ -3047,10 +2982,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns a new matrix that is this matrix rotated 180 degrees.
-     * This is equivalent to flipping both horizontally and vertically, reversing the
-     * order of all elements. The resulting matrix has the same dimensions as the original.
-     * The original matrix is not modified.
+     * Returns a copy of this matrix rotated 180 degrees.
+     * The element at {@code (i, j)} appears at {@code (rowCount - 1 - i, columnCount - 1 - j)} in the result.
+     * This is equivalent to {@code rotate90().rotate90()}.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3064,7 +2999,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.empty().rotate180().isEmpty(); // returns true
      * }</pre>
      *
-     * @return a new matrix that is this matrix rotated 180 degrees
+     * @return a matrix of shape {@code rowCount x columnCount} with independent rows
      * @see #rotate90()
      * @see #rotate270()
      */
@@ -3097,11 +3032,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns a new matrix that is this matrix rotated 270 degrees clockwise.
-     * This is equivalent to rotating 90 degrees counter-clockwise.
-     * The resulting matrix has dimensions swapped (rows become columns), with the first
-     * row of the result being the last column of the original read from top to bottom.
-     * The original matrix is not modified.
+     * Returns a copy of this matrix rotated 270 degrees clockwise (90 degrees counterclockwise).
+     * The element at {@code (i, j)} appears at {@code (columnCount - 1 - j, i)} in the result.
+     * The dimensions swap even for empty matrices, so {@code 0 x N} becomes {@code N x 0} and vice versa.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3117,9 +3051,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.empty().rotate270().isEmpty(); // returns true
      * }</pre>
      *
-     * @return a new matrix rotated 270 degrees clockwise (dimensions {@code columnCount × rowCount});
-     *         an {@code N x 0} matrix becomes {@code 0 x N} (retaining {@code N} as its logical column count),
-     *         a {@code 0 x N} matrix becomes {@code N x 0}, and a {@code 0 x 0} matrix returns the shared {@link #empty()} singleton
+     * @return a matrix of shape {@code columnCount x rowCount} with independent rows
      * @see #rotate90()
      * @see #rotate180()
      * @see #transpose()
@@ -3130,10 +3062,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns a new matrix that is the transpose of this matrix.
-     * The element at position {@code (i, j)} in this matrix appears at position {@code (j, i)}
-     * in the result. The resulting matrix has dimensions swapped: {@code columnCount x rowCount}.
-     * The original matrix is not modified.
+     * Returns the transpose of this matrix.
+     * The element at {@code (i, j)} appears at {@code (j, i)} in the result.
+     * The dimensions swap even for empty matrices, so {@code 0 x N} becomes {@code N x 0} and vice versa.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3147,10 +3079,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.empty().transpose().isEmpty();      // returns true
      * }</pre>
      *
-     * @return a new {@code LongMatrix} of shape {@code columnCount x rowCount} that is the transpose
-     *         of this matrix; an {@code N x 0} matrix becomes {@code 0 x N} (retaining {@code N} as its
-     *         logical column count), a {@code 0 x N} matrix becomes {@code N x 0}, and a {@code 0 x 0}
-     *         matrix returns the shared {@link #empty()} singleton
+     * @return a matrix of shape {@code columnCount x rowCount} with independent rows
+     * @see #rotate90()
+     * @see #rotate270()
      */
     @Override
     public LongMatrix transpose() {
@@ -3237,12 +3168,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Reshapes this matrix to the specified dimensions and pads any extra trailing cells.
-     * Elements are taken in row-major order from this matrix and placed into the new shape.
-     * The new shape must have at least as many total cells as the original
-     * ({@code (long) newRowCount * newColumnCount >= elementCount()}).
-     * Any extra trailing cells in the new shape are filled with {@code 0L}.
-     * The original matrix is not modified.
+     * Returns a matrix with the requested shape, preserving all elements in row-major order.
+     * The requested shape must satisfy {@code (long) newRowCount * newColumnCount >= elementCount()}.
+     * Trailing cells are filled with {@code 0L}.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3258,12 +3187,14 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.reshapeAndPad(-1, 6);                  // throws IllegalArgumentException (negative dimension)
      * }</pre>
      *
-     * @param newRowCount the number of rows in the reshaped matrix; must be {@code >= 0}
-     * @param newColumnCount the number of columns in the reshaped matrix; must be {@code >= 0}
-     * @return a {@code LongMatrix} with the requested dimensions and independent rows,
-     *         or the shared {@link #empty()} instance when both dimensions are zero
-     * @throws IllegalArgumentException if a dimension is negative or the total cell count
-     *         {@code (long) newRowCount * newColumnCount} is too small to hold every existing element
+     * @param newRowCount the non-negative number of rows in the result
+     * @param newColumnCount the non-negative number of columns in the result
+     * @return a matrix of shape {@code newRowCount x newColumnCount} with independent rows
+     * @throws IllegalArgumentException if either dimension is negative or the requested shape is too small
+     *         to hold all existing elements
+     * @see #reshape(int, int)
+     * @see #reshapeAndPadToColumnCount(int)
+     * @see #resize(int, int)
      */
     @Override
     public LongMatrix reshapeAndPad(final int newRowCount, final int newColumnCount) throws IllegalArgumentException {
@@ -3365,11 +3296,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Repeats elements in both row and column directions.
-     * Each element is repeated to form a block of size rowRepeats x columnRepeats.
-     * Zero dimensions scale identically: a {@code 0 x N} matrix produces a {@code 0 x (N * columnRepeats)}
-     * matrix, an {@code N x 0} matrix produces an {@code (N * rowRepeats) x 0} matrix, and a {@code 0 x 0}
-     * matrix returns the shared {@link #empty()} singleton.
+     * Returns a matrix in which each element expands into a {@code rowRepeats x columnRepeats} block.
+     * Each dimension scales independently, even when the other dimension is zero.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3384,11 +3313,11 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.repeatElements(2, -1);          // throws IllegalArgumentException (not positive)
      * }</pre>
      *
-     * @param rowRepeats number of times to repeat each element in row direction; must be {@code > 0}
-     * @param columnRepeats number of times to repeat each element in column direction; must be {@code > 0}
-     * @return a {@code LongMatrix} with dimensions {@code (rowCount * rowRepeats) × (columnCount * columnRepeats)}
-     * @throws IllegalArgumentException if {@code rowRepeats} or {@code columnRepeats} is not positive,
-     *         or if the resulting dimensions would overflow {@code Integer.MAX_VALUE}
+     * @param rowRepeats the positive number of rows in each block
+     * @param columnRepeats the positive number of columns in each block
+     * @return a matrix of shape {@code (rowCount * rowRepeats) x (columnCount * columnRepeats)} with independent rows
+     * @throws IllegalArgumentException if either repeat count is less than one or a resulting dimension exceeds
+     *         {@code Integer.MAX_VALUE}
      * @see #repeatMatrix(int, int)
      * @see <a href="https://www.mathworks.com/help/matlab/ref/repelem.html">MATLAB repelem function</a>
      */
@@ -3452,11 +3381,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Repeats the entire matrix in a repeated pattern.
-     * The matrix is repeated as a whole {@code rowRepeats} times vertically and {@code columnRepeats} times horizontally.
-     * Zero dimensions scale identically: a {@code 0 x N} matrix produces a {@code 0 x (N * columnRepeats)}
-     * matrix, an {@code N x 0} matrix produces an {@code (N * rowRepeats) x 0} matrix, and a {@code 0 x 0}
-     * matrix returns the shared {@link #empty()} singleton. No cells are copied for any empty shape.
+     * Returns a matrix formed by tiling this entire matrix {@code rowRepeats} times vertically
+     * and {@code columnRepeats} times horizontally.
+     * Each dimension scales independently, even when the other dimension is zero.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3471,11 +3399,11 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.repeatMatrix(2, -1);            // throws IllegalArgumentException (not positive)
      * }</pre>
      *
-     * @param rowRepeats number of times to repeat the matrix vertically; must be {@code > 0}
-     * @param columnRepeats number of times to repeat the matrix horizontally; must be {@code > 0}
-     * @return a {@code LongMatrix} with dimensions {@code (rowCount * rowRepeats) × (columnCount * columnRepeats)}
-     * @throws IllegalArgumentException if {@code rowRepeats} or {@code columnRepeats} is not positive,
-     *         or if the resulting dimensions would overflow {@code Integer.MAX_VALUE}
+     * @param rowRepeats the positive number of times to repeat the matrix vertically
+     * @param columnRepeats the positive number of times to repeat the matrix horizontally
+     * @return a matrix of shape {@code (rowCount * rowRepeats) x (columnCount * columnRepeats)} with independent rows
+     * @throws IllegalArgumentException if either repeat count is less than one or a resulting dimension exceeds
+     *         {@code Integer.MAX_VALUE}
      * @see #repeatElements(int, int)
      * @see <a href="https://www.mathworks.com/help/matlab/ref/repmat.html">MATLAB repmat function</a>
      */
@@ -3518,8 +3446,11 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns a new {@link LongList} containing all elements of this matrix in row-major order.
-     * The returned list owns its data; modifications to it do not affect this matrix.
+     * Returns a list of all elements in row-major order.
+     * The list has independent storage. Replacing an entry in the list leaves the matrix unchanged.
+     *
+     * <p>For a single pass over the elements, {@link #rowMajorStream()} avoids allocating
+     * storage for the entire list.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3533,9 +3464,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.wrap(new long[][] {{7L}}).flatten().get(0); // returns 7L (single element)
      * }</pre>
      *
-     * @return a new {@link LongList} of all elements in row-major order
-     * @throws IllegalStateException if {@code (long) rowCount * columnCount > Integer.MAX_VALUE}
+     * @return a list of {@link #elementCount()} elements in row-major order
+     * @throws IllegalStateException if {@code elementCount()} exceeds {@link Integer#MAX_VALUE}
      * @see #rowMajorStream()
+     * @see #mutateViaFlatArray(Throwables.Consumer)
      */
     @Override
     public LongList flatten() throws IllegalStateException {
@@ -3571,18 +3503,13 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Exposes the elements of this matrix to {@code action} as a temporary one-dimensional array
-     * laid out in row-major order, then propagates any modifications back into the matrix if the
-     * action completes normally.
+     * Passes a temporary array of all elements in row-major order to {@code action}.
+     * If the action returns normally, the matrix copies the values back in the same order.
+     * If the action throws, the matrix skips this step. Changes made directly through other
+     * references to the matrix remain in effect.
      *
-     * <p>This enables operations that need to process all matrix elements together (e.g., sorting all
-     * elements across the entire matrix). The shape of this matrix is preserved; only element
-     * values change. If the action throws, none of its changes to the temporary array are copied
-     * back. Each logical row occupies its own segment in the temporary array, and copy-back proceeds
-     * in row-major order.</p>
-     *
-     * <p>For a matrix with no rows, the action is not invoked. For a matrix with one or more
-     * zero-length rows, the action is invoked once with an empty array.</p>
+     * <p>A matrix with no rows skips the action. A matrix with at least one row and no columns
+     * calls the action once with a zero-length array.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3598,11 +3525,12 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.empty().mutateViaFlatArray(arr -> { });  // no-op on empty matrix
      * }</pre>
      *
-     * @param <E> the type of exception that the operation may throw
-     * @param action the operation to apply to the temporary flattened array
+     * @param <E> the type of exception the action may throw
+     * @param action the action to perform on the temporary array
      * @throws IllegalArgumentException if {@code action} is {@code null}
-     * @throws IllegalStateException if the number of matrix elements exceeds {@link Integer#MAX_VALUE}
-     * @throws E if {@code action} throws while processing the temporary flattened array
+     * @throws IllegalStateException if {@code elementCount()} exceeds {@link Integer#MAX_VALUE}
+     * @throws E if {@code action} throws while processing the array
+     * @see #flatten()
      * @see Arrays#mutateViaFlatArray(long[][], Throwables.Consumer)
      */
     @Override
@@ -3634,12 +3562,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Stacks this matrix vertically with another matrix (vertical concatenation).
-     * The matrices must have the same number of columns. The result has rows from this matrix
-     * on top and rows from the other matrix below.
-     *
-     * <p>This operation is also known as vertical concatenation or rbind (bind by rows).
-     * Creates a new matrix; the original matrices are not modified.</p>
+     * Returns a matrix formed by placing {@code other} below this matrix.
+     * The matrices must have the same column count. The result has independent rows.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3655,10 +3580,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * a.stackVertically((LongMatrix) null);  // throws IllegalArgumentException (other is null)
      * }</pre>
      *
-     * @param other the matrix to stack below this matrix (must have the same column count)
-     * @return a new LongMatrix with dimensions (this.rowCount + other.rowCount) x this.columnCount
-     * @throws IllegalArgumentException if {@code other} is {@code null}, if {@code this.columnCount != other.columnCount},
-     *         or if the merged row count would exceed {@code Integer.MAX_VALUE}
+     * @param other the matrix to place below this matrix
+     * @return a matrix of shape {@code (rowCount + other.rowCount) x columnCount}
+     * @throws IllegalArgumentException if {@code other} is {@code null}, has a different column count,
+     *         or the combined row count exceeds {@code Integer.MAX_VALUE}
      * @see #stackHorizontally(LongMatrix)
      */
     @Override
@@ -3684,12 +3609,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Stacks this matrix horizontally with another matrix (horizontal concatenation).
-     * The matrices must have the same number of rows. The result has columns from this matrix
-     * on the left and columns from the other matrix on the right.
-     *
-     * <p>This operation is also known as horizontal concatenation or cbind (bind by columns).
-     * Creates a new matrix; the original matrices are not modified.</p>
+     * Returns a matrix formed by placing {@code other} to the right of this matrix.
+     * The matrices must have the same row count. The result has independent rows.
+     * A {@code 0 x 0} result uses {@link #empty()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3705,10 +3627,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * a.stackHorizontally((LongMatrix) null); // throws IllegalArgumentException (other is null)
      * }</pre>
      *
-     * @param other the matrix to stack to the right of this matrix (must have the same row count)
-     * @return a new LongMatrix with dimensions this.rowCount x (this.columnCount + other.columnCount)
-     * @throws IllegalArgumentException if {@code other} is {@code null}, if {@code this.rowCount != other.rowCount},
-     *         or if the merged column count would exceed {@code Integer.MAX_VALUE}
+     * @param other the matrix to place to the right of this matrix
+     * @return a matrix of shape {@code rowCount x (columnCount + other.columnCount)}
+     * @throws IllegalArgumentException if {@code other} is {@code null}, has a different row count,
+     *         or the combined column count exceeds {@code Integer.MAX_VALUE}
      * @see #stackVertically(LongMatrix)
      */
     @Override
@@ -3736,8 +3658,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Performs element-wise addition with another matrix.
-     * The matrices must have the same dimensions. The original matrices are not modified.
+     * Adds corresponding cells of this matrix and {@code other}.
+     * The matrices must have the same shape. Both inputs remain unchanged.
      *
      * <p><b>Overflow:</b> arithmetic uses standard Java {@code long} addition, which silently
      * wraps around modulo 2<sup>64</sup> on overflow.
@@ -3761,20 +3683,22 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * a.add((LongMatrix) null);              // throws IllegalArgumentException (other is null)
      * }</pre>
      *
-     * @param other the matrix to add to this matrix; must not be {@code null} and must have the same shape
-     * @return a new {@code LongMatrix} containing the element-wise sum
-     * @throws IllegalArgumentException if {@code other} is {@code null}, or if the matrices have different shapes
+     * @param other the right operand, with the same shape as this matrix
+     * @return the element-wise sum with the same shape as the inputs,
+     *         or {@link #empty()} for a {@code 0 x 0} result
+     * @throws IllegalArgumentException if {@code other} is {@code null} or has a different shape
+     * @see #addExact(LongMatrix)
      * @see #subtract(LongMatrix)
      * @see #zipWith(LongMatrix, Throwables.LongBinaryOperator)
-     * @see #addExact(LongMatrix)
      */
     public LongMatrix add(final LongMatrix other) throws IllegalArgumentException {
         return addOrSubtract(other, false);
     }
 
     /**
-     * Adds corresponding elements and throws instead of silently wrapping on {@code long} overflow.
-     * The original matrices are not modified.
+     * Adds corresponding cells of this matrix and {@code other}.
+     * The matrices must have the same shape. Both inputs remain unchanged.
+     * The operation checks each sum against the {@code long} range.
      *
      * <p>The operation may be performed in parallel for large matrices.</p>
      *
@@ -3790,8 +3714,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * big.addExact(LongMatrix.wrap(new long[][] {{1L}})); // throws ArithmeticException (long overflow)
      * }</pre>
      *
-     * @param other the matrix to add; must be non-{@code null} and have the same shape
-     * @return the exact element-wise sum
+     * @param other the right operand, with the same shape as this matrix
+     * @return the element-wise sum with the same shape as the inputs,
+     *         or {@link #empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code other} is {@code null} or has a different shape
      * @throws ArithmeticException if any element sum overflows {@code long}
      * @see #add(LongMatrix)
@@ -3803,8 +3728,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Performs element-wise subtraction ({@code this - other}).
-     * The matrices must have the same dimensions. The original matrices are not modified.
+     * Subtracts each cell of {@code other} from the corresponding cell of this matrix.
+     * The matrices must have the same shape. Both inputs remain unchanged.
      *
      * <p><b>Overflow:</b> arithmetic uses standard Java {@code long} subtraction, which silently
      * wraps around modulo 2<sup>64</sup> on overflow.
@@ -3829,12 +3754,13 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * a.subtract((LongMatrix) null);         // throws IllegalArgumentException (other is null)
      * }</pre>
      *
-     * @param other the matrix to subtract from this matrix; must not be {@code null} and must have the same shape
-     * @return a new {@code LongMatrix} containing the element-wise difference {@code this - other}
-     * @throws IllegalArgumentException if {@code other} is {@code null}, or if the matrices have different shapes
+     * @param other the right operand, with the same shape as this matrix
+     * @return the element-wise difference with the same shape as the inputs,
+     *         or {@link #empty()} for a {@code 0 x 0} result
+     * @throws IllegalArgumentException if {@code other} is {@code null} or has a different shape
+     * @see #subtractExact(LongMatrix)
      * @see #add(LongMatrix)
      * @see #zipWith(LongMatrix, Throwables.LongBinaryOperator)
-     * @see #subtractExact(LongMatrix)
      */
     public LongMatrix subtract(final LongMatrix other) throws IllegalArgumentException {
         return addOrSubtract(other, true);
@@ -3886,8 +3812,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Subtracts corresponding elements ({@code this - other}) and throws instead of silently wrapping on {@code long} overflow.
-     * The original matrices are not modified.
+     * Subtracts each cell of {@code other} from the corresponding cell of this matrix.
+     * The matrices must have the same shape. Both inputs remain unchanged.
+     * The operation checks each difference against the {@code long} range.
      *
      * <p>The operation may be performed in parallel for large matrices.</p>
      *
@@ -3903,8 +3830,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * min.subtractExact(LongMatrix.wrap(new long[][] {{1L}})); // throws ArithmeticException (long overflow)
      * }</pre>
      *
-     * @param other the matrix to subtract; must be non-{@code null} and have the same shape
-     * @return the exact element-wise difference {@code this - other}
+     * @param other the right operand, with the same shape as this matrix
+     * @return the element-wise difference with the same shape as the inputs,
+     *         or {@link #empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code other} is {@code null} or has a different shape
      * @throws ArithmeticException if any element difference overflows {@code long}
      * @see #subtract(LongMatrix)
@@ -4069,12 +3997,12 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     private static final long MATMUL_TILE_MIN_RIGHT_BYTES = 3L << 20;
 
     /**
-     * Performs matrix multiplication (Cayley product) with another matrix.
-     * The number of columns in this matrix must equal the number of rows in {@code other}.
-     * Result has shape {@code this.rowCount x other.columnCount}. The original matrices are not modified.
+     * Returns the matrix product of this matrix and {@code other}.
+     * The column count of this matrix must equal the row count of {@code other}.
+     * Result cell {@code (i, j)} is the dot product of row {@code i} of this matrix and
+     * column {@code j} of {@code other}. Both inputs remain unchanged.
      *
-     * <p><b>Note:</b> This is the linear-algebra matrix product, not element-wise multiplication.
-     * For element-wise multiplication use {@link #zipWith(LongMatrix, Throwables.LongBinaryOperator)}.</p>
+     * <p>For element-wise multiplication, use {@link #zipWith(LongMatrix, Throwables.LongBinaryOperator)}.</p>
      *
      * <p><b>Overflow:</b> each result holds the low 64 bits of the mathematical dot product,
      * so values wrap modulo 2<sup>64</sup>. Use {@link #matrixMultiplyExact(LongMatrix)} to
@@ -4099,11 +4027,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * a.matrixMultiply((LongMatrix) null);           // throws IllegalArgumentException (other is null)
      * }</pre>
      *
-     * @param other the matrix to multiply with; must not be {@code null}
+     * @param other the right operand, with one row for each column of this matrix
      * @return the product of shape {@code this.rowCount x other.columnCount}. If the inner
      *         dimension is zero, all output cells are zero. A {@code 0 x 0} product uses {@link #empty()}.
-     * @throws IllegalArgumentException if {@code other} is {@code null} or if
-     *         {@code this.columnCount != other.rowCount}
+     * @throws IllegalArgumentException if {@code other} is {@code null} or {@code this.columnCount != other.rowCount}
      * @see #matrixMultiplyExact(LongMatrix)
      */
     public LongMatrix matrixMultiply(final LongMatrix other) throws IllegalArgumentException {
@@ -4396,10 +4323,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * huge.matrixMultiplyExact(LongMatrix.wrap(new long[][] {{1L}, {1L}})); // throws ArithmeticException (long overflow)
      * }</pre>
      *
-     * @param other the right operand; must be non-{@code null} and dimensionally compatible
+     * @param other the right operand, with one row for each column of this matrix
      * @return the exact product of shape {@code this.rowCount x other.columnCount}. If the inner
      *         dimension is zero, all output cells are zero. A {@code 0 x 0} product uses {@link #empty()}.
-     * @throws IllegalArgumentException if {@code other} is {@code null} or {@code columnCount != other.rowCount}
+     * @throws IllegalArgumentException if {@code other} is {@code null} or {@code this.columnCount != other.rowCount}
      * @throws ArithmeticException if any finished dot-product result cell does not fit in a {@code long}
      * @see #matrixMultiply(LongMatrix)
      * @see #addExact(LongMatrix)
@@ -5236,9 +5163,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Converts this primitive long matrix to a boxed {@link Matrix Matrix&lt;Long&gt;}.
-     *
-     * <p>The operation may be performed in parallel for large matrices.</p>
+     * Returns a {@code Matrix<Long>} containing the boxed values of this matrix.
+     * The conversion preserves both dimensions and may run in parallel.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5294,16 +5220,12 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Converts this {@code long} matrix to an {@link IntMatrix}.
-     * Each long value is narrowed to int by a Java primitive narrowing cast, which discards
-     * all but the low-order 32 bits (per JLS §5.1.3).
+     * Converts each cell to {@code int} and returns the result in an {@link IntMatrix}.
+     * Java's narrowing conversion retains the low 32 bits. Values outside the {@code int} range
+     * wrap modulo 2<sup>32</sup> and can change sign. For example, {@code (int) Long.MAX_VALUE}
+     * is {@code -1}.
      *
-     * <p><b>&#9888;&#65039; Warning:</b> This is a narrowing conversion that may lose information.
-     * Values outside the int range ({@code Integer.MIN_VALUE} to {@code Integer.MAX_VALUE})
-     * wrap around modulo 2<sup>32</sup> rather than being clamped; the resulting int may have a
-     * different sign than the original long (e.g. {@code (int) Long.MAX_VALUE} is {@code -1}).</p>
-     *
-     * <p>The operation may be performed in parallel for large matrices.</p>
+     * <p>The conversion preserves both dimensions and may run in parallel.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5317,9 +5239,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.empty().toIntMatrix().isEmpty(); // returns true
      * }</pre>
      *
-     * @return an {@link IntMatrix} with the same shape and the converted values,
-     *         or {@link IntMatrix#empty()} for a {@code 0 x 0} input
+     * @return a matrix with the same shape and independent rows, or {@link IntMatrix#empty()} for a {@code 0 x 0} input
      * @see #mapToInt(Throwables.LongToIntFunction)
+     * @see #toFloatMatrix()
+     * @see #toDoubleMatrix()
      */
     public IntMatrix toIntMatrix() {
         if (isEmpty()) {
@@ -5362,15 +5285,13 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Converts this {@code long} matrix to a {@link FloatMatrix}.
-     * Each long value is converted to float by Java's standard {@code long}-to-{@code float} widening
-     * primitive conversion (which may lose precision despite being a widening conversion).
+     * Converts each cell to {@code float} and returns the result in a {@link FloatMatrix}.
+     * A {@code float} has 24 bits of significand precision. Integers with magnitude greater than
+     * 2<sup>24</sup> may round to the nearest representable value. For example,
+     * {@code Long.MAX_VALUE} rounds to 2<sup>63</sup>. All {@code long} values are within the finite
+     * range of {@code float}.
      *
-     * <p><b>&#9888;&#65039; Warning:</b> Precision loss may occur for large long values. The {@code float} type has
-     * only 24 bits of significand precision, so long values with absolute values greater than 2<sup>24</sup>
-     * ({@code 16_777_216}) may be rounded.</p>
-     *
-     * <p>The operation may be performed in parallel for large matrices.</p>
+     * <p>The conversion preserves both dimensions and may run in parallel.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5384,8 +5305,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.empty().toFloatMatrix().isEmpty(); // returns true
      * }</pre>
      *
-     * @return a {@link FloatMatrix} with the same shape and the converted values,
-     *         or {@link FloatMatrix#empty()} for a {@code 0 x 0} input
+     * @return a matrix with the same shape and independent rows, or {@link FloatMatrix#empty()} for a {@code 0 x 0} input
+     * @see #toIntMatrix()
+     * @see #toDoubleMatrix()
      * @see FloatMatrix#from(long[]...)
      */
     public FloatMatrix toFloatMatrix() {
@@ -5393,15 +5315,13 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Converts this {@code long} matrix to a {@link DoubleMatrix}.
-     * Each long value is converted to double by Java's standard {@code long}-to-{@code double} widening
-     * primitive conversion (which may lose precision despite being a widening conversion).
+     * Converts each cell to {@code double} and returns the result in a {@link DoubleMatrix}.
+     * A {@code double} has 53 bits of significand precision. Integers with magnitude greater than
+     * 2<sup>53</sup> may round to the nearest representable value. For example,
+     * {@code Long.MAX_VALUE} rounds to 2<sup>63</sup>. All {@code long} values are within the finite
+     * range of {@code double}.
      *
-     * <p><b>&#9888;&#65039; Warning:</b> Precision loss may occur for large long values. The {@code double} type has
-     * only 53 bits of significand precision, so long values with absolute values greater than 2<sup>53</sup>
-     * ({@code 9_007_199_254_740_992}) may be rounded.</p>
-     *
-     * <p>The operation may be performed in parallel for large matrices.</p>
+     * <p>The conversion preserves both dimensions and may run in parallel.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5415,9 +5335,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.empty().toDoubleMatrix().isEmpty(); // returns true
      * }</pre>
      *
-     * @return a {@link DoubleMatrix} with the same shape and the converted values,
-     *         or {@link DoubleMatrix#empty()} for a {@code 0 x 0} input
+     * @return a matrix with the same shape and independent rows, or {@link DoubleMatrix#empty()} for a {@code 0 x 0} input
      * @see #mapToDouble(Throwables.LongToDoubleFunction)
+     * @see #toIntMatrix()
+     * @see #toFloatMatrix()
      * @see DoubleMatrix#from(long[]...)
      */
     public DoubleMatrix toDoubleMatrix() {
@@ -5425,17 +5346,14 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Performs element-wise operation on two matrices using a binary operator.
-     * The matrices must have the same dimensions. Corresponding elements from both matrices
-     * are combined using the provided function to produce the result matrix.
+     * Combines corresponding cells of two matrices of the same shape.
+     * At each position, {@code zipFunction} receives the values from
+     * this matrix and {@code other}, in that order. The result has independent rows.
      *
-     * <p>This is a generalized element-wise operation. For the common element-wise operations of addition and
-     * subtraction, consider using the dedicated methods {@link #add(LongMatrix)} and {@link #subtract(LongMatrix)};
-     * for the linear-algebra matrix product (which is not an element-wise operation), use {@link #matrixMultiply(LongMatrix)}.</p>
-     *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. When executed sequentially,
-     * elements are processed in row-major order; when parallelized, the encounter order is unspecified and the supplied
-     * function must be thread-safe. Creates a new matrix; the original matrices are not modified.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code zipFunction} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5453,16 +5371,17 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * a.zipWith(b, (Throwables.LongBinaryOperator<RuntimeException>) null); // throws IllegalArgumentException (null function)
      * }</pre>
      *
-     * @param <E> the type of exception that the zip function may throw
-     * @param other the second matrix (must have the same dimensions as this matrix)
-     * @param zipFunction the binary operator to apply to corresponding elements; receives the
-     *                    element from this matrix as first argument and the element from
-     *                    {@code other} as second argument
-     * @return a new {@code LongMatrix} with the results of the element-wise operation
-     * @throws IllegalArgumentException if {@code other} is {@code null} or its shape differs from this matrix's shape,
-     *         or if {@code zipFunction} is {@code null}
-     * @throws E if {@code zipFunction} throws while combining values at a matrix position
+     * @param <E> the type of exception the zip function may throw
+     * @param other the second matrix
+     * @param zipFunction the function to apply to corresponding values
+     * @return a matrix of the combined values with the same shape as the inputs,
+     *         or {@link #empty()} for a {@code 0 x 0} result
+     * @throws IllegalArgumentException if an input matrix or {@code zipFunction} is {@code null} or the shapes differ
+     * @throws E if {@code zipFunction} throws while combining values
      * @see #zipWith(LongMatrix, LongMatrix, Throwables.LongTernaryOperator)
+     * @see #add(LongMatrix)
+     * @see #subtract(LongMatrix)
+     * @see #matrixMultiply(LongMatrix)
      */
     public <E extends Exception> LongMatrix zipWith(final LongMatrix other, final Throwables.LongBinaryOperator<E> zipFunction)
             throws IllegalArgumentException, E {
@@ -5518,16 +5437,14 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Performs element-wise operation on three matrices using a ternary operator.
-     * All matrices must have the same dimensions. Corresponding elements from all three matrices
-     * are combined using the provided function to produce the result matrix.
+     * Combines corresponding cells of three matrices of the same shape.
+     * At each position, {@code zipFunction} receives the values from
+     * this matrix, {@code other} and {@code third}, in that order. The result has independent rows.
      *
-     * <p>This is useful for operations that combine three matrices, such as weighted averages,
-     * conditional selection, or mathematical formulas involving three variables.</p>
-     *
-     * <p>The operation may be performed in parallel for large matrices to improve performance. When executed sequentially,
-     * elements are processed in row-major order; when parallelized, the encounter order is unspecified and the supplied
-     * function must be thread-safe. Creates a new matrix; the original matrices are not modified.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code zipFunction} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5546,18 +5463,14 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * a.zipWith(b, c, (Throwables.LongTernaryOperator<RuntimeException>) null); // throws IllegalArgumentException (null function)
      * }</pre>
      *
-     * @param <E> the type of exception that the zip function may throw
-     * @param other the second matrix (must have the same dimensions as this matrix)
-     * @param third the third matrix (must have the same dimensions as this matrix)
-     * @param zipFunction the ternary operator to apply to corresponding elements; receives the
-     *                    element from this matrix as first argument, the element from
-     *                    {@code other} as second argument, and the element from {@code third}
-     *                    as third argument
-     * @return a new {@code LongMatrix} with the results of the element-wise operation
-     * @throws IllegalArgumentException if {@code other} is {@code null} or its shape differs from this matrix's shape,
-     *         if {@code third} is {@code null} or its shape differs from this matrix's shape,
-     *         or if {@code zipFunction} is {@code null}
-     * @throws E if {@code zipFunction} throws while combining values at a matrix position
+     * @param <E> the type of exception the zip function may throw
+     * @param other the second matrix
+     * @param third the third matrix
+     * @param zipFunction the function to apply to corresponding values
+     * @return a matrix of the combined values with the same shape as the inputs,
+     *         or {@link #empty()} for a {@code 0 x 0} result
+     * @throws IllegalArgumentException if an input matrix or {@code zipFunction} is {@code null} or the shapes differ
+     * @throws E if {@code zipFunction} throws while combining values
      * @see #zipWith(LongMatrix, Throwables.LongBinaryOperator)
      */
     public <E extends Exception> LongMatrix zipWith(final LongMatrix other, final LongMatrix third, final Throwables.LongTernaryOperator<E> zipFunction)
@@ -5617,10 +5530,11 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns the {@code min(rowCount, columnCount)} main-diagonal elements.
-     *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does
-     * not snapshot cell values. Changes made before an element is read are visible in the traversal.</p>
+     * Returns a stream of the main diagonal elements in top-to-bottom order.
+     * The diagonal starts at the upper-left corner and follows {@code (i, i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5633,8 +5547,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * rectangular.mainDiagonalStream().toArray(); // returns [1, 5]
      * }</pre>
      *
-     * @return a LongStream of {@code min(rowCount, columnCount)} main-diagonal elements,
-     *         empty when either dimension is zero
+     * @return a stream of {@code min(rowCount, columnCount)} elements, empty if either dimension is zero
+     * @see #mainDiagonalCopy()
+     * @see #mainDiagonalPoints()
      */
     @Override
     public LongStream mainDiagonalStream() {
@@ -5642,10 +5557,11 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns the {@code min(rowCount, columnCount)} anti-diagonal elements, beginning at the upper-right corner.
-     *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does
-     * not snapshot cell values. Changes made before an element is read are visible in the traversal.</p>
+     * Returns a stream of the anti-diagonal elements in top-to-bottom order.
+     * The diagonal starts at the upper-right corner and follows {@code (i, columnCount - 1 - i)}
+     * for {@code 0 <= i < min(rowCount, columnCount)}.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5658,8 +5574,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * rectangular.antiDiagonalStream().toArray(); // returns [3, 5]
      * }</pre>
      *
-     * @return a LongStream of {@code min(rowCount, columnCount)} anti-diagonal elements,
-     *         empty when either dimension is zero
+     * @return a stream of {@code min(rowCount, columnCount)} elements, empty if either dimension is zero
+     * @see #antiDiagonalCopy()
+     * @see #antiDiagonalPoints()
      */
     @Override
     public LongStream antiDiagonalStream() {
@@ -5752,15 +5669,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns a stream of all elements in this matrix, traversed in row-major order (left to right, top to bottom).
-     * Elements are streamed row by row from the top-left corner to the bottom-right corner.
-     *
-     * <p>This method is useful for processing all matrix elements sequentially
-     * without concern for their row/column positions. The stream supports all
-     * standard LongStream operations including sum, average, filter, map, etc.</p>
-     *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does
-     * not snapshot cell values. Changes made before an element is read are visible in the traversal.</p>
+     * Returns a stream of all elements in row-major order.
+     * The stream visits rows from top to bottom and reads each row from left to right.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
      * <p>Calling {@code toArray()} or {@code toLongList()} directly on this stream throws
      * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.
@@ -5776,7 +5688,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.wrap(new long[][] {{7L}}).rowMajorStream().sum(); // returns 7L (single element)
      * }</pre>
      *
-     * @return a LongStream of all elements in row-major order, or an empty stream if the matrix is empty
+     * @return a stream of the elements, empty if the matrix is empty
+     * @see #rowMajorStream(int, int)
+     * @see #rowStreams()
+     * @see #rowMajorPoints()
      */
     @Override
     public LongStream rowMajorStream() {
@@ -5784,16 +5699,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns a stream of elements from a range of rows in row-major order.
-     * Elements are streamed row by row from the starting row (inclusive) to
-     * the ending row (exclusive), with each row streamed from left to right.
-     *
-     * <p>This method allows for efficient processing of a subset of matrix rows.
-     * The stream maintains the row-major order, meaning all elements from one row
-     * are streamed before moving to the next row.</p>
-     *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does
-     * not snapshot cell values. Changes made before an element is read are visible in the traversal.</p>
+     * Returns a stream of elements from the rows in {@code [fromRowIndex, toRowIndex)} in row-major order.
+     * The stream visits rows from top to bottom and reads each row from left to right.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
      * <p>Calling {@code toArray()} or {@code toLongList()} directly on this stream throws
      * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.
@@ -5811,8 +5720,12 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      *
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
-     * @return a LongStream of elements from the specified row range, or an empty stream if the range or matrix is empty
-     * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount}, or {@code fromRowIndex > toRowIndex}
+     * @return a stream of the selected elements, empty if the range or the matrix is empty
+     * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
+     *         or {@code fromRowIndex > toRowIndex}
+     * @see #rowMajorStream()
+     * @see #rowStreams(int, int)
+     * @see #rowMajorPoints(int, int)
      */
     @Override
     public LongStream rowMajorStream(final int fromRowIndex, final int toRowIndex) throws IndexOutOfBoundsException {
@@ -5922,14 +5835,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns a stream of all elements in this matrix, traversed in column-major order (top to bottom, left to right).
-     * Elements are streamed column by column from the top-left corner to the bottom-right corner.
-     *
-     * <p>This method provides an alternative way to iterate through matrix
-     * elements compared to the row-major order of {@link #rowMajorStream()}.</p>
-     *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does
-     * not snapshot cell values. Changes made before an element is read are visible in the traversal.</p>
+     * Returns a stream of all elements in column-major order.
+     * The stream visits columns from left to right and reads each column from top to bottom.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
      * <p>Calling {@code toArray()} or {@code toLongList()} directly on this stream throws
      * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.
@@ -5945,7 +5854,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.wrap(new long[][] {{7L}}).columnMajorStream().sum(); // returns 7L (single element)
      * }</pre>
      *
-     * @return a LongStream of all elements in column-major order, or an empty stream if the matrix is empty
+     * @return a stream of the elements, empty if the matrix is empty
+     * @see #columnMajorStream(int, int)
+     * @see #columnStreams()
+     * @see #columnMajorPoints()
      */
     @Override
     public LongStream columnMajorStream() {
@@ -5953,15 +5865,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns a stream of elements from a range of columns in column-major order.
-     * Elements are streamed column by column from the starting column (inclusive)
-     * to the ending column (exclusive), with each column streamed from top to bottom.
-     *
-     * <p>This method allows for efficient processing of a
-     * subset of matrix columns in column-major order.</p>
-     *
-     * <p>The stream reads this matrix's live backing storage as elements are consumed; it does
-     * not snapshot cell values. Changes made before an element is read are visible in the traversal.</p>
+     * Returns a stream of elements from the columns in {@code [fromColumnIndex, toColumnIndex)} in column-major order.
+     * The stream visits columns from left to right and reads each column from top to bottom.
+     * The stream reads each cell when it reaches that position, so changes made before
+     * the read are visible.
      *
      * <p>Calling {@code toArray()} or {@code toLongList()} directly on this stream throws
      * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.
@@ -5979,10 +5886,12 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      *
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @return a LongStream of elements from the specified column range in column-major order,
-     *         or an empty stream if the range or matrix is empty
+     * @return a stream of the selected elements, empty if the range or the matrix is empty
      * @throws IndexOutOfBoundsException if {@code fromColumnIndex < 0}, {@code toColumnIndex > columnCount},
      *         or {@code fromColumnIndex > toColumnIndex}
+     * @see #columnMajorStream()
+     * @see #columnStreams(int, int)
+     * @see #columnMajorPoints(int, int)
      */
     @Override
     public LongStream columnMajorStream(final int fromColumnIndex, final int toColumnIndex) throws IndexOutOfBoundsException {
@@ -6146,21 +6055,16 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns a stream of LongStream objects, where each LongStream represents a complete row.
-     * This creates a stream of streams, allowing for row-by-row processing of the matrix.
+     * Returns one stream per row, from top to bottom.
+     * Each inner stream reads its row from left to right.
      *
-     * <p>This method is useful for operations that need to process entire rows as units,
-     * such as row-wise transformations, filtering rows based on conditions, or mapping
-     * rows to other values.</p>
+     * <p>Each inner stream stays attached to the row array selected when the outer stream
+     * produces it, even after {@link #flipVerticallyInPlace()}. Changes to unread cells
+     * in that array remain visible. A retained stream can keep the array alive after a
+     * terminal operation. To keep only summaries, reduce each row before collecting.</p>
      *
-     * <p>This yields one stream per row. To instead stream the elements of a single row as one
-     * flat stream, use {@link #rowMajorStream(int, int) rowMajorStream(rowIndex, rowIndex + 1)}.</p>
-     *
-     * <p>Each nonempty inner stream stays attached to the row selected when the outer stream
-     * produces it. Later row swaps leave that choice unchanged. Updates to unconsumed cells
-     * in the selected row remain visible. A collected inner stream can keep its array alive even
-     * after a terminal operation. To retain only a summary per row, map each stream to its
-     * summary before collecting.</p>
+     * <p>For a single row as a flat stream, use
+     * {@link #rowMajorStream(int, int) rowMajorStream(rowIndex, rowIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6174,10 +6078,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.wrap(new long[][] {{7L, 8L}}).rowStreams().count(); // returns 1 (single row)
      * }</pre>
      *
-     * @return a Stream of LongStream objects, one for each row in the matrix,
-     *         or an empty stream when there are no rows (an {@code N x 0} matrix still yields one
-     *         empty stream per row)
+     * @return one stream per row, with empty inner streams when there are no columns
      * @see #rowMajorStream(int, int)
+     * @see #rowStreams(int, int)
+     * @see #rowPoints()
      */
     @Override
     public Stream<LongStream> rowStreams() {
@@ -6185,17 +6089,16 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns a stream of LongStream objects for a range of rows.
-     * Each LongStream in the result represents a complete row within the specified range.
+     * Returns one stream per row in {@code [fromRowIndex, toRowIndex)}, from top to bottom.
+     * Each inner stream reads its row from left to right.
      *
-     * <p>This method allows for processing a subset of rows while maintaining the
-     * ability to work with complete rows as individual streams.</p>
+     * <p>Each inner stream stays attached to the row array selected when the outer stream
+     * produces it, even after {@link #flipVerticallyInPlace()}. Changes to unread cells
+     * in that array remain visible. A retained stream can keep the array alive after a
+     * terminal operation. To keep only summaries, reduce each row before collecting.</p>
      *
-     * <p>Each nonempty inner stream stays attached to the row selected when the outer stream
-     * produces it. Later row swaps leave that choice unchanged. Updates to unconsumed cells
-     * in the selected row remain visible. A collected inner stream can keep its array alive even
-     * after a terminal operation. To retain only a summary per row, map each stream to its
-     * summary before collecting.</p>
+     * <p>For a single row as a flat stream, use
+     * {@link #rowMajorStream(int, int) rowMajorStream(rowIndex, rowIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6211,10 +6114,12 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      *
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
-     * @return a Stream of LongStream objects, one per selected row; empty only when the range
-     *         is empty, with an empty inner stream for each row of an {@code N x 0} matrix
+     * @return one stream per selected row, with empty inner streams when there are no columns
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
      *         or {@code fromRowIndex > toRowIndex}
+     * @see #rowMajorStream(int, int)
+     * @see #rowStreams()
+     * @see #rowPoints(int, int)
      */
     @Override
     public Stream<LongStream> rowStreams(final int fromRowIndex, final int toRowIndex) throws IndexOutOfBoundsException {
@@ -6232,18 +6137,14 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns a stream of LongStream objects, where each LongStream represents a complete column.
-     * This creates a stream of streams, allowing for column-by-column processing of the matrix.
+     * Returns one stream per column, from left to right.
+     * Each inner stream reads its column from top to bottom.
      *
-     * <p>This method is useful for operations that need to process
-     * entire columns as units, such as column-wise statistics, transformations, or filtering
-     * columns based on conditions.</p>
+     * <p>Each inner stream reads its column from the matrix as it goes. Changes to unread
+     * cells and changes to row order, including {@link #flipVerticallyInPlace()}, remain visible.</p>
      *
-     * <p>This yields one stream per column. To instead stream the elements of a single column as one
-     * flat stream, use {@link #columnMajorStream(int, int) columnMajorStream(columnIndex, columnIndex + 1)}.</p>
-     *
-     * <p>Each inner stream reads its column from this matrix as it is consumed, so cell changes
-     * and row swaps made before an element is read are visible. No cell values are snapshotted.</p>
+     * <p>For a single column as a flat stream, use
+     * {@link #columnMajorStream(int, int) columnMajorStream(columnIndex, columnIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6257,10 +6158,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.wrap(new long[][] {{7L}, {8L}}).columnStreams().count(); // returns 1 (single column)
      * }</pre>
      *
-     * @return a Stream of LongStream objects, one for each column in the matrix,
-     *         or an empty stream when there are no columns (a {@code 0 x N} matrix still yields one
-     *         empty stream per column)
+     * @return one stream per column, with empty inner streams when there are no rows
      * @see #columnMajorStream(int, int)
+     * @see #columnStreams(int, int)
+     * @see #columnPoints()
      */
     @Override
     public Stream<LongStream> columnStreams() {
@@ -6268,14 +6169,14 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns a stream of LongStream objects for a range of columns.
-     * Each LongStream in the result represents a complete column within the specified range.
+     * Returns one stream per column in {@code [fromColumnIndex, toColumnIndex)}, from left to right.
+     * Each inner stream reads its column from top to bottom.
      *
-     * <p>This method allows for processing a subset of columns
-     * while maintaining the ability to work with complete columns as individual streams.</p>
+     * <p>Each inner stream reads its column from the matrix as it goes. Changes to unread
+     * cells and changes to row order, including {@link #flipVerticallyInPlace()}, remain visible.</p>
      *
-     * <p>Each inner stream reads its column from this matrix as it is consumed, so cell changes
-     * and row swaps made before an element is read are visible. No cell values are snapshotted.</p>
+     * <p>For a single column as a flat stream, use
+     * {@link #columnMajorStream(int, int) columnMajorStream(columnIndex, columnIndex + 1)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6291,10 +6192,12 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      *
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @return a Stream of LongStream objects, one per selected column; empty only when the range
-     *         is empty, with an empty inner stream for each column of a {@code 0 x N} matrix
+     * @return one stream per selected column, with empty inner streams when there are no rows
      * @throws IndexOutOfBoundsException if {@code fromColumnIndex < 0}, {@code toColumnIndex > columnCount},
      *         or {@code fromColumnIndex > toColumnIndex}
+     * @see #columnMajorStream(int, int)
+     * @see #columnStreams()
+     * @see #columnPoints(int, int)
      */
     @Override
     public Stream<LongStream> columnStreams(final int fromColumnIndex, final int toColumnIndex) throws IndexOutOfBoundsException {
@@ -6330,18 +6233,13 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Performs the specified action for each element in this matrix.
-     * Elements are processed in row-major order (row by row, left to right) when executed sequentially.
+     * Calls {@code action} with the cell value
+     * for each cell in this matrix.
      *
-     * <p>The operation may be parallelized internally for large matrices to improve performance,
-     * based on internal heuristics. If parallelized, the order of execution is not guaranteed,
-     * but each element is processed exactly once when this method completes normally.
-     * If the action throws, processing may stop before all elements are visited. If parallelized,
-     * {@code action} must be thread-safe.</p>
-     *
-     * <p><b>Note:</b> This method is for side-effect operations only (like printing, collecting,
-     * or accumulating). Use {@link #map(Throwables.LongUnaryOperator)} to create a transformed matrix,
-     * or {@link #updateAll(Throwables.LongUnaryOperator)} to modify this matrix in place.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code action} must be thread-safe.
+     * On normal completion, each cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6361,25 +6259,26 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.forEach((Throwables.LongConsumer<RuntimeException>) null); // throws IllegalArgumentException
      * }</pre>
      *
-     * @param <E> the type of exception that the action may throw
-     * @param action the action to be performed for each element; receives each element value
+     * @param <E> the type of exception the action may throw
+     * @param action the action to perform for each cell
      * @throws IllegalArgumentException if {@code action} is {@code null}
-     * @throws E if {@code action} throws while processing a matrix element
+     * @throws E if {@code action} throws while processing a cell
      * @see #forEach(int, int, int, int, Throwables.LongConsumer)
+     * @see #map(Throwables.LongUnaryOperator)
+     * @see #updateAll(Throwables.LongUnaryOperator)
      */
     public <E extends Exception> void forEach(final Throwables.LongConsumer<E> action) throws IllegalArgumentException, E {
         forEach(0, rowCount, 0, columnCount, action);
     }
 
     /**
-     * Performs the specified action for each element in the specified sub-matrix region.
-     * Elements are processed in row-major order within the specified bounds when executed sequentially.
+     * Calls {@code action} with the cell value
+     * for each cell in the specified rectangular region.
      *
-     * <p>This method allows for processing a rectangular subset of the matrix.
-     * The operation may be parallelized internally if the sub-matrix is large enough
-     * to benefit from parallel processing; if parallelized, the order in which elements are
-     * visited is unspecified and the action must be thread-safe. Each selected element is visited
-     * exactly once when this method completes normally; an exception can leave some elements unvisited.</p>
+     * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
+     * enables parallel execution, the order is unspecified and {@code action} must be thread-safe.
+     * On normal completion, each selected cell is visited exactly once. If the callback throws, sequential
+     * traversal stops at that cell. In parallel, other calls may already be running.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6397,17 +6296,18 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.forEach(0, 2, 0, 2, (Throwables.LongConsumer<RuntimeException>) null); // throws IllegalArgumentException
      * }</pre>
      *
-     * @param <E> the type of exception that the action may throw
+     * @param <E> the type of exception the action may throw
      * @param fromRowIndex the starting row index (inclusive, 0-based)
      * @param toRowIndex the ending row index (exclusive)
      * @param fromColumnIndex the starting column index (inclusive, 0-based)
      * @param toColumnIndex the ending column index (exclusive)
-     * @param action the action to be performed for each element in the sub-matrix
+     * @param action the action to perform for each selected cell
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code toRowIndex > rowCount},
      *         {@code fromRowIndex > toRowIndex}, {@code fromColumnIndex < 0},
      *         {@code toColumnIndex > columnCount}, or {@code fromColumnIndex > toColumnIndex}
      * @throws IllegalArgumentException if {@code action} is {@code null}
-     * @throws E if {@code action} throws while processing an element in the selected region
+     * @throws E if {@code action} throws while processing a cell
+     * @see #forEach(Throwables.LongConsumer)
      */
     public <E extends Exception> void forEach(final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex,
             final Throwables.LongConsumer<E> action) throws IndexOutOfBoundsException, IllegalArgumentException, E {
@@ -6452,12 +6352,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns a hash code value for this matrix.
-     * The hash code is computed from the deep contents of the internal two-dimensional array. A matrix
-     * with no rows but some columns has no contents to hash, so its column count participates instead, keeping
-     * {@code 0 x 3} and {@code 0 x 5} -- which {@code equals} distinguishes -- apart.
-     * Matrices with the same dimensions and element values will have equal hash codes,
-     * consistent with the {@link #equals(Object)} method.
+     * Returns a hash code based on the shape and values of this matrix.
+     * For a matrix with zero rows, the hash includes the logical column count.
+     * Changing a cell can change the hash code.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6470,7 +6367,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.empty().hashCode();                                                    // returns a stable hash for the empty matrix
      * }</pre>
      *
-     * @return a hash code value for this matrix
+     * @return a hash code consistent with {@link #equals(Object)}
      */
     @Override
     public int hashCode() {
@@ -6494,10 +6391,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Compares this matrix to the specified object for equality.
-     * Returns {@code true} if the given object is also a {@code LongMatrix} with the same dimensions
-     * and all corresponding elements are equal. Returns {@code false} for any other type
-     * (including primitive matrices of different element types).
+     * Compares this matrix with the specified object by type, shape and cell values.
+     * Only another {@code LongMatrix} with the same dimensions and equal corresponding cells
+     * can be equal to this matrix. Both dimensions matter even when the matrices are empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6511,9 +6407,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * m1.equals("not a matrix");              // returns false (different type)
      * }</pre>
      *
-     * @param obj the object to compare with; may be {@code null}
-     * @return {@code true} if {@code obj} is a {@code LongMatrix} with identical shape and elements,
-     *         {@code false} otherwise
+     * @param obj the object to compare with this matrix, possibly {@code null}
+     * @return {@code true} if the types, dimensions and corresponding values match
+     * @see #hashCode()
      */
     @Override
     public boolean equals(final Object obj) {
@@ -6543,14 +6439,12 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Returns a string representation of this matrix in a compact two-dimensional array format.
-     * The output shows all matrix elements with rows enclosed in brackets and
-     * elements separated by commas and spaces. Any zero-row matrix ({@code 0 x 0} or {@code 0 x N})
-     * renders as {@code "[]"}, while an {@code N x 0} matrix renders {@code N} empty bracket pairs
-     * inside the outer brackets (for example {@code "[[], []]"} for {@code 2 x 0}).
+     * Returns a compact representation of this matrix in two-dimensional array format.
+     * Each row is enclosed in brackets, with elements separated by a comma and a space.
+     * A matrix with no rows renders as {@code "[]"}. A matrix with no columns shows each
+     * empty row, for example {@code "[[], []]"} for a {@code 2 x 0} matrix.
      *
-     * <p>The format is suitable for debugging and logging. For pretty-printed output
-     * with each row on a separate line, use {@link #println()} instead.</p>
+     * <p>Use {@link #println()} to print each row on a separate line.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6563,7 +6457,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * LongMatrix.wrap(new long[2][0]).toString(); // returns "[[], []]"
      * }</pre>
      *
-     * @return a string representation of this matrix in two-dimensional array format
+     * @return the formatted matrix
      * @see #println()
      */
     @Override
