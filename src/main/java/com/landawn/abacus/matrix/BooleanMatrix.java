@@ -102,11 +102,21 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     private static final BooleanMatrix EMPTY_BOOLEAN_MATRIX = new BooleanMatrix(new boolean[0][0]);
 
     /**
-     * How many cells {@link #countTrue()}, {@link #allTrue()} and {@link #anyTrue()} scan per unit of the work estimate
-     * passed to {@link Matrices#shouldRunInParallel(AbstractMatrix, long)}: under {@link ParallelMode#AUTO} they run in
+     * How many cells a cell-by-cell scan reads per unit of the work estimate passed to
+     * {@link Matrices#shouldRunInParallel(AbstractMatrix, long)}. This covers {@link #countTrue()}, and {@link #allTrue()} and
+     * {@link #anyTrue()} on rows shorter than {@link #MIN_VECTOR_SCAN_LENGTH}. Under {@link ParallelMode#AUTO} these scans run in
      * parallel from 64 x {@code MIN_COUNT_FOR_PARALLEL} (524,288) cells.
      */
     private static final int COUNT_TRUE_CELLS_PER_WORK_UNIT = 64;
+
+    /** The shortest range that {@link #containsValue(boolean[], int, int, boolean)} compares with a bulk array operation. */
+    private static final int MIN_VECTOR_SCAN_LENGTH = 32;
+
+    /**
+     * The counterpart of {@link #COUNT_TRUE_CELLS_PER_WORK_UNIT} for {@link #allTrue()} and {@link #anyTrue()} on rows of at least
+     * {@link #MIN_VECTOR_SCAN_LENGTH} cells: the bulk comparison is so fast that a parallel scan pays off from about 2,000,000 cells.
+     */
+    private static final int VECTOR_SCAN_CELLS_PER_WORK_UNIT = 256;
 
     /**
      * Constructs a matrix that shares the supplied row arrays.
@@ -1068,10 +1078,6 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
         N.checkArgNotNull(column, cs.column);
         N.checkArgument(column.length == rowCount, MSG_COLUMN_LENGTH_MISMATCH, rowCount, column.length);
 
-        if (rowCount == 0) {
-            return;
-        }
-
         // Backing rows are identity-distinct and have length columnCount, so `column` can alias at most one
         // row a[k] and only when rowCount == columnCount. The loop writes only index columnIndex in a[k],
         // so saving column[columnIndex] beforehand restores its original value in O(1) space.
@@ -1346,10 +1352,6 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
         N.checkArgNotNull(antiDiagonal, cs.antiDiagonal);
         final int diagonalLength = diagonalLength();
         N.checkArgument(antiDiagonal.length == diagonalLength, MSG_DIAGONAL_LENGTH_MISMATCH, diagonalLength, antiDiagonal.length);
-
-        if (diagonalLength == 0) {
-            return;
-        }
 
         // Backing rows are identity-distinct and have length columnCount, so `antiDiagonal` can alias at most
         // one row a[k] and only when columnCount == diagonalLength. In that case writing a[k][diagonalLength - 1 - k]
@@ -3506,20 +3508,18 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
 
         final boolean[][] rows = a;
         final int cols = columnCount;
+        final int cellsPerWorkUnit = cols < MIN_VECTOR_SCAN_LENGTH ? COUNT_TRUE_CELLS_PER_WORK_UNIT : VECTOR_SCAN_CELLS_PER_WORK_UNIT;
 
-        if (Matrices.shouldRunInParallel(this, elementCount / COUNT_TRUE_CELLS_PER_WORK_UNIT)) {
+        if (Matrices.shouldRunInParallel(this, elementCount / cellsPerWorkUnit)) {
             // Probe the first 64 cells sequentially so an early match avoids
             // parallel task scheduling overhead. On a miss, the parallel scan
             // restarts at (0, 0), re-reading at most 64 cells to keep block
             // partitioning simple and symmetric.
             int probed = 0;
             for (int i = 0; i < rowCount && probed < 64; i++) {
-                final boolean[] row = rows[i];
                 final int limit = Math.min(cols, 64 - probed);
-                for (int j = 0; j < limit; j++) {
-                    if (row[j] == value) {
-                        return true;
-                    }
+                if (containsValue(rows[i], 0, limit, value)) {
+                    return true;
                 }
                 probed += limit;
             }
@@ -3547,11 +3547,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
 
                         final int jEnd = Matrices.nextChunkEnd(j0, toCol, checkChunk);
 
-                        for (int j = j0; j < jEnd; j++) {
-                            if (row[j] == value) {
-                                found.set(true);
-                                return;
-                            }
+                        if (containsValue(row, j0, jEnd, value)) {
+                            found.set(true);
+                            return;
                         }
 
                         j0 = jEnd;
@@ -3562,17 +3560,32 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             return found.get();
         }
 
-        for (int i = 0; i < rowCount; i++) {
-            final boolean[] row = rows[i];
-
-            for (int j = 0; j < cols; j++) {
-                if (row[j] == value) {
-                    return true;
-                }
+        for (final boolean[] row : rows) {
+            if (containsValue(row, 0, cols, value)) {
+                return true;
             }
         }
 
         return false;
+    }
+
+    /**
+     * Returns whether {@code row} holds {@code value} in the non-empty range {@code [from, to)}.
+     * C2 does not vectorize a loop with an early exit, but {@code Arrays.equals} is an intrinsic. A range that does
+     * not start with {@code value} lacks it exactly when every cell equals its right neighbor.
+     */
+    private static boolean containsValue(final boolean[] row, final int from, final int to, final boolean value) {
+        if (to - from < MIN_VECTOR_SCAN_LENGTH) {
+            for (int j = from; j < to; j++) {
+                if (row[j] == value) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        return row[from] == value || !java.util.Arrays.equals(row, from, to - 1, row, from + 1, to);
     }
 
     /**

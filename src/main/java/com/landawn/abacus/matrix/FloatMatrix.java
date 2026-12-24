@@ -111,6 +111,18 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
     private static final int MATRIX_VECTOR_PACK_CHUNK = 4096;
 
     /**
+     * Number of right-hand cells (256 KB of {@code float}s) a matrix product reads for every row before moving to the next inner
+     * indexes. It reads eight right-hand rows if those have more cells.
+     */
+    private static final int MATRIX_MULTIPLY_BLOCK_CELLS = 1 << 16;
+
+    /**
+     * Result width from which a product combines four inner indexes per result row instead of sharing one inner index among
+     * four result rows. Both visit the inner indexes in ascending order, so the choice does not affect any result.
+     */
+    private static final int MATRIX_MULTIPLY_ROW_KERNEL_MIN_COLUMNS = 32;
+
+    /**
      * Constructs a matrix that shares the supplied row arrays.
      * The constructor copies the outer array. Replacing a row in {@code a} leaves the matrix
      * unchanged. Changes to a shared row are visible to both the caller and the matrix.
@@ -338,16 +350,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
                 throw new IllegalArgumentException("Row 0 cannot be null");
             }
 
-            final int columnCount = firstRow.length;
-
-            if (columnCount == 0 || !Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                final float[] row = new float[columnCount];
-                for (int j = 0; j < columnCount; j++) {
-                    row[j] = firstRow[j]; // NOSONAR
-                }
-
-                return wrapResult(new float[][] { row }, columnCount);
-            }
+            return fromRows(new int[][] { firstRow }, firstRow.length);
         }
 
         final int[][] rows = snapshotRectangularRows(a);
@@ -442,16 +445,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
                 throw new IllegalArgumentException("Row 0 cannot be null");
             }
 
-            final int columnCount = firstRow.length;
-
-            if (columnCount == 0 || !Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                final float[] row = new float[columnCount];
-                for (int j = 0; j < columnCount; j++) {
-                    row[j] = firstRow[j]; // NOSONAR
-                }
-
-                return wrapResult(new float[][] { row }, columnCount);
-            }
+            return fromRows(new long[][] { firstRow }, firstRow.length);
         }
 
         final long[][] rows = snapshotRectangularRows(a);
@@ -542,16 +536,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
                 throw new IllegalArgumentException("Row 0 cannot be null");
             }
 
-            final int columnCount = firstRow.length;
-
-            if (columnCount == 0 || !Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                final float[] row = new float[columnCount];
-                for (int j = 0; j < columnCount; j++) {
-                    row[j] = firstRow[j]; // NOSONAR
-                }
-
-                return wrapResult(new float[][] { row }, columnCount);
-            }
+            return fromRows(new byte[][] { firstRow }, firstRow.length);
         }
 
         final byte[][] rows = snapshotRectangularRows(a);
@@ -642,16 +627,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
                 throw new IllegalArgumentException("Row 0 cannot be null");
             }
 
-            final int columnCount = firstRow.length;
-
-            if (columnCount == 0 || !Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                final float[] row = new float[columnCount];
-                for (int j = 0; j < columnCount; j++) {
-                    row[j] = firstRow[j]; // NOSONAR
-                }
-
-                return wrapResult(new float[][] { row }, columnCount);
-            }
+            return fromRows(new short[][] { firstRow }, firstRow.length);
         }
 
         final short[][] rows = snapshotRectangularRows(a);
@@ -742,16 +718,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
                 throw new IllegalArgumentException("Row 0 cannot be null");
             }
 
-            final int columnCount = firstRow.length;
-
-            if (columnCount == 0 || !Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                final float[] row = new float[columnCount];
-                for (int j = 0; j < columnCount; j++) {
-                    row[j] = firstRow[j]; // NOSONAR
-                }
-
-                return wrapResult(new float[][] { row }, columnCount);
-            }
+            return fromRows(new char[][] { firstRow }, firstRow.length);
         }
 
         final char[][] rows = snapshotRectangularRows(a);
@@ -4220,16 +4187,40 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
             return;
         }
 
-        // Plain i-k-j loop over +0.0f-initialized result rows, accumulating aik * bkj in ascending
-        // k = 0..commonCount - 1 order. Do not skip aik == 0.0f: in IEEE-754, 0.0f * NaN and 0.0f * +/-Infinity
-        // evaluate to NaN rather than 0.0f, so skipping zero left terms would drop NaN propagation.
-        // Deliberately NOT column-tiled: tiling the j loop breaks the contiguous streaming read of
-        // right[k] and measured ~2x slower for results wider than the tile (e.g. 8x2048 * 2048x8192).
+        // Accumulate aik * bkj into +0.0f-initialized result rows in ascending k order. Do not skip aik == 0.0f: in
+        // IEEE-754, 0.0f * NaN and 0.0f * +/-Infinity evaluate to NaN rather than 0.0f, so skipping zero left terms
+        // would drop NaN propagation.
+        // Deliberately NOT column-tiled: tiling the j loop breaks the contiguous streaming read of right[k].
+
+        // The row kernel takes the inner indexes that form whole groups of four, and the loops below take the rest.
+        // Narrow results leave it alone altogether: the JIT compiler may keep a loop scalar once it has mostly seen it
+        // run for a few cells, and later wide products would then take two to three times as long.
+        final int groupedCount = colCount < MATRIX_MULTIPLY_ROW_KERNEL_MIN_COLUMNS ? 0 : commonCount & -4;
+
+        if (groupedCount > 0) {
+            // Every row consumes one cache-sized block of right-hand rows before the next block is read, so a large
+            // right-hand matrix is not streamed from memory again for each row. A block holds whole groups of four.
+            final int innerBlock = Math.max(8, (MATRIX_MULTIPLY_BLOCK_CELLS / colCount) & -4);
+
+            for (int k0 = 0; k0 < groupedCount;) {
+                final int end = Matrices.nextChunkEnd(k0, groupedCount, innerBlock);
+
+                for (int i = fromRowIndex; i < toRowIndex; i++) {
+                    multiplyRow(left[i], right, result[i], k0, end, fromColumnIndex, toColumnIndex);
+                }
+
+                k0 = end;
+            }
+
+            if (groupedCount == commonCount) {
+                return;
+            }
+        }
+
+        // Share each right-hand cell among four result rows while those rows fit in cache (up to four 32 KB rows).
         int i = fromRowIndex;
 
         if (colCount <= 8192) {
-            // 4-row unrolling while 4 float result rows (<= 128 KB total) stay hot in L2 cache: reuses each
-            // right[k][j] load across 4 independent +0.0f-seeded row accumulators in ascending k order.
             final int unrollLimit = toRowIndex - 3;
 
             for (; i < unrollLimit; i += 4) {
@@ -4242,7 +4233,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
                 final float[] res2 = result[i + 2];
                 final float[] res3 = result[i + 3];
 
-                for (int k = 0; k < commonCount; k++) {
+                for (int k = groupedCount; k < commonCount; k++) {
                     final float a0 = row0[k];
                     final float a1 = row1[k];
                     final float a2 = row2[k];
@@ -4264,13 +4255,36 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
             final float[] row = left[i];
             final float[] resultRow = result[i];
 
-            for (int k = 0; k < commonCount; k++) {
+            for (int k = groupedCount; k < commonCount; k++) {
                 final float aik = row[k];
                 final float[] otherRow = right[k];
 
                 for (int j = fromColumnIndex; j < toColumnIndex; j++) {
                     resultRow[j] += aik * otherRow[j];
                 }
+            }
+        }
+    }
+
+    /**
+     * Adds the terms of inner indexes {@code [fromInnerIndex, toInnerIndex)}, a multiple of four, to one result row.
+     * Taking four at a time saves three of every four loads and stores of the result. The sum in the loop has no
+     * parentheses on purpose: it is evaluated from left to right, which adds the terms in ascending {@code k} order.
+     */
+    private static void multiplyRow(final float[] row, final float[][] right, final float[] resultRow, final int fromInnerIndex, final int toInnerIndex,
+            final int fromColumnIndex, final int toColumnIndex) {
+        for (int k = fromInnerIndex; k < toInnerIndex; k += 4) {
+            final float a0 = row[k];
+            final float a1 = row[k + 1];
+            final float a2 = row[k + 2];
+            final float a3 = row[k + 3];
+            final float[] otherRow0 = right[k];
+            final float[] otherRow1 = right[k + 1];
+            final float[] otherRow2 = right[k + 2];
+            final float[] otherRow3 = right[k + 3];
+
+            for (int j = fromColumnIndex; j < toColumnIndex; j++) {
+                resultRow[j] = resultRow[j] + a0 * otherRow0[j] + a1 * otherRow1[j] + a2 * otherRow2[j] + a3 * otherRow3[j];
             }
         }
     }

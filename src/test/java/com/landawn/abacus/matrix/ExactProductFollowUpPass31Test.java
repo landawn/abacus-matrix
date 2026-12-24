@@ -61,6 +61,17 @@ class ExactProductFollowUpPass31Test extends MatrixTestSupport {
         return band.getParameterTypes()[2] == long[].class;
     }
 
+    /**
+     * An {@code ExactChunkScratch} for chunks of the given width. {@link IntMatrix}'s also takes the packed right-hand column
+     * of a matrix-vector product, which is {@code null} here because these products have several columns.
+     */
+    private static Object newChunkScratch(final Class<?> type, final int chunkWidth) throws ReflectiveOperationException {
+        final boolean takesPackedColumn = type.getDeclaringClass() == IntMatrix.class;
+        final Constructor<?> constructor = takesPackedColumn ? type.getDeclaredConstructor(int.class, int[].class) : type.getDeclaredConstructor(int.class);
+        constructor.setAccessible(true);
+        return takesPackedColumn ? constructor.newInstance(chunkWidth, null) : constructor.newInstance(chunkWidth);
+    }
+
     /** An array of {@code length} copies of {@code value} of the given primitive component type. */
     private static Object filledArray(final Class<?> componentType, final int length, final int value) {
         final Object array = Array.newInstance(componentType, length);
@@ -115,9 +126,7 @@ class ExactProductFollowUpPass31Test extends MatrixTestSupport {
             if (types[2] == long[].class) {
                 scratch = new long[chunkWidth];
             } else {
-                final Constructor<?> constructor = types[2].getDeclaredConstructor(int.class);
-                constructor.setAccessible(true);
-                scratch = constructor.newInstance(chunkWidth);
+                scratch = newChunkScratch(types[2], chunkWidth);
             }
 
             result = Array.newInstance(types[4].getComponentType(), 1);
@@ -282,9 +291,7 @@ class ExactProductFollowUpPass31Test extends MatrixTestSupport {
             Arrays.fill(row, chunk, 2 * chunk, Integer.MIN_VALUE);
         }
 
-        final Constructor<?> scratchConstructor = band.getParameterTypes()[2].getDeclaredConstructor(int.class);
-        scratchConstructor.setAccessible(true);
-        final Object scratch = scratchConstructor.newInstance(chunk);
+        final Object scratch = newChunkScratch(band.getParameterTypes()[2], chunk);
         final int[][] result = new int[1][];
         final AtomicBoolean longOverflow = new AtomicBoolean();
         final AtomicBoolean narrowingOverflow = new AtomicBoolean();

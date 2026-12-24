@@ -326,18 +326,12 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
 
         if (a.length == 1) {
             final char[] firstRow = a[0];
+
             if (firstRow == null) {
                 throw new IllegalArgumentException("Row 0 cannot be null");
             }
 
-            // Retaining the sole row locally avoids an outer snapshot in the common sequential case.
-            if (firstRow.length == 0 || !Matrices.shouldRunInParallelUnchecked(firstRow.length / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                final int[] row = new int[firstRow.length];
-                for (int j = 0; j < row.length; j++) {
-                    row[j] = firstRow[j];
-                }
-                return wrapResult(new int[][] { row }, row.length);
-            }
+            return fromRows(new char[][] { firstRow }, firstRow.length);
         }
 
         final char[][] rows = snapshotRectangularRows(a);
@@ -422,18 +416,12 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
 
         if (a.length == 1) {
             final byte[] firstRow = a[0];
+
             if (firstRow == null) {
                 throw new IllegalArgumentException("Row 0 cannot be null");
             }
 
-            // Retaining the sole row locally avoids an outer snapshot in the common sequential case.
-            if (firstRow.length == 0 || !Matrices.shouldRunInParallelUnchecked(firstRow.length / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                final int[] row = new int[firstRow.length];
-                for (int j = 0; j < row.length; j++) {
-                    row[j] = firstRow[j];
-                }
-                return wrapResult(new int[][] { row }, row.length);
-            }
+            return fromRows(new byte[][] { firstRow }, firstRow.length);
         }
 
         final byte[][] rows = snapshotRectangularRows(a);
@@ -517,18 +505,12 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
 
         if (a.length == 1) {
             final short[] firstRow = a[0];
+
             if (firstRow == null) {
                 throw new IllegalArgumentException("Row 0 cannot be null");
             }
 
-            // Retaining the sole row locally avoids an outer snapshot in the common sequential case.
-            if (firstRow.length == 0 || !Matrices.shouldRunInParallelUnchecked(firstRow.length / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                final int[] row = new int[firstRow.length];
-                for (int j = 0; j < row.length; j++) {
-                    row[j] = firstRow[j];
-                }
-                return wrapResult(new int[][] { row }, row.length);
-            }
+            return fromRows(new short[][] { firstRow }, firstRow.length);
         }
 
         final short[][] rows = snapshotRectangularRows(a);
@@ -3636,7 +3618,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
     /**
      * Adds corresponding cells of this matrix and {@code other}.
      * The matrices must have the same shape. Both inputs remain unchanged.
-     * The operation checks each sum with {@link Math#addExact(int, int)}.
+     * The operation throws if any sum does not fit in an {@code int}, as {@link Math#addExact(int, int)} does.
      *
      * <p>The operation may be performed in parallel for large matrices.</p>
      *
@@ -3827,7 +3809,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
     /**
      * Subtracts each cell of {@code other} from the corresponding cell of this matrix.
      * The matrices must have the same shape. Both inputs remain unchanged.
-     * The operation checks each difference with {@link Math#subtractExact(int, int)}.
+     * The operation throws if any difference does not fit in an {@code int}, as {@link Math#subtractExact(int, int)} does.
      *
      * <p>The operation may be performed in parallel for large matrices.</p>
      *
@@ -3868,7 +3850,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
         final int cols = columnCount;
 
         // A tall result can have a large row table. Check for immediate overflow before allocating it in either mode.
-        final int firstCell = subtract ? Math.subtractExact(left[0][0], right[0][0]) : Math.addExact(left[0][0], right[0][0]);
+        final int firstCell = addOrSubtractExactCell(left[0][0], right[0][0], subtract);
 
         if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
             // Allocate rows as their first band starts; a shared cancellation flag lets sibling
@@ -3890,33 +3872,92 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
 
         final int[][] result = new int[rowCount][];
 
-        if (subtract) {
-            for (int i = 0; i < rowCount; i++) {
-                final int[] row = left[i];
-                final int[] otherRow = right[i];
-                final int first = i == 0 ? firstCell : Math.subtractExact(row[0], otherRow[0]);
-                final int[] dstRow = new int[cols];
-                dstRow[0] = first;
-                for (int j = 1; j < cols; j++) {
-                    dstRow[j] = Math.subtractExact(row[j], otherRow[j]);
-                }
-                result[i] = dstRow;
+        for (int i = 0; i < rowCount; i++) {
+            final int[] row = left[i];
+            final int[] otherRow = right[i];
+            final int first = i == 0 ? firstCell : addOrSubtractExactCell(row[0], otherRow[0], subtract);
+            final int[] dstRow = new int[cols];
+            dstRow[0] = first;
+
+            for (int j0 = 1; j0 < cols;) {
+                final int jEnd = Matrices.nextChunkEnd(j0, cols, EXACT_ELEMENTWISE_CHUNK);
+                addOrSubtractExactRange(row, otherRow, subtract, dstRow, j0, jEnd);
+                j0 = jEnd;
             }
-        } else {
-            for (int i = 0; i < rowCount; i++) {
-                final int[] row = left[i];
-                final int[] otherRow = right[i];
-                final int first = i == 0 ? firstCell : Math.addExact(row[0], otherRow[0]);
-                final int[] dstRow = new int[cols];
-                dstRow[0] = first;
-                for (int j = 1; j < cols; j++) {
-                    dstRow[j] = Math.addExact(row[j], otherRow[j]);
-                }
-                result[i] = dstRow;
-            }
+
+            result[i] = dstRow;
         }
 
         return wrapResult(result, cols);
+    }
+
+    /**
+     * The most cells of a row that {@link #addExact(IntMatrix)} and {@link #subtractExact(IntMatrix)} compute before
+     * checking them for overflow and, in parallel, polling for cancellation.
+     */
+    private static final int EXACT_ELEMENTWISE_CHUNK = 16384;
+
+    /** The fewest cells for which {@link #addOrSubtractExactWideRange} is worth its setup. */
+    private static final int MIN_EXACT_ELEMENTWISE_WIDTH = 16;
+
+    private static int addOrSubtractExactCell(final int x, final int y, final boolean subtract) throws ArithmeticException {
+        return Math.toIntExact(subtract ? (long) x - y : (long) x + y);
+    }
+
+    /**
+     * Stores the sums or differences of cells {@code [from, to)} in {@code dstRow}.
+     *
+     * @throws ArithmeticException if a sum or difference does not fit in an {@code int}
+     */
+    private static void addOrSubtractExactRange(final int[] row, final int[] otherRow, final boolean subtract, final int[] dstRow, final int from, final int to)
+            throws ArithmeticException {
+        // Keep narrow rows out of the wide loop. If the JVM first compiles that loop for a few cells at a time, it does
+        // not vectorize it, and wide rows then stay slow for as long as the program runs.
+        if (to - from >= MIN_EXACT_ELEMENTWISE_WIDTH) {
+            addOrSubtractExactWideRange(row, otherRow, subtract, dstRow, from, to);
+            return;
+        }
+
+        for (int j = from; j < to; j++) {
+            dstRow[j] = addOrSubtractExactCell(row[j], otherRow[j], subtract);
+        }
+    }
+
+    /**
+     * Stores the sums or differences of cells {@code [from, to)} in {@code dstRow}, then checks all of them at once.
+     *
+     * <p>{@link Math#addExact(int, int)} branches on every cell, which keeps the JVM from vectorizing the loop. In
+     * frequently failing code, recent JVMs also replace its exception with a shared one that has no message.</p>
+     *
+     * @throws ArithmeticException if a sum or difference does not fit in an {@code int}
+     */
+    private static void addOrSubtractExactWideRange(final int[] row, final int[] otherRow, final boolean subtract, final int[] dstRow, final int from,
+            final int to) throws ArithmeticException {
+        // The sign bit is set once some result has overflowed. A sum overflows if its sign differs from the signs of
+        // both operands, a difference if the operand signs differ and its own sign differs from the first one's.
+        int overflow = 0;
+
+        if (subtract) {
+            for (int j = from; j < to; j++) {
+                final int x = row[j];
+                final int y = otherRow[j];
+                final int difference = x - y;
+                overflow |= (x ^ y) & (x ^ difference);
+                dstRow[j] = difference;
+            }
+        } else {
+            for (int j = from; j < to; j++) {
+                final int x = row[j];
+                final int y = otherRow[j];
+                final int sum = x + y;
+                overflow |= (x ^ sum) & (y ^ sum);
+                dstRow[j] = sum;
+            }
+        }
+
+        if (overflow < 0) {
+            throw new ArithmeticException("integer overflow");
+        }
     }
 
     /**
@@ -4571,14 +4612,16 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
             multiplyWidenedExactCell(a[0], other.a, columnCount);
         }
 
+        final int[] packedColumn = packExactVector(other.a, columnCount, resultColumnCount);
         final boolean inParallel = Matrices.shouldRunMatrixMultiplyInParallel(this, resultColumnCount);
 
         if (inParallel || resultColumnCount > Matrices.MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH) {
-            return LongMatrix.wrapResult(multiplyWidenedExactInBands(a, other.a, rowCount, columnCount, resultColumnCount, inParallel), resultColumnCount);
+            return LongMatrix.wrapResult(multiplyWidenedExactInBands(a, other.a, packedColumn, rowCount, columnCount, resultColumnCount, inParallel),
+                    resultColumnCount);
         }
 
         // The row loop lives in a method of its own: next to the early returns above, C2 compiled it about 1.3x slower.
-        return LongMatrix.wrapResult(multiplyWidenedExactRows(a, other.a, rowCount, columnCount, resultColumnCount), resultColumnCount);
+        return LongMatrix.wrapResult(multiplyWidenedExactRows(a, other.a, packedColumn, rowCount, columnCount, resultColumnCount), resultColumnCount);
     }
 
     /**
@@ -4610,10 +4653,56 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
     }
 
     /**
+     * Copies the right-hand column of an exact matrix-vector product into one array for {@link #multiplyExactPackedCell},
+     * unless it has more than {@link #MATRIX_VECTOR_CHUNK} entries.
+     *
+     * @param rightRows the right-hand rows
+     * @param innerCount the shared inner dimension
+     * @param resultColumnCount the number of result columns
+     * @return the column, or {@code null} to read the right-hand rows directly
+     */
+    private static int[] packExactVector(final int[][] rightRows, final int innerCount, final int resultColumnCount) {
+        if (resultColumnCount != 1 || innerCount > MATRIX_VECTOR_CHUNK) {
+            return null;
+        }
+
+        final int[] column = new int[innerCount];
+        packColumn(rightRows, 0, column, innerCount);
+        return column;
+    }
+
+    /**
+     * Computes one cell of an exact matrix-vector product whose sum may exceed {@code long}. The low and high 32 bits
+     * of the terms are summed separately. Neither sum can overflow, so no term needs an overflow check and the loop
+     * vectorizes: a row of 1,000 terms took 0.3 microseconds, against 5 in {@link #accumulateExactRow}.
+     *
+     * @param leftRow the left-hand row
+     * @param column the packed right-hand column, as long as {@code leftRow}
+     * @param sums receives the finished sum in its first element, wrapped to {@code long}
+     * @param carries receives zero in its first element if the sum fits in a {@code long}, otherwise a nonzero value
+     */
+    private static void multiplyExactPackedCell(final int[] leftRow, final int[] column, final long[] sums, final int[] carries) {
+        long low = 0L;
+        long high = 0L;
+
+        for (int k = 0; k < leftRow.length; k++) {
+            final long term = (long) leftRow[k] * column[k];
+            low += term & 0xFFFFFFFFL;
+            high += term >> 32;
+        }
+
+        // The exact sum is now high * 2^32 plus the low 32 bits of low.
+        high += low >>> 32;
+        sums[0] = (high << 32) | (low & 0xFFFFFFFFL);
+        carries[0] = (int) high == high ? 0 : 1;
+    }
+
+    /**
      * Computes the rows of {@link #matrixMultiplyWidenedExact(IntMatrix)} in bounded chunks when sums may exceed {@code long}.
      *
      * @param leftRows the left-hand rows
      * @param rightRows the right-hand rows
+     * @param packedColumn the right-hand column if {@link #packExactVector} packed it, otherwise {@code null}
      * @param rowCount the number of left-hand rows; positive
      * @param innerCount the shared inner dimension; at least {@code 2}
      * @param resultColumnCount the number of result columns; positive
@@ -4621,13 +4710,13 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      * @return the product rows
      * @throws ArithmeticException if a finished cell does not fit in a {@code long}
      */
-    private static long[][] multiplyWidenedExactInBands(final int[][] leftRows, final int[][] rightRows, final int rowCount, final int innerCount,
-            final int resultColumnCount, final boolean inParallel) throws ArithmeticException {
+    private static long[][] multiplyWidenedExactInBands(final int[][] leftRows, final int[][] rightRows, final int[] packedColumn, final int rowCount,
+            final int innerCount, final int resultColumnCount, final boolean inParallel) throws ArithmeticException {
         // Each worker reuses a bounded accumulator and delays result allocation until a chunk fits.
         final long[][] result = new long[rowCount][];
         final AtomicBoolean failed = new AtomicBoolean();
 
-        Matrices.matrixMultiplyExactInBands(inParallel, rowCount, resultColumnCount, Long.BYTES, ExactChunkScratch::new,
+        Matrices.matrixMultiplyExactInBands(inParallel, rowCount, resultColumnCount, Long.BYTES, chunkWidth -> new ExactChunkScratch(chunkWidth, packedColumn),
                 (scratch, fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex) -> {
                     try {
                         for (int i = fromRowIndex; i < toRowIndex && !failed.get(); i++) {
@@ -4648,14 +4737,15 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      *
      * @param leftRows the left-hand rows
      * @param rightRows the right-hand rows
+     * @param packedColumn the right-hand column if {@link #packExactVector} packed it, otherwise {@code null}
      * @param rowCount the number of left-hand rows; positive
      * @param innerCount the shared inner dimension; at least {@code 2}
      * @param resultColumnCount the number of result columns; positive
      * @return the product rows
      * @throws ArithmeticException if a finished cell does not fit in a {@code long}
      */
-    private static long[][] multiplyWidenedExactRows(final int[][] leftRows, final int[][] rightRows, final int rowCount, final int innerCount,
-            final int resultColumnCount) throws ArithmeticException {
+    private static long[][] multiplyWidenedExactRows(final int[][] leftRows, final int[][] rightRows, final int[] packedColumn, final int rowCount,
+            final int innerCount, final int resultColumnCount) throws ArithmeticException {
         // Full-width rows, not column tiles: the kernel's j loop then indexes every array from 0, which C2 vectorizes.
         // Column tiles (an offset into the right-hand rows) measured 2-7x slower. Result rows are allocated lazily, so an
         // overflow in an early row does not waste O(M * N) heap.
@@ -4668,7 +4758,11 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
 
             final int firstNonZero = firstNonZeroIndex(leftRow);
             if (firstNonZero < innerCount) {
-                accumulateExactRow(leftRow, rightRows, resultRow, carries, firstNonZero, resultColumnCount);
+                if (packedColumn != null) {
+                    multiplyExactPackedCell(leftRow, packedColumn, resultRow, carries);
+                } else {
+                    accumulateExactRow(leftRow, rightRows, resultRow, carries, firstNonZero, resultColumnCount);
+                }
 
                 // A row with any non-zero carry throws, so every carry is still zero when the next row starts.
                 for (int j = 0; j < resultColumnCount; j++) {
@@ -4732,9 +4826,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
         if (rowCount == 1 && resultColumnCount == 1) {
             // Preserve exception priority: multiplyWidenedExactCell reports "long overflow" first,
             // and Math.toIntExact reports "integer overflow" if the finished long does not fit in int.
-            final int value = columnCount == 1 ? Math.multiplyExact(a[0][0], other.a[0][0])
-                    : Math.toIntExact(multiplyWidenedExactCell(a[0], other.a, columnCount));
-            return wrapResult(new int[][] { { value } }, 1);
+            return wrapResult(new int[][] { { Math.toIntExact(multiplyWidenedExactCell(a[0], other.a, columnCount)) } }, 1);
         }
 
         if (columnCount == 1) {
@@ -4779,9 +4871,10 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
             return wrapResult(result, resultColumnCount);
         }
 
+        final int[] packedColumn = packExactVector(other.a, columnCount, resultColumnCount);
         final int[][] result = useBands || firstCellTooLarge
-                ? multiplyExactInBands(a, other.a, rowCount, columnCount, resultColumnCount, inParallel, firstCellTooLarge)
-                : multiplyExactRows(a, other.a, rowCount, columnCount, resultColumnCount);
+                ? multiplyExactInBands(a, other.a, packedColumn, rowCount, columnCount, resultColumnCount, inParallel, firstCellTooLarge)
+                : multiplyExactRows(a, other.a, packedColumn, rowCount, columnCount, resultColumnCount);
 
         return wrapResult(result, resultColumnCount);
     }
@@ -5135,6 +5228,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      *
      * @param leftRows the left-hand rows
      * @param rightRows the right-hand rows
+     * @param packedColumn the right-hand column if {@link #packExactVector} packed it, otherwise {@code null}
      * @param rowCount the number of left-hand rows
      * @param innerCount the shared inner dimension
      * @param resultColumnCount the number of result columns
@@ -5143,16 +5237,16 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      * @return the exact product rows
      * @throws ArithmeticException if any finished result cell does not fit in an {@code int}
      */
-    private static int[][] multiplyExactInBands(final int[][] leftRows, final int[][] rightRows, final int rowCount, final int innerCount,
-            final int resultColumnCount, final boolean inParallel, final boolean firstCellTooLarge) throws ArithmeticException {
+    private static int[][] multiplyExactInBands(final int[][] leftRows, final int[][] rightRows, final int[] packedColumn, final int rowCount,
+            final int innerCount, final int resultColumnCount, final boolean inParallel, final boolean firstCellTooLarge) throws ArithmeticException {
         // A narrowing failure rules out a result. Keep checking for long overflow, which takes
         // precedence, but never acquire a destination row once the narrowing flag is set.
         final int[][] result = firstCellTooLarge ? null : new int[rowCount][];
         final AtomicBoolean longOverflow = new AtomicBoolean();
         final AtomicBoolean narrowingOverflow = new AtomicBoolean(firstCellTooLarge);
 
-        Matrices.matrixMultiplyExactInBands(inParallel, rowCount, resultColumnCount, Integer.BYTES, ExactChunkScratch::new,
-                (scratch, fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex) -> {
+        Matrices.matrixMultiplyExactInBands(inParallel, rowCount, resultColumnCount, Integer.BYTES,
+                chunkWidth -> new ExactChunkScratch(chunkWidth, packedColumn), (scratch, fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex) -> {
                     try {
                         for (int i = fromRowIndex; i < toRowIndex && !longOverflow.get(); i++) {
                             multiplyExactRowBand(leftRows[i], rightRows, scratch, innerCount, result, i, resultColumnCount, fromColumnIndex, toColumnIndex,
@@ -5177,6 +5271,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      *
      * @param leftRows the left-hand rows
      * @param rightRows the right-hand rows
+     * @param packedColumn the right-hand column if {@link #packExactVector} packed it, otherwise {@code null}
      * @param rowCount the number of left-hand rows; positive
      * @param innerCount the shared inner dimension; at least {@code 2}
      * @param resultColumnCount the number of result columns; positive
@@ -5184,8 +5279,8 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      * @throws ArithmeticException if a finished cell does not fit in an {@code int} ({@code "long overflow"} if one does
      *         not even fit in a {@code long})
      */
-    private static int[][] multiplyExactRows(final int[][] leftRows, final int[][] rightRows, final int rowCount, final int innerCount,
-            final int resultColumnCount) throws ArithmeticException {
+    private static int[][] multiplyExactRows(final int[][] leftRows, final int[][] rightRows, final int[] packedColumn, final int rowCount,
+            final int innerCount, final int resultColumnCount) throws ArithmeticException {
         // Only one row needs widened storage; narrow after its long dot products finish. Full-width rows, not column
         // tiles: the kernel's j loop then indexes every array from 0, which C2 vectorizes. Column tiles (an offset into
         // the right-hand rows) measured 2-7x slower.
@@ -5206,7 +5301,11 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
                 continue;
             }
 
-            accumulateExactRow(leftRow, rightRows, sums, carries, firstNonZero, resultColumnCount);
+            if (packedColumn != null) {
+                multiplyExactPackedCell(leftRow, packedColumn, sums, carries);
+            } else {
+                accumulateExactRow(leftRow, rightRows, sums, carries, firstNonZero, resultColumnCount);
+            }
 
             if (narrowingOverflow) {
                 // Some cell is already known not to fit in an int, so the call can only throw: stop allocating
@@ -5294,12 +5393,17 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
 
         final long[] sums = scratch.sums;
         final int[] carries = scratch.carries;
+        final int[] packedColumn = scratch.packedColumn;
         long[] dstRow = null;
 
         // Stop between chunks once another worker has failed, before computing or allocating more of this band.
         for (int from = fromColumnIndex, width; from < toColumnIndex && !failed.get(); from += width) {
             width = Math.min(sums.length, toColumnIndex - from);
-            accumulateExactRowBand(leftRow, rightRows, sums, carries, scratch.rightSlice(from), firstNonZero, from, width);
+            if (packedColumn != null) {
+                multiplyExactPackedCell(leftRow, packedColumn, sums, carries);
+            } else {
+                accumulateExactRowBand(leftRow, rightRows, sums, carries, scratch.rightSlice(from), firstNonZero, from, width);
+            }
 
             // A chunk with a non-zero carry throws, so every carry is still zero for the next chunk.
             for (int b = 0; b < width; b++) {
@@ -5426,12 +5530,17 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
 
         final long[] sums = scratch.sums;
         final int[] carries = scratch.carries;
+        final int[] packedColumn = scratch.packedColumn;
         int[] dstRow = null;
 
         // Stop between chunks once another worker has failed, before computing or allocating more of this band.
         for (int from = fromColumnIndex, width; from < toColumnIndex && !longOverflow.get(); from += width) {
             width = Math.min(sums.length, toColumnIndex - from);
-            accumulateExactRowBand(leftRow, rightRows, sums, carries, scratch.rightSlice(from), firstNonZero, from, width);
+            if (packedColumn != null) {
+                multiplyExactPackedCell(leftRow, packedColumn, sums, carries);
+            } else {
+                accumulateExactRowBand(leftRow, rightRows, sums, carries, scratch.rightSlice(from), firstNonZero, from, width);
+            }
             boolean fitsInInt = true;
 
             // A chunk with a non-zero carry throws, so every carry is still zero for the next chunk.
@@ -5483,11 +5592,14 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
     private static final class ExactChunkScratch {
         final long[] sums;
         final int[] carries;
+        /** The right-hand column if {@link #packExactVector} packed it, shared by all workers; otherwise {@code null}. */
+        final int[] packedColumn;
         private int[] rightSlice;
 
-        ExactChunkScratch(final int chunkWidth) {
+        ExactChunkScratch(final int chunkWidth, final int[] packedColumn) {
             sums = new long[chunkWidth];
             carries = new int[chunkWidth];
+            this.packedColumn = packedColumn;
         }
 
         // The first chunk of a whole row reads the right operand directly. Later
@@ -5504,7 +5616,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
     /**
      * Computes rows {@code [fromRowIndex, toRowIndex)} and columns {@code [fromColumnIndex, toColumnIndex)}
      * of {@link #addExact(IntMatrix)} or {@link #subtractExact(IntMatrix)}. Each row belongs to a single
-     * block or is shared by disjoint bands. The operation is selected outside the inner loop.
+     * block or is shared by disjoint bands.
      * An empty column range reads no cells and allocates no result rows.
      *
      * @param left the left-hand rows
@@ -5552,53 +5664,23 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
             return;
         }
 
-        final int cancelChunk = 16384;
-
-        if (subtract) {
-            for (int i = fromRowIndex; i < toRowIndex && !cancelled.getAsBoolean(); i++) {
-                final int[] row = left[i];
-                final int[] otherRow = right[i];
-                final int first = Math.subtractExact(row[fromColumnIndex], otherRow[fromColumnIndex]);
-                final int[] dstRow = ResultRows.acquire(result, i, columnCount, fromColumnIndex, toColumnIndex, failed, int[]::new);
-                if (dstRow == null) {
-                    return;
-                }
-                dstRow[fromColumnIndex] = first;
-
-                // Compute jEnd via subtraction and advance j0 = jEnd to avoid int wrap near Integer.MAX_VALUE.
-                for (int j0 = fromColumnIndex + 1; j0 < toColumnIndex;) {
-                    if (j0 > fromColumnIndex + 1 && cancelled.getAsBoolean()) {
-                        return;
-                    }
-                    final int jEnd = Matrices.nextChunkEnd(j0, toColumnIndex, cancelChunk);
-                    for (int j = j0; j < jEnd; j++) {
-                        dstRow[j] = Math.subtractExact(row[j], otherRow[j]);
-                    }
-                    j0 = jEnd;
-                }
+        for (int i = fromRowIndex; i < toRowIndex && !cancelled.getAsBoolean(); i++) {
+            final int[] row = left[i];
+            final int[] otherRow = right[i];
+            final int first = addOrSubtractExactCell(row[fromColumnIndex], otherRow[fromColumnIndex], subtract);
+            final int[] dstRow = ResultRows.acquire(result, i, columnCount, fromColumnIndex, toColumnIndex, failed, int[]::new);
+            if (dstRow == null) {
+                return;
             }
-        } else {
-            for (int i = fromRowIndex; i < toRowIndex && !cancelled.getAsBoolean(); i++) {
-                final int[] row = left[i];
-                final int[] otherRow = right[i];
-                final int first = Math.addExact(row[fromColumnIndex], otherRow[fromColumnIndex]);
-                final int[] dstRow = ResultRows.acquire(result, i, columnCount, fromColumnIndex, toColumnIndex, failed, int[]::new);
-                if (dstRow == null) {
+            dstRow[fromColumnIndex] = first;
+
+            for (int j0 = fromColumnIndex + 1; j0 < toColumnIndex;) {
+                if (j0 > fromColumnIndex + 1 && cancelled.getAsBoolean()) {
                     return;
                 }
-                dstRow[fromColumnIndex] = first;
-
-                // Compute jEnd via subtraction and advance j0 = jEnd to avoid int wrap near Integer.MAX_VALUE.
-                for (int j0 = fromColumnIndex + 1; j0 < toColumnIndex;) {
-                    if (j0 > fromColumnIndex + 1 && cancelled.getAsBoolean()) {
-                        return;
-                    }
-                    final int jEnd = Matrices.nextChunkEnd(j0, toColumnIndex, cancelChunk);
-                    for (int j = j0; j < jEnd; j++) {
-                        dstRow[j] = Math.addExact(row[j], otherRow[j]);
-                    }
-                    j0 = jEnd;
-                }
+                final int jEnd = Matrices.nextChunkEnd(j0, toColumnIndex, EXACT_ELEMENTWISE_CHUNK);
+                addOrSubtractExactRange(row, otherRow, subtract, dstRow, j0, jEnd);
+                j0 = jEnd;
             }
         }
     }

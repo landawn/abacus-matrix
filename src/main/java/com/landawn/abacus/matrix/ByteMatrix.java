@@ -114,6 +114,9 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
     /** Chunk size for packing the right-hand column during matrix-vector multiplication (4 KB of {@code byte}s). */
     private static final int MATRIX_VECTOR_PACK_CHUNK = 4096;
 
+    /** The fewest inner cells for which a parallel exact matrix-vector product uses {@link #longDotProduct}. */
+    private static final int LONG_DOT_PRODUCT_LENGTH = 256;
+
     /** The shared {@code 0 x 0} byte matrix returned by {@link #empty()} and by operations that produce a {@code 0 x 0} result. */
     private static final ByteMatrix EMPTY_BYTE_MATRIX = new ByteMatrix(new byte[0][0]);
 
@@ -3704,6 +3707,28 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
     }
 
     /**
+     * Returns the dot product of a left-hand row and a packed right-hand column of the same length.
+     * Call it only for at least {@link #LONG_DOT_PRODUCT_LENGTH} cells: C2 compiles the loop for the lengths it has seen,
+     * and after many short rows it runs several times slower on long ones. The {@code long} sum lets it vectorize.
+     */
+    private static long longDotProduct(final byte[] row, final byte[] column) {
+        long sum = 0L;
+        for (int k = 0; k < row.length; k++) {
+            sum += (long) row[k] * column[k];
+        }
+        return sum;
+    }
+
+    /** Copies a single right-hand column, which is far smaller than the one-cell rows it is read from. */
+    private static byte[] packColumn(final byte[][] rows) {
+        final byte[] column = new byte[rows.length];
+        for (int k = 0; k < column.length; k++) {
+            column[k] = rows[k][0];
+        }
+        return column;
+    }
+
+    /**
      * Multiplies a block of result cells for {@link #matrixMultiply(ByteMatrix)}, using direct stores for
      * outer products ({@code innerCount == 1}), packed chunks for single-column blocks with multiple rows, and
      * {@link #MATRIX_MULTIPLY_BYTE_TILE_J}-column strip-mining for wide blocks so the active slice of
@@ -4064,8 +4089,15 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
         final boolean inParallel = Matrices.shouldRunMatrixMultiplyInParallel(this, newColumnCount);
 
-        if (!inParallel && newColumnCount == 1) {
-            return multiplyExactVectorSequential(leftArray, otherArray, rowCount, innerCount);
+        if (newColumnCount == 1) {
+            // A few rows can cost less to skip through than a long column costs to pack.
+            if (rowCount >= 16 && innerCount >= (inParallel ? LONG_DOT_PRODUCT_LENGTH : MATRIX_VECTOR_PACK_CHUNK + 1)) {
+                return multiplyExactLongColumn(inParallel, leftArray, otherArray, rowCount);
+            }
+
+            if (!inParallel) {
+                return multiplyExactVectorSequential(leftArray, otherArray, rowCount, innerCount);
+            }
         }
 
         if (rowCount > Matrices.MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH) {
@@ -4165,6 +4197,29 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
                 result[i] = new byte[] { toByteExact(dotProduct(left[i], right)) };
             }
         }
+
+        return wrapResult(result, 1);
+    }
+
+    /** Checks the first dot product, then packs the column once for all rows and workers. */
+    private static ByteMatrix multiplyExactLongColumn(final boolean inParallel, final byte[][] left, final byte[][] right, final int rowCount)
+            throws ArithmeticException {
+        final byte first = toByteExact(dotProduct(left[0], right));
+        final byte[][] result = new byte[rowCount][];
+        result[0] = new byte[] { first };
+        final byte[] column = packColumn(right);
+        final AtomicBoolean failed = new AtomicBoolean();
+
+        Matrices.matrixMultiplyExactInBands(inParallel, rowCount, 1, Byte.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol, toCol) -> {
+            try {
+                for (int i = Math.max(1, fromRow); i < toRow && !failed.get(); i++) {
+                    result[i] = new byte[] { toByteExact(longDotProduct(left[i], column)) };
+                }
+            } catch (final Throwable t) {
+                failed.set(true);
+                throw t;
+            }
+        });
 
         return wrapResult(result, 1);
     }

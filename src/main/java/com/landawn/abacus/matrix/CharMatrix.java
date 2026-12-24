@@ -123,6 +123,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     /** Chunk size for packing the right-hand column during matrix-vector multiplication (4 KB of {@code char}s). */
     private static final int MATRIX_VECTOR_PACK_CHUNK = 2048;
 
+    /** The fewest inner cells for which a parallel exact matrix-vector product uses {@link #longDotProduct}. */
+    private static final int LONG_DOT_PRODUCT_LENGTH = 256;
+
     /** The uppercase hexadecimal digits used to escape a non-printable UTF-16 code unit as four digits. */
     private static final char[] HEX_DIGITS = "0123456789ABCDEF".toCharArray();
 
@@ -3695,6 +3698,37 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
+     * Returns the dot product of a left-hand row and a packed right-hand column of the same length.
+     * Call it only for at least {@link #LONG_DOT_PRODUCT_LENGTH} cells: C2 compiles the loop for the lengths it has seen,
+     * and after many short rows it can run slower on long ones. The {@code char} loop does not vectorize, so unlike the
+     * signed types it skips runs of zeros. Checking only between short chunks costs a row without zeros next to nothing.
+     */
+    private static long longDotProduct(final char[] row, final char[] column) {
+        long sum = 0L;
+        for (int k = 0; k < row.length;) {
+            if (row[k] == 0) {
+                k++;
+                continue;
+            }
+
+            final int end = Matrices.nextChunkEnd(k, row.length, Matrices.DOT_PRODUCT_GROUP_SIZE);
+            for (; k < end; k++) {
+                sum += (long) row[k] * column[k];
+            }
+        }
+        return sum;
+    }
+
+    /** Copies a single right-hand column, which is far smaller than the one-cell rows it is read from. */
+    private static char[] packColumn(final char[][] rows) {
+        final char[] column = new char[rows.length];
+        for (int k = 0; k < column.length; k++) {
+            column[k] = rows[k][0];
+        }
+        return column;
+    }
+
+    /**
      * Multiplies a rectangular block of result cells for {@link #matrixMultiply(CharMatrix)}, using direct stores for
      * outer products ({@code innerCount == 1}), packed chunks for single-column blocks with multiple rows, and
      * {@link #MATRIX_MULTIPLY_CHAR_TILE_J}-column strip-mining for wide blocks so active {@code char[]} slices stay L1-resident.
@@ -4028,8 +4062,15 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         final int innerCount = columnCount;
 
         final boolean inParallel = Matrices.shouldRunMatrixMultiplyInParallel(this, resultColumnCount);
-        if (!inParallel && resultColumnCount == 1) {
-            return multiplyExactVectorSequential(leftArray, otherArray, rowCount, innerCount);
+        if (resultColumnCount == 1) {
+            // A few rows can cost less to skip through than a long column costs to pack.
+            if (rowCount >= 16 && innerCount >= (inParallel ? LONG_DOT_PRODUCT_LENGTH : MATRIX_VECTOR_PACK_CHUNK + 1)) {
+                return multiplyExactLongColumn(inParallel, leftArray, otherArray, rowCount);
+            }
+
+            if (!inParallel) {
+                return multiplyExactVectorSequential(leftArray, otherArray, rowCount, innerCount);
+            }
         }
 
         // A tall result's row table can dwarf the bounded scratch space. Check the first
@@ -4150,6 +4191,29 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
                 result[i] = new char[] { toCharExact(dotProduct(left[i], right)) };
             }
         }
+
+        return wrapResult(result, 1);
+    }
+
+    /** Checks the first dot product, then packs the column once for all rows and workers. */
+    private static CharMatrix multiplyExactLongColumn(final boolean inParallel, final char[][] left, final char[][] right, final int rowCount)
+            throws ArithmeticException {
+        final char first = toCharExact(dotProduct(left[0], right));
+        final char[][] result = new char[rowCount][];
+        result[0] = new char[] { first };
+        final char[] column = packColumn(right);
+        final AtomicBoolean failed = new AtomicBoolean();
+
+        Matrices.matrixMultiplyExactInBands(inParallel, rowCount, 1, Character.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol, toCol) -> {
+            try {
+                for (int i = Math.max(1, fromRow); i < toRow && !failed.get(); i++) {
+                    result[i] = new char[] { toCharExact(longDotProduct(left[i], column)) };
+                }
+            } catch (final Throwable t) {
+                failed.set(true);
+                throw t;
+            }
+        });
 
         return wrapResult(result, 1);
     }

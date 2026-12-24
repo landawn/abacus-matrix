@@ -119,6 +119,9 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
     /** Chunk size for packing the right-hand column during matrix-vector multiplication (4 KB of {@code short}s). */
     private static final int MATRIX_VECTOR_PACK_CHUNK = 2048;
 
+    /** The fewest inner cells for which a parallel exact matrix-vector product uses {@link #longDotProduct}. */
+    private static final int LONG_DOT_PRODUCT_LENGTH = 256;
+
     /**
      * Constructs a matrix that shares the supplied row arrays.
      * The constructor copies the outer array. Replacing a row in {@code a} leaves the matrix
@@ -3631,6 +3634,28 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
     }
 
     /**
+     * Returns the dot product of a left-hand row and a packed right-hand column of the same length.
+     * Call it only for at least {@link #LONG_DOT_PRODUCT_LENGTH} cells: C2 compiles the loop for the lengths it has seen,
+     * and after many short rows it runs several times slower on long ones. The {@code long} sum lets it vectorize.
+     */
+    private static long longDotProduct(final short[] row, final short[] column) {
+        long sum = 0L;
+        for (int k = 0; k < row.length; k++) {
+            sum += (long) row[k] * column[k];
+        }
+        return sum;
+    }
+
+    /** Copies a single right-hand column, which is far smaller than the one-cell rows it is read from. */
+    private static short[] packColumn(final short[][] rows) {
+        final short[] column = new short[rows.length];
+        for (int k = 0; k < column.length; k++) {
+            column[k] = rows[k][0];
+        }
+        return column;
+    }
+
+    /**
      * Multiplies a block of result cells for {@link #matrixMultiply(ShortMatrix)}, strip-mining {@code j}
      * outside {@code k} when the active column span exceeds {@link #MATRIX_MULTIPLY_SHORT_TILE_J} so the
      * active slice of {@code resultRow} stays L1-resident across all {@code k}.
@@ -3984,8 +4009,15 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
 
         final boolean inParallel = Matrices.shouldRunMatrixMultiplyInParallel(this, newColumnCount);
 
-        if (!inParallel && newColumnCount == 1) {
-            return multiplyExactVectorSequential(leftArray, otherArray, rowCount, innerCount);
+        if (newColumnCount == 1) {
+            // A few rows can cost less to skip through than a long column costs to pack.
+            if (rowCount >= 16 && innerCount >= (inParallel ? LONG_DOT_PRODUCT_LENGTH : MATRIX_VECTOR_PACK_CHUNK + 1)) {
+                return multiplyExactLongColumn(inParallel, leftArray, otherArray, rowCount);
+            }
+
+            if (!inParallel) {
+                return multiplyExactVectorSequential(leftArray, otherArray, rowCount, innerCount);
+            }
         }
 
         if (rowCount > Matrices.MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH) {
@@ -4085,6 +4117,29 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
                 result[i] = new short[] { toShortExact(dotProduct(left[i], right)) };
             }
         }
+
+        return wrapResult(result, 1);
+    }
+
+    /** Checks the first dot product, then packs the column once for all rows and workers. */
+    private static ShortMatrix multiplyExactLongColumn(final boolean inParallel, final short[][] left, final short[][] right, final int rowCount)
+            throws ArithmeticException {
+        final short first = toShortExact(dotProduct(left[0], right));
+        final short[][] result = new short[rowCount][];
+        result[0] = new short[] { first };
+        final short[] column = packColumn(right);
+        final AtomicBoolean failed = new AtomicBoolean();
+
+        Matrices.matrixMultiplyExactInBands(inParallel, rowCount, 1, Short.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol, toCol) -> {
+            try {
+                for (int i = Math.max(1, fromRow); i < toRow && !failed.get(); i++) {
+                    result[i] = new short[] { toShortExact(longDotProduct(left[i], column)) };
+                }
+            } catch (final Throwable t) {
+                failed.set(true);
+                throw t;
+            }
+        });
 
         return wrapResult(result, 1);
     }

@@ -524,10 +524,21 @@ public final class Matrices {
     /**
      * The least work, in cell operations (cells times the caller's per-cell cost), that
      * {@link #forEachBlockInParallel(int, int, int, int, int, int, BlockAction)} gives one task, except under the two-task floor
-     * that method describes. Element-wise callbacks cost about one operation per cell, unlike a matrix-product cell, so smaller tasks
-     * spend more time being scheduled than computing.
+     * that method describes. Element-wise operations cost about one operation per cell, unlike a matrix-product cell, so smaller tasks
+     * spend more time being scheduled than computing. Regions that run a caller's callback may get smaller tasks; see
+     * {@link #minCallbackTaskWork(long, int)}.
      */
     static final int MIN_PARALLEL_BLOCK_WORK = 1024;
+
+    /**
+     * The task count a small region aims for when it runs a caller's callback. The cost of a callback is unknown, and a region
+     * below {@link #MIN_COUNT_FOR_PARALLEL} runs in parallel only on request, usually because its callback is slow. Sizing its
+     * tasks by {@link #MIN_PARALLEL_BLOCK_WORK} left all but two processors idle. The aim is one task per processor, but at least
+     * 16 and at most 64, the most threads a parallel stream uses. Rounding can produce up to nearly twice as many tasks.
+     * Regions that {@link ParallelMode#AUTO} runs in parallel are also sized this way while their work is below this count times
+     * {@code MIN_PARALLEL_BLOCK_WORK}.
+     */
+    static final int MIN_CALLBACK_TASK_COUNT = Math.min(64, MATRIX_MULTIPLY_TARGET_TASK_COUNT / 4);
 
     /**
      * The most inputs a parallel collection-zip task hoists into its own buffer of row references. Above it,
@@ -1045,7 +1056,7 @@ public final class Matrices {
             final int elementBytes, final int cellCost, final BlockAction<E> action) throws IndexOutOfBoundsException, IllegalArgumentException, E {
         validateBlockRegion(fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex, elementBytes, cellCost, action);
         forEachBlockInParallelUnchecked(fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex, elementBytes, cellCost, MATRIX_MULTIPLY_TARGET_TASK_COUNT,
-                action);
+                MIN_PARALLEL_BLOCK_WORK, action);
     }
 
     private static void validateBlockRegion(final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex,
@@ -1069,8 +1080,17 @@ public final class Matrices {
         N.checkArgNotNull(action, cs.action);
     }
 
+    /**
+     * Returns the least work to give one task of a region that runs a caller's callback: {@link #MIN_PARALLEL_BLOCK_WORK}, or
+     * less for a region too small to make {@link #MIN_CALLBACK_TASK_COUNT} tasks of that size.
+     */
+    private static int minCallbackTaskWork(final long cells, final int cellCost) {
+        return (int) Math.max(1, Math.min(MIN_PARALLEL_BLOCK_WORK, saturatedMultiply(cells, cellCost) / MIN_CALLBACK_TASK_COUNT));
+    }
+
     private static <E extends Exception> void forEachBlockInParallelUnchecked(final int fromRowIndex, final int toRowIndex, final int fromColumnIndex,
-            final int toColumnIndex, final int elementBytes, final int cellCost, final int taskLimit, final BlockAction<E> action) throws E {
+            final int toColumnIndex, final int elementBytes, final int cellCost, final int taskLimit, final int minTaskWork, final BlockAction<E> action)
+            throws E {
         final int rowCount = toRowIndex - fromRowIndex;
         final int columnCount = toColumnIndex - fromColumnIndex;
 
@@ -1086,12 +1106,12 @@ public final class Matrices {
         // A task must do enough work to pay for its scheduling: one task per row made a 100000 x 3 map/add/updateAll 4-40x
         // slower than the sequential loop. Work is cells x cellCost, so a collection zip folding 128 matrices of 1 x 64 still
         // splits (sizing by output cells alone ran its whole fold on the calling thread). Aim for about
-        // taskLimit tasks of at least MIN_PARALLEL_BLOCK_WORK work each, but at least two, so a
+        // taskLimit tasks of at least minTaskWork work each, but at least two, so a
         // forced-parallel run can still use a second thread.
         final long work = saturatedMultiply((long) rowCount * columnCount, cellCost);
-        final int desiredTaskCount = (int) Math.min(taskLimit, Math.max(2, work / MIN_PARALLEL_BLOCK_WORK));
-        // The fewest cells that reach MIN_PARALLEL_BLOCK_WORK; at least 1.
-        final int minTaskCells = (MIN_PARALLEL_BLOCK_WORK - 1) / cellCost + 1;
+        final int desiredTaskCount = (int) Math.min(taskLimit, Math.max(2, work / minTaskWork));
+        // The fewest cells that reach minTaskWork; at least 1.
+        final int minTaskCells = (minTaskWork - 1) / cellCost + 1;
         // The narrowest column band: (MATRIX_MULTIPLY_MIN_BAND_BYTES / elementBytes) / cellCost columns, both divisions rounded
         // down, and at least one column. Narrower bands would let two tasks keep rewriting the same cache line of a cheap
         // element-wise result; a costlier cell writes its result once per cellCost operations, so its bands may be narrower.
@@ -1109,10 +1129,11 @@ public final class Matrices {
             }
 
             // Too few rows for two groups that each reach the minimum. Then desiredTaskCount is 2: rowCount < 2 x minGroupRows
-            // caps the cells at 3 x minTaskCells - 3, so the work stays below 3 x MIN_PARALLEL_BLOCK_WORK. So make one cut, row or column, whichever leaves the larger smaller half. When any
-            // two rectangles can reach the minimum this picks them, since the row cut cannot: 3 x 800 splits into two 3 x 400
-            // bands rather than 800 + 1600 cells. Otherwise it is the two-task floor at its most even: 3 x 683 splits into
-            // 1023 + 1026 cells rather than 683 + 1366. rowCount >= desiredTaskCount >= 2, so the row cut always exists; the
+            // caps the cells at 3 x minTaskCells - 3, so the work stays below 3 x minTaskWork. Make one cut, row or column,
+            // whichever leaves the larger smaller half. When any two rectangles can reach the minimum this picks them, since the
+            // row cut cannot: with a minimum of 1024, 3 x 800 splits into two 3 x 400 bands rather than 800 + 1600 cells.
+            // Otherwise it is the two-task floor at its most even: 3 x 683 splits into 1023 + 1026 cells rather than
+            // 683 + 1366. rowCount >= desiredTaskCount >= 2, so the row cut always exists; the
             // column cut needs two bands of at least minBandWidth.
             final long smallerRowHalf = (long) (rowCount / 2) * columnCount;
             final long smallerColumnHalf = columnCount / 2 >= minBandWidth ? (long) rowCount * (columnCount / 2) : -1;
@@ -1129,7 +1150,7 @@ public final class Matrices {
         // Fewer rows than tasks: split each row into even column bands (widths differ by at most one column). Rounding the bands
         // per row DOWN keeps rowCount x bandCount <= desiredTaskCount, and both width caps below are floors, so every band is at
         // least minBandWidth and (outside the two-task floor) at least minTaskCells wide. A row left unsplit holds more than
-        // MIN_PARALLEL_BLOCK_WORK work, since rowCount < desiredTaskCount <= work / MIN_PARALLEL_BLOCK_WORK there.
+        // minTaskWork work, since rowCount < desiredTaskCount <= work / minTaskWork there.
         int bandCount = Math.min(desiredTaskCount / rowCount, columnCount / Math.max(minBandWidth, minTaskCells));
 
         if (rowCount == 1 && bandCount < 2) {
@@ -1731,7 +1752,8 @@ public final class Matrices {
 
         final long cells = ((long) toRow - fromRow) * ((long) toColumn - fromColumn);
         if (saturatedMultiply(cells, cellCost) <= (long) MAX_CALLBACK_BATCH_CELLS * MATRIX_MULTIPLY_TARGET_TASK_COUNT) {
-            forEachBlockInParallelUnchecked(fromRow, toRow, fromColumn, toColumn, elementBytes, cellCost, MATRIX_MULTIPLY_TARGET_TASK_COUNT, action);
+            forEachBlockInParallelUnchecked(fromRow, toRow, fromColumn, toColumn, elementBytes, cellCost, MATRIX_MULTIPLY_TARGET_TASK_COUNT,
+                    minCallbackTaskWork(cells, cellCost), action);
             return;
         }
 
@@ -1739,14 +1761,16 @@ public final class Matrices {
         final int batchCells = Math.max(1, MAX_CALLBACK_BATCH_CELLS / cellCost);
         final ParallelIndexTraversal traversal = new ParallelIndexTraversal();
         forEachBlockInParallelUnchecked(fromRow, toRow, fromColumn, toColumn, elementBytes, cellCost, MATRIX_MULTIPLY_TARGET_TASK_COUNT,
-                (r0, r1, c0, c1) -> traversal.visitCallbackBlock(r0, r1, c0, c1, batchCells, action));
+                MIN_PARALLEL_BLOCK_WORK, (r0, r1, c0, c1) -> traversal.visitCallbackBlock(r0, r1, c0, c1, batchCells, action));
     }
 
-    /** Uses the same block layout and cancellation policy for static and instance index operations. */
+    /** Uses the same block layout and cancellation policy for static and instance index operations over an already validated region. */
     static <E extends Exception> void forEachIndexInParallel(final int fromRow, final int toRow, final int fromColumn, final int toColumn,
             final int elementBytes, final Throwables.IntBiConsumer<E> action) throws E {
         final ParallelIndexTraversal traversal = new ParallelIndexTraversal();
-        forEachBlockInParallel(fromRow, toRow, fromColumn, toColumn, elementBytes, (r0, r1, c0, c1) -> traversal.visitBlock(r0, r1, c0, c1, action));
+        forEachBlockInParallelUnchecked(fromRow, toRow, fromColumn, toColumn, elementBytes, 1, MATRIX_MULTIPLY_TARGET_TASK_COUNT,
+                minCallbackTaskWork(((long) toRow - fromRow) * ((long) toColumn - fromColumn), 1),
+                (r0, r1, c0, c1) -> traversal.visitBlock(r0, r1, c0, c1, action));
     }
 
     /**
@@ -3073,24 +3097,26 @@ public final class Matrices {
 
         if (saturatedMultiply(first.elementCount, cellCost) <= (long) MAX_CALLBACK_BATCH_CELLS * taskLimit) {
             forEachBlockInParallelUnchecked(0, first.rowCount, 0, first.columnCount, elementBytes, cellCost, taskLimit,
+                    minCallbackTaskWork(first.elementCount, cellCost),
                     (fromRow, toRow, fromCol, toCol) -> block.apply(shared, fromRow, toRow, fromCol, toCol, null, 0));
             return shared;
         }
 
         final int batchCells = Math.max(1, MAX_CALLBACK_BATCH_CELLS / cellCost);
         final ParallelIndexTraversal traversal = new ParallelIndexTraversal();
-        forEachBlockInParallelUnchecked(0, first.rowCount, 0, first.columnCount, elementBytes, cellCost, taskLimit, (r0, r1, c0, c1) -> {
-            if (traversal.stopped) {
-                return;
-            }
+        forEachBlockInParallelUnchecked(0, first.rowCount, 0, first.columnCount, elementBytes, cellCost, taskLimit,
+                minCallbackTaskWork(first.elementCount, cellCost), (r0, r1, c0, c1) -> {
+                    if (traversal.stopped) {
+                        return;
+                    }
 
-            try {
-                block.apply(shared, r0, r1, c0, c1, traversal, batchCells);
-            } catch (final Throwable failure) {
-                traversal.stopped = true;
-                throw failure;
-            }
-        });
+                    try {
+                        block.apply(shared, r0, r1, c0, c1, traversal, batchCells);
+                    } catch (final Throwable failure) {
+                        traversal.stopped = true;
+                        throw failure;
+                    }
+                });
         return shared;
     }
 
@@ -7369,19 +7395,7 @@ public final class Matrices {
             return right == null ? Object.class : right;
         }
 
-        if ((right == null) || left.isAssignableFrom(right)) {
-            return left;
-        }
-
-        if (right.isAssignableFrom(left)) {
-            return right;
-        }
-
-        if (left.isArray() && right.isArray() && !left.getComponentType().isPrimitive() && !right.getComponentType().isPrimitive()) {
-            return resolveCommonAssignableType(left.getComponentType(), right.getComponentType()).arrayType();
-        }
-
-        return rankCommonTypes(new Class<?>[] { left, right });
+        return right == null || left == right ? left : resolveCommonType(new Class<?>[] { left, right });
     }
 
     /**
@@ -7452,9 +7466,9 @@ public final class Matrices {
      * @throws SecurityException if a security manager denies access to type metadata while inferring the common runtime element type
      */
     private static Class<?> resolveCommonType(final Class<?>[] types) throws SecurityException {
-        // An input type assignable from every other input is the most specific common type, exactly as the
-        // two-type resolveCommonAssignableType returns it. Because Class.isAssignableFrom is antisymmetric
-        // and transitive on reference types, at most one distinct type can be assignable from all others.
+        // An input type assignable from every other input is the most specific common type. Because
+        // Class.isAssignableFrom is antisymmetric and transitive on reference types, at most one
+        // distinct type can be assignable from all others.
         // Pass 1 replaces superCandidate whenever !superCandidate.isAssignableFrom(type): if a global supertype
         // M exists, any earlier C != M fails C.isAssignableFrom(M) by antisymmetry, so superCandidate becomes
         // M upon visiting M and never changes afterward. Pass 2 verifies M against every input in O(N) total.

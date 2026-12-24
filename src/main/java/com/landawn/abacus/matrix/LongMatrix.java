@@ -17,6 +17,7 @@ package com.landawn.abacus.matrix;
 import java.util.NoSuchElementException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
+import java.util.function.IntFunction;
 import java.util.random.RandomGenerator;
 
 import com.landawn.abacus.util.Array;
@@ -318,18 +319,12 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
 
         if (a.length == 1) {
             final int[] firstRow = a[0];
+
             if (firstRow == null) {
                 throw new IllegalArgumentException("Row 0 cannot be null");
             }
 
-            // Retaining the sole row locally avoids an outer snapshot in the common sequential case.
-            if (firstRow.length == 0 || !Matrices.shouldRunInParallelUnchecked(firstRow.length / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                final long[] row = new long[firstRow.length];
-                for (int j = 0; j < row.length; j++) {
-                    row[j] = firstRow[j];
-                }
-                return wrapResult(new long[][] { row }, row.length);
-            }
+            return fromRows(new int[][] { firstRow }, firstRow.length);
         }
 
         final int[][] rows = snapshotRectangularRows(a);
@@ -413,18 +408,12 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
 
         if (a.length == 1) {
             final char[] firstRow = a[0];
+
             if (firstRow == null) {
                 throw new IllegalArgumentException("Row 0 cannot be null");
             }
 
-            // Retaining the sole row locally avoids an outer snapshot in the common sequential case.
-            if (firstRow.length == 0 || !Matrices.shouldRunInParallelUnchecked(firstRow.length / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                final long[] row = new long[firstRow.length];
-                for (int j = 0; j < row.length; j++) {
-                    row[j] = firstRow[j];
-                }
-                return wrapResult(new long[][] { row }, row.length);
-            }
+            return fromRows(new char[][] { firstRow }, firstRow.length);
         }
 
         final char[][] rows = snapshotRectangularRows(a);
@@ -510,18 +499,12 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
 
         if (a.length == 1) {
             final byte[] firstRow = a[0];
+
             if (firstRow == null) {
                 throw new IllegalArgumentException("Row 0 cannot be null");
             }
 
-            // Retaining the sole row locally avoids an outer snapshot in the common sequential case.
-            if (firstRow.length == 0 || !Matrices.shouldRunInParallelUnchecked(firstRow.length / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                final long[] row = new long[firstRow.length];
-                for (int j = 0; j < row.length; j++) {
-                    row[j] = firstRow[j];
-                }
-                return wrapResult(new long[][] { row }, row.length);
-            }
+            return fromRows(new byte[][] { firstRow }, firstRow.length);
         }
 
         final byte[][] rows = snapshotRectangularRows(a);
@@ -606,18 +589,12 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
 
         if (a.length == 1) {
             final short[] firstRow = a[0];
+
             if (firstRow == null) {
                 throw new IllegalArgumentException("Row 0 cannot be null");
             }
 
-            // Retaining the sole row locally avoids an outer snapshot in the common sequential case.
-            if (firstRow.length == 0 || !Matrices.shouldRunInParallelUnchecked(firstRow.length / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                final long[] row = new long[firstRow.length];
-                for (int j = 0; j < row.length; j++) {
-                    row[j] = firstRow[j];
-                }
-                return wrapResult(new long[][] { row }, row.length);
-            }
+            return fromRows(new short[][] { firstRow }, firstRow.length);
         }
 
         final short[][] rows = snapshotRectangularRows(a);
@@ -3851,60 +3828,66 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
             return newBlankResult(rowCount, columnCount);
         }
 
-        final long[][] left = a;
-        final long[][] right = other.a;
-        final int cols = columnCount;
+        try {
+            final long[][] left = a;
+            final long[][] right = other.a;
+            final int cols = columnCount;
 
-        // A tall result can have a large row table. Check for immediate overflow before allocating it in either mode.
-        final long firstCell = subtract ? Math.subtractExact(left[0][0], right[0][0]) : Math.addExact(left[0][0], right[0][0]);
+            // A tall result can have a large row table. Check for immediate overflow before allocating it in either mode.
+            final long firstCell = subtract ? Math.subtractExact(left[0][0], right[0][0]) : Math.addExact(left[0][0], right[0][0]);
 
-        if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-            // Allocate rows as their first band starts; a shared cancellation flag lets sibling
-            // workers stop promptly when any band overflows or throws an error.
+            if (Matrices.shouldRunInParallel(this, elementCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
+                // Allocate rows as their first band starts; a shared cancellation flag lets sibling
+                // workers stop promptly when any band overflows or throws an error.
+                final long[][] result = new long[rowCount][];
+                final AtomicBoolean failed = new AtomicBoolean();
+                final BooleanSupplier cancelled = failed::get;
+                Matrices.matrixMultiplyExactInParallel(rowCount, cols, Long.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol, toCol) -> {
+                    try {
+                        addOrSubtractExactBlock(left, right, subtract, result, cols, fromRow, toRow, fromCol, toCol, failed, cancelled);
+                    } catch (final Throwable t) {
+                        failed.set(true);
+                        throw t;
+                    }
+                });
+
+                return wrapResult(result, cols);
+            }
+
             final long[][] result = new long[rowCount][];
-            final AtomicBoolean failed = new AtomicBoolean();
-            final BooleanSupplier cancelled = failed::get;
-            Matrices.matrixMultiplyExactInParallel(rowCount, cols, Long.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol, toCol) -> {
-                try {
-                    addOrSubtractExactBlock(left, right, subtract, result, cols, fromRow, toRow, fromCol, toCol, failed, cancelled);
-                } catch (final Throwable t) {
-                    failed.set(true);
-                    throw t;
+
+            if (subtract) {
+                for (int i = 0; i < rowCount; i++) {
+                    final long[] row = left[i];
+                    final long[] otherRow = right[i];
+                    final long first = i == 0 ? firstCell : Math.subtractExact(row[0], otherRow[0]);
+                    final long[] dstRow = new long[cols];
+                    dstRow[0] = first;
+                    for (int j = 1; j < cols; j++) {
+                        dstRow[j] = Math.subtractExact(row[j], otherRow[j]);
+                    }
+                    result[i] = dstRow;
                 }
-            });
+            } else {
+                for (int i = 0; i < rowCount; i++) {
+                    final long[] row = left[i];
+                    final long[] otherRow = right[i];
+                    final long first = i == 0 ? firstCell : Math.addExact(row[0], otherRow[0]);
+                    final long[] dstRow = new long[cols];
+                    dstRow[0] = first;
+                    for (int j = 1; j < cols; j++) {
+                        dstRow[j] = Math.addExact(row[j], otherRow[j]);
+                    }
+                    result[i] = dstRow;
+                }
+            }
 
             return wrapResult(result, cols);
+        } catch (final ArithmeticException e) {
+            // In frequently failing code, recent JVMs replace the exception of Math.addExact and Math.subtractExact with a
+            // shared one that has no message. An explicit check of every cell avoids that too, but made the loops slower.
+            throw e.getMessage() == null ? new ArithmeticException("long overflow") : e;
         }
-
-        final long[][] result = new long[rowCount][];
-
-        if (subtract) {
-            for (int i = 0; i < rowCount; i++) {
-                final long[] row = left[i];
-                final long[] otherRow = right[i];
-                final long first = i == 0 ? firstCell : Math.subtractExact(row[0], otherRow[0]);
-                final long[] dstRow = new long[cols];
-                dstRow[0] = first;
-                for (int j = 1; j < cols; j++) {
-                    dstRow[j] = Math.subtractExact(row[j], otherRow[j]);
-                }
-                result[i] = dstRow;
-            }
-        } else {
-            for (int i = 0; i < rowCount; i++) {
-                final long[] row = left[i];
-                final long[] otherRow = right[i];
-                final long first = i == 0 ? firstCell : Math.addExact(row[0], otherRow[0]);
-                final long[] dstRow = new long[cols];
-                dstRow[0] = first;
-                for (int j = 1; j < cols; j++) {
-                    dstRow[j] = Math.addExact(row[j], otherRow[j]);
-                }
-                result[i] = dstRow;
-            }
-        }
-
-        return wrapResult(result, cols);
     }
 
     /**
@@ -4286,8 +4269,14 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     /** Bound classification for {@link #matrixMultiplyExact(LongMatrix)}: product provably cannot overflow {@code long}. */
     private static final int PRODUCT_CANNOT_OVERFLOW = 1;
 
-    /** Bound classification for {@link #matrixMultiplyExact(LongMatrix)}: checked arithmetic is required. */
-    private static final int PRODUCT_MAY_OVERFLOW = 2;
+    /**
+     * Bound classification for {@link #matrixMultiplyExact(LongMatrix)}: a finished cell can overflow {@code long}, but
+     * every partial sum fits in 128 bits, so the accumulators need no third word.
+     */
+    private static final int PRODUCT_FITS_IN_128_BITS = 2;
+
+    /** Bound classification for {@link #matrixMultiplyExact(LongMatrix)}: 160-bit checked arithmetic is required. */
+    private static final int PRODUCT_MAY_OVERFLOW = 3;
 
     /**
      * Multiplies this matrix by {@code other} and returns the exact {@code long} product.
@@ -4298,7 +4287,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * {@code [[Long.MAX_VALUE, 1L, -1L]]} by {@code [[1L], [1L], [1L]]} gives
      * {@code [[Long.MAX_VALUE]]}, although the first two terms sum to 2<sup>63</sup>.</p>
      *
-     * <p>The checked accumulator uses 160-bit signed arithmetic, combining
+     * <p>The checked accumulator uses 128-bit or 160-bit signed arithmetic, combining
      * {@link Math#multiplyHigh(long, long)} with unsigned carry propagation. When the operand
      * magnitudes guarantee that all results fit, the method can use the faster
      * {@link #matrixMultiply(LongMatrix)} directly.</p>
@@ -4342,7 +4331,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
         final long[][] otherArray = other.a;
 
         if (rowCount == 1 && resultColumnCount == 1) {
-            final long cell = columnCount == 1 ? Math.multiplyExact(a[0][0], otherArray[0][0]) : multiplyExactVectorCell(a[0], otherArray, columnCount);
+            final long cell = columnCount == 1 ? multiplyExactCell(a[0][0], otherArray[0][0]) : multiplyExactVectorCell(a[0], otherArray, columnCount);
             return wrapResult(new long[][] { { cell } }, 1);
         }
 
@@ -4426,13 +4415,14 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
             multiplyExactVectorCell(a[0], otherArray, columnCount);
         }
 
+        final boolean fitsIn128Bits = overflowBound == PRODUCT_FITS_IN_128_BITS;
         final boolean inParallel = Matrices.shouldRunMatrixMultiplyInParallel(this, resultColumnCount);
 
         if (inParallel || resultColumnCount > Matrices.MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH) {
-            return wrapResult(multiplyExactInBands(a, otherArray, rowCount, columnCount, resultColumnCount, inParallel), resultColumnCount);
+            return wrapResult(multiplyExactInBands(a, otherArray, rowCount, columnCount, resultColumnCount, fitsIn128Bits, inParallel), resultColumnCount);
         }
 
-        return wrapResult(multiplyExactRows(a, otherArray, rowCount, columnCount, resultColumnCount), resultColumnCount);
+        return wrapResult(multiplyExactRows(a, otherArray, rowCount, columnCount, resultColumnCount, fitsIn128Bits), resultColumnCount);
     }
 
     /**
@@ -4571,9 +4561,18 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
         return Math.multiplyHigh(x, y) == (x * y) >> 63;
     }
 
+    // Unlike Math.multiplyExact, this keeps the exception message in frequently failing code.
+    private static long multiplyExactCell(final long x, final long y) throws ArithmeticException {
+        if (!productFitsInLong(x, y)) {
+            throw new ArithmeticException("long overflow");
+        }
+
+        return x * y;
+    }
+
     /**
      * Classifies whether the matrix product of {@code left} and {@code right} is identically zero,
-     * provably cannot overflow {@code long}, or requires wider exact accumulation.
+     * provably cannot overflow {@code long}, or requires 128-bit or 160-bit exact accumulation.
      *
      * <p>When {@code innerCount * max|left| * max|right| <= Long.MAX_VALUE}, every product of a left
      * and a right element is at most {@code max|left| * max|right|} in magnitude, and every partial or
@@ -4585,7 +4584,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * @param right the right-hand rows
      * @param innerCount the shared inner dimension; must be positive
      * @return {@link #PRODUCT_ALL_ZERO} if either operand contains only zeros,
-     *         {@link #PRODUCT_CANNOT_OVERFLOW} if the product provably cannot overflow, or
+     *         {@link #PRODUCT_CANNOT_OVERFLOW} if the product provably cannot overflow,
+     *         {@link #PRODUCT_FITS_IN_128_BITS} if 128-bit exact accumulation is enough, or
      *         {@link #PRODUCT_MAY_OVERFLOW} if 160-bit exact accumulation is needed
      */
     private static int classifyProductOverflow(final long[][] left, final long[][] right, final int innerCount) {
@@ -4604,11 +4604,14 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
 
         // A negative magnitude denotes Long.MIN_VALUE. Check for zero first because
         // even a product containing Long.MIN_VALUE may have only zero cells.
-        if (first < 0 || second < 0) {
-            return PRODUCT_MAY_OVERFLOW;
+        if (first > 0 && second > 0 && first <= (Long.MAX_VALUE / innerCount) / second) {
+            return PRODUCT_CANNOT_OVERFLOW;
         }
 
-        return first <= (Long.MAX_VALUE / innerCount) / second ? PRODUCT_CANNOT_OVERFLOW : PRODUCT_MAY_OVERFLOW;
+        // Factors below 2^x and 2^y in magnitude and fewer than 2^z terms keep every partial sum below 2^(x + y + z), so
+        // it fits in 128 signed bits when x + y + z <= 127. The -1 that stands for Long.MIN_VALUE counts as 64 bits.
+        final int unusedBits = Long.numberOfLeadingZeros(first) + Long.numberOfLeadingZeros(second) + Long.numberOfLeadingZeros(innerCount);
+        return 3 * Long.SIZE - unusedBits <= 127 ? PRODUCT_FITS_IN_128_BITS : PRODUCT_MAY_OVERFLOW;
     }
 
     /**
@@ -4754,21 +4757,22 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
 
     /**
      * Computes {@link #matrixMultiplyExact(LongMatrix)} sequentially. Each result row holds
-     * the low 64 bits of its 160-bit accumulators. Only the upper bits need reusable scratch.
+     * the low 64 bits of its 128-bit or 160-bit accumulators. Only the upper bits need reusable scratch.
      *
      * @param leftRows the left-hand rows
      * @param rightRows the right-hand rows
      * @param rowCount the number of left-hand rows
      * @param innerCount the shared inner dimension
      * @param resultColumnCount the number of result columns
+     * @param fitsIn128Bits whether 128-bit accumulators cannot wrap
      * @return the exact product rows
      * @throws ArithmeticException if any finished result cell overflows {@code long}
      */
     private static long[][] multiplyExactRows(final long[][] leftRows, final long[][] rightRows, final int rowCount, final int innerCount,
-            final int resultColumnCount) throws ArithmeticException {
+            final int resultColumnCount, final boolean fitsIn128Bits) throws ArithmeticException {
         final long[][] result = new long[rowCount][];
         final long[] hi = new long[resultColumnCount];
-        final int[] carry = new int[resultColumnCount];
+        final int[] carry = fitsIn128Bits ? null : new int[resultColumnCount];
 
         for (int i = 0; i < rowCount; i++) {
             final long[] leftRow = leftRows[i];
@@ -4781,14 +4785,15 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
 
             // Once the sign extension checks pass, the low word is already the exact result.
             final long[] lo = new long[resultColumnCount];
-            accumulateExactRow(leftRow, rightRows, lo, hi, carry, firstNonZero, innerCount, resultColumnCount);
 
-            for (int j = 0; j < resultColumnCount; j++) {
-                final long signExt = lo[j] >> 63;
+            if (fitsIn128Bits) {
+                accumulateExactRow128(leftRow, rightRows, lo, hi, null, firstNonZero, 0, resultColumnCount);
+            } else {
+                accumulateExactRow(leftRow, rightRows, lo, hi, carry, firstNonZero, innerCount, resultColumnCount);
+            }
 
-                if (hi[j] != signExt || carry[j] != (int) signExt) {
-                    throw new ArithmeticException("long overflow");
-                }
+            if (!fitInLong(lo, hi, carry, resultColumnCount)) {
+                throw new ArithmeticException("long overflow");
             }
 
             result[i] = lo;
@@ -4798,24 +4803,49 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Computes {@link #matrixMultiplyExact(LongMatrix)} rows in bounded chunks using per-block 160-bit accumulators.
+     * Returns whether the first {@code width} accumulators all fit in a {@code long}: every word above {@code lo} must
+     * extend its sign.
+     *
+     * @param carry the top words of 160-bit accumulators, or {@code null} for 128-bit ones
+     */
+    private static boolean fitInLong(final long[] lo, final long[] hi, final int[] carry, final int width) {
+        long excess = 0L;
+
+        for (int j = 0; j < width; j++) {
+            excess |= hi[j] ^ (lo[j] >> 63);
+        }
+
+        if (carry != null) {
+            for (int j = 0; j < width; j++) {
+                excess |= carry[j] ^ (lo[j] >> 63);
+            }
+        }
+
+        return excess == 0L;
+    }
+
+    /**
+     * Computes {@link #matrixMultiplyExact(LongMatrix)} rows in bounded chunks using per-worker accumulators.
      *
      * @param leftRows the left-hand rows
      * @param rightRows the right-hand rows
      * @param rowCount the number of left-hand rows
      * @param innerCount the shared inner dimension
      * @param resultColumnCount the number of result columns
+     * @param fitsIn128Bits whether 128-bit accumulators cannot wrap
      * @param inParallel whether to distribute independent blocks among workers
      * @return the exact product rows
      * @throws ArithmeticException if any finished result cell overflows {@code long}
      */
     private static long[][] multiplyExactInBands(final long[][] leftRows, final long[][] rightRows, final int rowCount, final int innerCount,
-            final int resultColumnCount, final boolean inParallel) throws ArithmeticException {
+            final int resultColumnCount, final boolean fitsIn128Bits, final boolean inParallel) throws ArithmeticException {
         // Each worker reuses a bounded accumulator and delays result allocation until a chunk fits.
         final long[][] result = new long[rowCount][];
         final AtomicBoolean failed = new AtomicBoolean();
 
-        Matrices.matrixMultiplyExactInBands(inParallel, rowCount, resultColumnCount, Long.BYTES, ExactChunkScratch::new,
+        final IntFunction<ExactChunkScratch> newScratch = fitsIn128Bits ? chunkWidth -> new ExactChunkScratch(chunkWidth, null) : ExactChunkScratch::new;
+
+        Matrices.matrixMultiplyExactInBands(inParallel, rowCount, resultColumnCount, Long.BYTES, newScratch,
                 (scratch, fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex) -> {
                     try {
                         for (int i = fromRowIndex; i < toRowIndex && !failed.get(); i++) {
@@ -4868,15 +4898,16 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
         // Stop between chunks once another worker has failed, before computing or allocating more of this band.
         for (int from = fromColumnIndex, width; from < toColumnIndex && !failed.get(); from += width) {
             width = Math.min(lo.length, toColumnIndex - from);
-            accumulateExactRowBand(leftRow, rightRows, lo, hi, carry, scratch.rightSlice(from), firstNonZero, from, width);
 
-            for (int b = 0; b < width; b++) {
-                final long signExt = lo[b] >> 63;
+            if (carry == null) {
+                accumulateExactRow128(leftRow, rightRows, lo, hi, scratch.rightSlice(from), firstNonZero, from, width);
+            } else {
+                accumulateExactRowBand(leftRow, rightRows, lo, hi, carry, scratch.rightSlice(from), firstNonZero, from, width);
+            }
 
-                if (hi[b] != signExt || carry[b] != (int) signExt) {
-                    failed.set(true);
-                    throw new ArithmeticException("long overflow");
-                }
+            if (!fitInLong(lo, hi, carry, width)) {
+                failed.set(true);
+                throw new ArithmeticException("long overflow");
             }
 
             if (dstRow == null) {
@@ -4894,19 +4925,24 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Reusable 160-bit accumulators for one chunk of a wide or parallel {@link #matrixMultiplyExact(LongMatrix)}.
-     * {@link #accumulateExactRowBand} also uses a slice of a right-hand row for chunks starting after column zero.
+     * Reusable 128-bit or 160-bit accumulators for one chunk of a wide or parallel {@link #matrixMultiplyExact(LongMatrix)}.
+     * The kernels also use a slice of a right-hand row for chunks starting after column zero.
      */
     private static final class ExactChunkScratch {
         final long[] lo;
         final long[] hi;
+        /** The top words of 160-bit accumulators, or {@code null} for 128-bit ones. */
         final int[] carry;
         private long[] rightSlice;
 
         ExactChunkScratch(final int chunkWidth) {
+            this(chunkWidth, new int[chunkWidth]);
+        }
+
+        ExactChunkScratch(final int chunkWidth, final int[] carry) {
             lo = new long[chunkWidth];
             hi = new long[chunkWidth];
-            carry = new int[chunkWidth];
+            this.carry = carry;
         }
 
         // The first chunk of a whole row reads the right operand directly. Later
@@ -5158,6 +5194,64 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
                 lo[b] = newLo;
                 hi[b] = newHi;
                 carry[b] += prodSign + (int) (carry1 + carry2);
+            }
+        }
+    }
+
+    /**
+     * Accumulates the same dot products as {@link #accumulateExactRowBand} into 128-bit accumulators {@code (lo, hi)}.
+     * The caller has checked that they cannot wrap. Without the third word, the loop takes about half the time.
+     *
+     * @param leftRow the left-hand row
+     * @param rightRows the right-hand matrix rows
+     * @param lo low 64 bits of each accumulator, overwritten
+     * @param hi high 64 bits of each accumulator, overwritten
+     * @param rightSlice a buffer of at least {@code bandWidth} elements for one right-hand row's slice, unless
+     *        {@code fromColumnIndex} is {@code 0}
+     * @param firstNonZero the first nonzero index in the left row
+     * @param fromColumnIndex starting column index of the band
+     * @param bandWidth number of columns in the band
+     */
+    private static void accumulateExactRow128(final long[] leftRow, final long[][] rightRows, final long[] lo, final long[] hi, final long[] rightSlice,
+            final int firstNonZero, final int fromColumnIndex, final int bandWidth) {
+        final long firstFactor = leftRow[firstNonZero];
+        final long[] firstRightRow = rightRows[firstNonZero];
+
+        for (int b = 0; b < bandWidth; b++) {
+            final long bkj = firstRightRow[fromColumnIndex + b];
+            lo[b] = firstFactor * bkj;
+            hi[b] = Math.multiplyHigh(firstFactor, bkj);
+        }
+
+        for (int k = firstNonZero + 1; k < leftRow.length; k++) {
+            final long aik = leftRow[k];
+
+            if (aik == 0L) {
+                continue;
+            }
+
+            final long[] rightRow;
+
+            if (fromColumnIndex == 0) {
+                rightRow = rightRows[k];
+            } else {
+                System.arraycopy(rightRows[k], fromColumnIndex, rightSlice, 0, bandWidth);
+                rightRow = rightSlice;
+            }
+
+            for (int b = 0; b < bandWidth; b++) {
+                final long bkj = rightRow[b];
+
+                if (bkj == 0L) {
+                    continue;
+                }
+
+                final long prodLo = aik * bkj;
+                final long prevLo = lo[b];
+                final long newLo = prevLo + prodLo;
+
+                lo[b] = newLo;
+                hi[b] += Math.multiplyHigh(aik, bkj) + (((prevLo & prodLo) | ((prevLo | prodLo) & ~newLo)) >>> 63);
             }
         }
     }

@@ -105,6 +105,18 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     private static final int MATRIX_VECTOR_PACK_CHUNK = 2048;
 
     /**
+     * Number of right-hand cells (256 KB of {@code double}s) a matrix product reads for every row before moving to the next inner
+     * indexes. It reads eight right-hand rows if those have more cells.
+     */
+    private static final int MATRIX_MULTIPLY_BLOCK_CELLS = 1 << 15;
+
+    /**
+     * Result width from which a product combines four inner indexes per result row instead of sharing one inner index among
+     * four result rows. Both visit the inner indexes in ascending order, so the choice does not affect any result.
+     */
+    private static final int MATRIX_MULTIPLY_ROW_KERNEL_MIN_COLUMNS = 16;
+
+    /**
      * Constructs a matrix that shares the supplied row arrays.
      * The constructor copies the outer array. Replacing a row in {@code a} leaves the matrix
      * unchanged. Changes to a shared row are visible to both the caller and the matrix.
@@ -339,16 +351,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
                 throw new IllegalArgumentException("Row 0 cannot be null");
             }
 
-            final int columnCount = firstRow.length;
-
-            if (columnCount == 0 || !Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                final double[] row = new double[columnCount];
-                for (int j = 0; j < columnCount; j++) {
-                    row[j] = firstRow[j]; // NOSONAR
-                }
-
-                return wrapResult(new double[][] { row }, columnCount);
-            }
+            return fromRows(new int[][] { firstRow }, firstRow.length);
         }
 
         final int[][] rows = snapshotRectangularRows(a);
@@ -446,16 +449,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
                 throw new IllegalArgumentException("Row 0 cannot be null");
             }
 
-            final int columnCount = firstRow.length;
-
-            if (columnCount == 0 || !Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                final double[] row = new double[columnCount];
-                for (int j = 0; j < columnCount; j++) {
-                    row[j] = firstRow[j]; // NOSONAR
-                }
-
-                return wrapResult(new double[][] { row }, columnCount);
-            }
+            return fromRows(new long[][] { firstRow }, firstRow.length);
         }
 
         final long[][] rows = snapshotRectangularRows(a);
@@ -552,16 +546,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
                 throw new IllegalArgumentException("Row 0 cannot be null");
             }
 
-            final int columnCount = firstRow.length;
-
-            if (columnCount == 0 || !Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                final double[] row = new double[columnCount];
-                for (int j = 0; j < columnCount; j++) {
-                    row[j] = firstRow[j]; // NOSONAR
-                }
-
-                return wrapResult(new double[][] { row }, columnCount);
-            }
+            return fromRows(new float[][] { firstRow }, firstRow.length);
         }
 
         final float[][] rows = snapshotRectangularRows(a);
@@ -653,16 +638,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
                 throw new IllegalArgumentException("Row 0 cannot be null");
             }
 
-            final int columnCount = firstRow.length;
-
-            if (columnCount == 0 || !Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                final double[] row = new double[columnCount];
-                for (int j = 0; j < columnCount; j++) {
-                    row[j] = firstRow[j]; // NOSONAR
-                }
-
-                return wrapResult(new double[][] { row }, columnCount);
-            }
+            return fromRows(new byte[][] { firstRow }, firstRow.length);
         }
 
         final byte[][] rows = snapshotRectangularRows(a);
@@ -754,16 +730,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
                 throw new IllegalArgumentException("Row 0 cannot be null");
             }
 
-            final int columnCount = firstRow.length;
-
-            if (columnCount == 0 || !Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                final double[] row = new double[columnCount];
-                for (int j = 0; j < columnCount; j++) {
-                    row[j] = firstRow[j]; // NOSONAR
-                }
-
-                return wrapResult(new double[][] { row }, columnCount);
-            }
+            return fromRows(new short[][] { firstRow }, firstRow.length);
         }
 
         final short[][] rows = snapshotRectangularRows(a);
@@ -855,16 +822,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
                 throw new IllegalArgumentException("Row 0 cannot be null");
             }
 
-            final int columnCount = firstRow.length;
-
-            if (columnCount == 0 || !Matrices.shouldRunInParallelUnchecked(columnCount / PRIMITIVE_OP_CELLS_PER_WORK_UNIT)) {
-                final double[] row = new double[columnCount];
-                for (int j = 0; j < columnCount; j++) {
-                    row[j] = firstRow[j]; // NOSONAR
-                }
-
-                return wrapResult(new double[][] { row }, columnCount);
-            }
+            return fromRows(new char[][] { firstRow }, firstRow.length);
         }
 
         final char[][] rows = snapshotRectangularRows(a);
@@ -4103,14 +4061,37 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
             return;
         }
 
-        // Plain i-k-j loop over +0.0d-initialized result rows with 4-row unrolling while 4 active output rows fit
-        // in cache, accumulating aik * bkj in ascending k = 0..commonCount - 1 order. Do not skip aik == 0.0d:
-        // in IEEE-754, 0.0d * NaN and 0.0d * +/-Infinity evaluate to NaN rather than 0.0d, so skipping zero left
-        // terms would drop NaN propagation.
-        // Deliberately NOT column-tiled: tiling the j loop breaks the contiguous streaming read of
-        // right[k] and measured ~2x slower for results wider than the tile (e.g. 8x2048 * 2048x8192).
-        // The unroll covers rows of up to 4096 doubles (four 32 KB output rows): widening it from 2048 measured
-        // 2.1-2.7x faster on 32x512x2560, 64x1024x3000 and 256x256x4096 products (sequential, order-balanced runs).
+        // Accumulate aik * bkj into +0.0d-initialized result rows in ascending k order. Do not skip aik == 0.0d: in
+        // IEEE-754, 0.0d * NaN and 0.0d * +/-Infinity evaluate to NaN rather than 0.0d, so skipping zero left terms
+        // would drop NaN propagation.
+        // Deliberately NOT column-tiled: tiling the j loop breaks the contiguous streaming read of right[k].
+
+        // The row kernel takes the inner indexes that form whole groups of four, and the loops below take the rest.
+        // Narrow results leave it alone altogether: the JIT compiler may keep a loop scalar once it has mostly seen it
+        // run for a few cells, and later wide products would then take two to three times as long.
+        final int groupedCount = colCount < MATRIX_MULTIPLY_ROW_KERNEL_MIN_COLUMNS ? 0 : commonCount & -4;
+
+        if (groupedCount > 0) {
+            // Every row consumes one cache-sized block of right-hand rows before the next block is read, so a large
+            // right-hand matrix is not streamed from memory again for each row. A block holds whole groups of four.
+            final int innerBlock = Math.max(8, (MATRIX_MULTIPLY_BLOCK_CELLS / colCount) & -4);
+
+            for (int k0 = 0; k0 < groupedCount;) {
+                final int end = Matrices.nextChunkEnd(k0, groupedCount, innerBlock);
+
+                for (int i = fromRowIndex; i < toRowIndex; i++) {
+                    multiplyRow(left[i], right, result[i], k0, end, fromColumnIndex, toColumnIndex);
+                }
+
+                k0 = end;
+            }
+
+            if (groupedCount == commonCount) {
+                return;
+            }
+        }
+
+        // Share each right-hand cell among four result rows while those rows fit in cache (up to four 32 KB rows).
         int i = fromRowIndex;
 
         if (colCount <= 4096) {
@@ -4126,7 +4107,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
                 final double[] res2 = result[i + 2];
                 final double[] res3 = result[i + 3];
 
-                for (int k = 0; k < commonCount; k++) {
+                for (int k = groupedCount; k < commonCount; k++) {
                     final double a0 = row0[k];
                     final double a1 = row1[k];
                     final double a2 = row2[k];
@@ -4148,13 +4129,36 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
             final double[] row = left[i];
             final double[] resultRow = result[i];
 
-            for (int k = 0; k < commonCount; k++) {
+            for (int k = groupedCount; k < commonCount; k++) {
                 final double aik = row[k];
                 final double[] otherRow = right[k];
 
                 for (int j = fromColumnIndex; j < toColumnIndex; j++) {
                     resultRow[j] += aik * otherRow[j];
                 }
+            }
+        }
+    }
+
+    /**
+     * Adds the terms of inner indexes {@code [fromInnerIndex, toInnerIndex)}, a multiple of four, to one result row.
+     * Taking four at a time saves three of every four loads and stores of the result. The sum in the loop has no
+     * parentheses on purpose: it is evaluated from left to right, which adds the terms in ascending {@code k} order.
+     */
+    private static void multiplyRow(final double[] row, final double[][] right, final double[] resultRow, final int fromInnerIndex, final int toInnerIndex,
+            final int fromColumnIndex, final int toColumnIndex) {
+        for (int k = fromInnerIndex; k < toInnerIndex; k += 4) {
+            final double a0 = row[k];
+            final double a1 = row[k + 1];
+            final double a2 = row[k + 2];
+            final double a3 = row[k + 3];
+            final double[] otherRow0 = right[k];
+            final double[] otherRow1 = right[k + 1];
+            final double[] otherRow2 = right[k + 2];
+            final double[] otherRow3 = right[k + 3];
+
+            for (int j = fromColumnIndex; j < toColumnIndex; j++) {
+                resultRow[j] = resultRow[j] + a0 * otherRow0[j] + a1 * otherRow1[j] + a2 * otherRow2[j] + a3 * otherRow3[j];
             }
         }
     }

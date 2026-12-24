@@ -3207,9 +3207,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
 
         // A legacy matrix may have narrower storage than its static type. Reject an
         // incompatible fill before allocating an arbitrarily large result.
-        if (defaultValue != null && !elementType.isInstance(defaultValue)) {
-            throw new ArrayStoreException(defaultValue.getClass().getName());
-        }
+        ResultRows.checkElementType(elementType, defaultValue);
 
         final T[][] result = newTable(newRowCount);
         final int retainedRows = columnCount == 0 ? 0 : Math.min(rowCount, newRowCount - padTop);
@@ -5544,8 +5542,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Calls {@code action} with the cell value, including {@code null}
-     * for each cell in this matrix.
+     * Calls {@code action} with the value of each cell in this matrix, including {@code null}.
      *
      * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
      * enables parallel execution, the order is unspecified and {@code action} must be thread-safe.
@@ -5581,8 +5578,8 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Calls {@code action} with the cell value, including {@code null}
-     * for each cell in the specified rectangular region.
+     * Calls {@code action} with the value of each cell in the specified rectangular region,
+     * including {@code null}.
      *
      * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
      * enables parallel execution, the order is unspecified and {@code action} must be thread-safe.
@@ -5973,10 +5970,8 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * {@link java.util.Arrays#deepHashCode(Object[])} on the backing rows. A reference
      * back to an enclosing array within a cell contributes the zero-based nesting depth
      * of that array. Nested arrays are traversed without recursion, even for long cycles.
-     * Shared subarrays contribute at every position, even when their hashes are reused.
-     * A shared branch can reuse a hash only while its references to enclosing arrays
-     * resolve to the same ancestors. Cached hashes expire at the end of each cell, so
-     * a later call reflects changes to nested arrays.
+     * Shared subarrays contribute at every position. Each call reads the current contents
+     * of nested arrays.
      * A matrix with zero rows and a positive column count incorporates
      * its column count because the outer array cannot encode the width.
      *
@@ -6021,7 +6016,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             } else {
                 int rowHash = 1;
                 for (final Object value : row) {
-                    if (value instanceof Object[] array) {
+                    if (value instanceof Object[] array && canHoldArrayElement(array.getClass().getComponentType())) {
                         // Object and Serializable matrices often contain only scalars. Allocate
                         // the traversal state on the first reference array and reuse it for later cells.
                         if (root == null) {
@@ -6031,6 +6026,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                         }
                         rowHash = 31 * rowHash + arrayHashCode(array, root, path, cache);
                     } else {
+                        // This also covers arrays such as String[], which cannot nest and need no cycle tracking.
                         rowHash = 31 * rowHash + N.deepHashCode(value);
                     }
                 }
@@ -6511,9 +6507,6 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * uses an explicit stack so the call stack does not limit the nesting depth.
      * Sharing a subarray or storing independent copies gives the same result as long as
      * the copies preserve which enclosing arrays the cycles refer to.
-     * Comparisons that depend on enclosing arrays can be reused only while all the
-     * corresponding pairs of ancestors remain on the traversal path. The next cell and
-     * each subsequent call start with a fresh set of comparisons.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6576,6 +6569,13 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                         continue;
                     }
                     if (x instanceof Object[] xs && y instanceof Object[] ys) {
+                        // Arrays such as String[] cannot nest, so they need no cycle tracking.
+                        if (!canHoldArrayElement(xs.getClass().getComponentType()) || !canHoldArrayElement(ys.getClass().getComponentType())) {
+                            if (!java.util.Arrays.equals(xs, ys)) {
+                                return false;
+                            }
+                            continue;
+                        }
                         if (root == null) {
                             root = new ArrayFrame(null);
                             cache = new ArrayCache();

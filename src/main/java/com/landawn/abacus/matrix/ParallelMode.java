@@ -40,6 +40,11 @@ package com.landawn.abacus.matrix;
  * the caller's setting. To give every invocation the same policy for nested operations,
  * apply the desired mode inside the callback.</p>
  *
+ * <p>The calling thread waits for the workers of a parallel operation. If it is interrupted before or during that wait, the
+ * operation can throw {@link com.landawn.abacus.exception.UncheckedInterruptedException} once its running tasks
+ * have finished, with the interrupt status of the thread set. An in-place operation may then have changed only some
+ * cells. Sequential execution does not check the interrupt status.</p>
+ *
  * <p>On pooled or otherwise reused threads, prefer
  * {@link Matrices#runWithParallelMode(ParallelMode, com.landawn.abacus.util.Throwables.Runnable)} or
  * {@link Matrices#callWithParallelMode(ParallelMode, com.landawn.abacus.util.Throwables.Supplier)}
