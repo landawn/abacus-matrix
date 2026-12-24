@@ -119,12 +119,16 @@ class MatricesReviewPass32ATest extends MatrixTestSupport {
         final int processors = Runtime.getRuntime().availableProcessors();
         final int aim = Math.min(64, Math.max(16, processors));
 
-        for (final int cellCost : new int[] { 1, 3 }) {
-            final AtomicInteger blocks = new AtomicInteger();
-            Matrices.forEachCallbackBlock(0, 1, 0, 1600, Double.BYTES, cellCost, (r0, r1, c0, c1) -> blocks.incrementAndGet());
+        // At cost 3, rounding 1,600 * 3 / 24 units up to 67 cells allowed only 23 tasks. The second
+        // width leaves a remainder for every processor count, even where 1,600 divides evenly.
+        for (final int columns : new int[] { 1600, 33 * aim - 1 }) {
+            for (final int cellCost : new int[] { 1, 3 }) {
+                final AtomicInteger blocks = new AtomicInteger();
+                Matrices.forEachCallbackBlock(0, 1, 0, columns, Double.BYTES, cellCost, (r0, r1, c0, c1) -> blocks.incrementAndGet());
 
-            final String label = blocks.get() + " tasks for " + processors + " processors, cost " + cellCost;
-            assertTrue(blocks.get() >= aim && blocks.get() <= 2 * aim, label);
+                final String label = blocks.get() + " tasks for " + processors + " processors, " + columns + " columns, cost " + cellCost;
+                assertTrue(blocks.get() >= aim && blocks.get() <= 2 * aim, label);
+            }
         }
     }
 

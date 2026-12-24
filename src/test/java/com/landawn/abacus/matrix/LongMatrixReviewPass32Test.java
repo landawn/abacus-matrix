@@ -169,8 +169,7 @@ public class LongMatrixReviewPass32Test extends TestBase {
         final LongMatrix left = LongMatrix.wrap(new long[][] { { 1L << 40, 1L } });
 
         for (final ParallelMode mode : ParallelMode.values()) {
-            Matrices.runWithParallelMode(mode,
-                    () -> assertArrayEquals(expected, left.matrixMultiplyExact(LongMatrix.wrap(right)).rowView(0), mode.toString()));
+            Matrices.runWithParallelMode(mode, () -> assertArrayEquals(expected, left.matrixMultiplyExact(LongMatrix.wrap(right)).rowView(0), mode.toString()));
         }
     }
 

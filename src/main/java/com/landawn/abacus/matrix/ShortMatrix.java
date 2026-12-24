@@ -3646,8 +3646,12 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
         return sum;
     }
 
-    /** Copies a single right-hand column, which is far smaller than the one-cell rows it is read from. */
+    /** Returns a shared copy of the column, or {@code null} for direct reads when the copy would exceed the scratch budget. */
     private static short[] packColumn(final short[][] rows) {
+        if (rows.length > Matrices.MAX_EXACT_VECTOR_PACK_BYTES / Short.BYTES) {
+            return null;
+        }
+
         final short[] column = new short[rows.length];
         for (int k = 0; k < column.length; k++) {
             column[k] = rows[k][0];
@@ -3964,7 +3968,8 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * The operation may be performed in parallel for large matrices.</p>
      *
      * <p>For wide results, the checked accumulation uses bounded chunks of columns. Each chunk
-     * includes the full inner dimension, so only the completed dot products are checked for overflow.</p>
+     * includes the full inner dimension, so only the completed dot products are checked for overflow.
+     * A single right-hand column is read directly if it is too long for the bounded packing buffer.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4121,7 +4126,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
         return wrapResult(result, 1);
     }
 
-    /** Checks the first dot product, then packs the column once for all rows and workers. */
+    /** Checks the first dot product before allocating the result or an optional column shared by all workers. */
     private static ShortMatrix multiplyExactLongColumn(final boolean inParallel, final short[][] left, final short[][] right, final int rowCount)
             throws ArithmeticException {
         final short first = toShortExact(dotProduct(left[0], right));
@@ -4133,7 +4138,8 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
         Matrices.matrixMultiplyExactInBands(inParallel, rowCount, 1, Short.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol, toCol) -> {
             try {
                 for (int i = Math.max(1, fromRow); i < toRow && !failed.get(); i++) {
-                    result[i] = new short[] { toShortExact(longDotProduct(left[i], column)) };
+                    final long sum = column == null ? dotProduct(left[i], right) : longDotProduct(left[i], column);
+                    result[i] = new short[] { toShortExact(sum) };
                 }
             } catch (final Throwable t) {
                 failed.set(true);

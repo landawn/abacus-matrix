@@ -155,8 +155,8 @@ class IntMatrixReviewPass31Test extends MatrixTestSupport {
 
     @Test
     public void exactMatrixVectorProductPacksTheColumnInBoundedChunks() {
-        // Packing this entire column would require 4 MiB. Sequentially both groups have one
-        // row and need no buffer. In parallel the two rows can share a 256 KiB chunk.
+        // Packing this entire column would require 4 MiB. Both rows now share a direct pass
+        // over the column without allocating even one 256 KiB chunk.
         final int innerCount = 1 << 20;
         final int[][] left = new int[2][innerCount];
         final int[][] right = new int[innerCount][1];
@@ -176,8 +176,7 @@ class IntMatrixReviewPass31Test extends MatrixTestSupport {
             assertArrayEquals(new int[] { 50_000, 2 }, product[0].columnCopy(0), mode.toString());
 
             if (allocated != null) {
-                // Leave room for worker scheduling in parallel, but detect even one packed chunk for direct reads.
-                final long budget = mode == ParallelMode.FORCE_OFF ? (long) CHUNK * Integer.BYTES / 2 : (long) CHUNK * Integer.BYTES + (2 << 20);
+                final long budget = (long) CHUNK * Integer.BYTES / 2;
                 assertTrue(allocated[0] < budget, mode + ": allocated " + allocated[0] + " bytes, expected less than " + budget);
             }
         }

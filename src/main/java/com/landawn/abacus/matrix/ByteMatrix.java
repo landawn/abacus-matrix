@@ -3719,8 +3719,12 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
         return sum;
     }
 
-    /** Copies a single right-hand column, which is far smaller than the one-cell rows it is read from. */
+    /** Returns a shared copy of the column, or {@code null} for direct reads when the copy would exceed the scratch budget. */
     private static byte[] packColumn(final byte[][] rows) {
+        if (rows.length > Matrices.MAX_EXACT_VECTOR_PACK_BYTES / Byte.BYTES) {
+            return null;
+        }
+
         final byte[] column = new byte[rows.length];
         for (int k = 0; k < column.length; k++) {
             column[k] = rows[k][0];
@@ -4032,7 +4036,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * The operation may be performed in parallel for large matrices.</p>
      *
      * <p>For wide results, the checked accumulation uses bounded chunks of columns. Each chunk
-     * includes the full inner dimension, so only the completed dot products are checked for overflow.</p>
+     * includes the full inner dimension, so only the completed dot products are checked for overflow.
+     * A single right-hand column is read directly if it is too long for the bounded packing buffer.</p>
      *
      * <p>Degenerate shapes follow standard matrix-product dimensions: multiplying an {@code M x 0} matrix
      * by a {@code 0 x N} matrix produces an {@code M x N} zero matrix, multiplying a {@code 0 x K} matrix
@@ -4201,7 +4206,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
         return wrapResult(result, 1);
     }
 
-    /** Checks the first dot product, then packs the column once for all rows and workers. */
+    /** Checks the first dot product before allocating the result or an optional column shared by all workers. */
     private static ByteMatrix multiplyExactLongColumn(final boolean inParallel, final byte[][] left, final byte[][] right, final int rowCount)
             throws ArithmeticException {
         final byte first = toByteExact(dotProduct(left[0], right));
@@ -4213,7 +4218,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
         Matrices.matrixMultiplyExactInBands(inParallel, rowCount, 1, Byte.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol, toCol) -> {
             try {
                 for (int i = Math.max(1, fromRow); i < toRow && !failed.get(); i++) {
-                    result[i] = new byte[] { toByteExact(longDotProduct(left[i], column)) };
+                    final long sum = column == null ? dotProduct(left[i], right) : longDotProduct(left[i], column);
+                    result[i] = new byte[] { toByteExact(sum) };
                 }
             } catch (final Throwable t) {
                 failed.set(true);

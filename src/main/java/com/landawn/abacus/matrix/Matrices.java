@@ -450,6 +450,12 @@ public final class Matrices {
     static final int MATRIX_MULTIPLY_MIN_BAND_BYTES = 128;
 
     /**
+     * Limit a shared copy of a right-hand column in an exact byte, char, short or int product to 256 KiB.
+     * Copying a whole column can exhaust the heap even when the result has only a handful of cells.
+     */
+    static final int MAX_EXACT_VECTOR_PACK_BYTES = 1 << 18;
+
+    /**
      * Returns the length of the packed right column for a floating-point product block, or zero for direct reads.
      * Four rows share each load. A short column is cheap to read directly for a few groups, but packing it
      * once avoids chasing the same row pointers in every group of a tall block. Longer columns use bounded
@@ -1082,10 +1088,11 @@ public final class Matrices {
 
     /**
      * Returns the least work to give one task of a region that runs a caller's callback: {@link #MIN_PARALLEL_BLOCK_WORK}, or
-     * less for a region too small to make {@link #MIN_CALLBACK_TASK_COUNT} tasks of that size.
+     * less for a region too small to make {@link #MIN_CALLBACK_TASK_COUNT} tasks of that size. Divide the cells
+     * before weighting them so the minimum can be met by a whole number of cells in each task.
      */
     private static int minCallbackTaskWork(final long cells, final int cellCost) {
-        return (int) Math.max(1, Math.min(MIN_PARALLEL_BLOCK_WORK, saturatedMultiply(cells, cellCost) / MIN_CALLBACK_TASK_COUNT));
+        return (int) Math.max(1, Math.min(MIN_PARALLEL_BLOCK_WORK, saturatedMultiply(cells / MIN_CALLBACK_TASK_COUNT, cellCost)));
     }
 
     private static <E extends Exception> void forEachBlockInParallelUnchecked(final int fromRowIndex, final int toRowIndex, final int fromColumnIndex,

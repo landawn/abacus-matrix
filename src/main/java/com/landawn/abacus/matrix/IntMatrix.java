@@ -3965,7 +3965,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      * {@code int}s, which stays cache-resident across the left-hand rows): long enough to amortize the packing,
      * and bounded so the product needs no copy of the whole column.
      */
-    private static final int MATRIX_VECTOR_CHUNK = 1 << 16;
+    private static final int MATRIX_VECTOR_CHUNK = Matrices.MAX_EXACT_VECTOR_PACK_BYTES / Integer.BYTES;
 
     /**
      * The most rows that an exact matrix-vector product whose column takes more than one {@link #MATRIX_VECTOR_CHUNK}
@@ -4558,7 +4558,9 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      * <p>The operation may be performed in parallel for large matrices.</p>
      *
      * <p>For wide results, the checked accumulation uses bounded chunks of columns. Each chunk
-     * includes the full inner dimension, so only the completed dot products are checked for overflow.</p>
+     * includes the full inner dimension, so only the completed dot products are checked for overflow.
+     * For a two-row matrix times a column vector, both dot products share one pass over the column
+     * without copying it.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4595,6 +4597,11 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
 
         if (rowCount == 1 && resultColumnCount == 1) {
             return LongMatrix.wrapResult(new long[][] { { multiplyWidenedExactCell(a[0], other.a, columnCount) } }, 1);
+        }
+
+        if (rowCount == 2 && resultColumnCount == 1) {
+            final long[] pair = multiplyExactVectorPair(a, other.a);
+            return LongMatrix.wrapResult(new long[][] { { pair[0] }, { pair[1] } }, 1);
         }
 
         final int overflowBound = classifyProductOverflow(a, other.a, columnCount);
@@ -4653,8 +4660,51 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
     }
 
     /**
-     * Copies the right-hand column of an exact matrix-vector product into one array for {@link #multiplyExactPackedCell},
-     * unless it has more than {@link #MATRIX_VECTOR_CHUNK} entries.
+     * Computes both cells of a two-row exact matrix-vector product in one pass. Reading the column once avoids
+     * scanning both operands to classify overflow and then copying the column for only two rows.
+     * The low and high halves of each signed product are summed separately, as in {@link #multiplyExactPackedCell}.
+     * Even with {@link Integer#MAX_VALUE} terms the unsigned low halves sum to less than 2^63, and the signed
+     * high halves, including the carry from the low halves, also fit in a {@code long}.
+     *
+     * @return the two completed dot products in row order
+     * @throws ArithmeticException if either completed dot product exceeds the signed {@code long} range
+     */
+    private static long[] multiplyExactVectorPair(final int[][] left, final int[][] right) {
+        final int[] first = left[0];
+        final int[] second = left[1];
+        long low0 = 0;
+        long high0 = 0;
+        long low1 = 0;
+        long high1 = 0;
+
+        for (int k = 0; k < first.length; k++) {
+            final int x = first[k];
+            final int y = second[k];
+            if ((x | y) == 0) {
+                continue;
+            }
+
+            final long factor = right[k][0];
+            final long term0 = x * factor;
+            final long term1 = y * factor;
+            low0 += term0 & 0xFFFFFFFFL;
+            high0 += term0 >> 32;
+            low1 += term1 & 0xFFFFFFFFL;
+            high1 += term1 >> 32;
+        }
+
+        high0 += low0 >>> 32;
+        high1 += low1 >>> 32;
+        if ((int) high0 != high0 || (int) high1 != high1) {
+            throw new ArithmeticException("long overflow");
+        }
+
+        return new long[] { (high0 << 32) | (low0 & 0xFFFFFFFFL), (high1 << 32) | (low1 & 0xFFFFFFFFL) };
+    }
+
+    /**
+     * Copies the right-hand column for {@link #multiplyExactPackedCell} when at least three rows can share it.
+     * One- and two-row vector products have already read the column directly.
      *
      * @param rightRows the right-hand rows
      * @param innerCount the shared inner dimension
@@ -4678,14 +4728,15 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      *
      * @param leftRow the left-hand row
      * @param column the packed right-hand column, as long as {@code leftRow}
+     * @param firstNonZero the first nonzero index, so the loop skips the prefix already scanned by the caller
      * @param sums receives the finished sum in its first element, wrapped to {@code long}
      * @param carries receives zero in its first element if the sum fits in a {@code long}, otherwise a nonzero value
      */
-    private static void multiplyExactPackedCell(final int[] leftRow, final int[] column, final long[] sums, final int[] carries) {
+    private static void multiplyExactPackedCell(final int[] leftRow, final int[] column, final int firstNonZero, final long[] sums, final int[] carries) {
         long low = 0L;
         long high = 0L;
 
-        for (int k = 0; k < leftRow.length; k++) {
+        for (int k = firstNonZero; k < leftRow.length; k++) {
             final long term = (long) leftRow[k] * column[k];
             low += term & 0xFFFFFFFFL;
             high += term >> 32;
@@ -4759,7 +4810,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
             final int firstNonZero = firstNonZeroIndex(leftRow);
             if (firstNonZero < innerCount) {
                 if (packedColumn != null) {
-                    multiplyExactPackedCell(leftRow, packedColumn, resultRow, carries);
+                    multiplyExactPackedCell(leftRow, packedColumn, firstNonZero, resultRow, carries);
                 } else {
                     accumulateExactRow(leftRow, rightRows, resultRow, carries, firstNonZero, resultColumnCount);
                 }
@@ -4794,7 +4845,9 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      * <p>The operation may be performed in parallel for large matrices.</p>
      *
      * <p>For wide results, the checked accumulation uses bounded chunks of columns. Each chunk
-     * includes the full inner dimension, so only the completed dot products are checked for overflow.</p>
+     * includes the full inner dimension, so only the completed dot products are checked for overflow.
+     * For a two-row matrix times a column vector, both dot products share one pass over the column
+     * without copying it.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4838,6 +4891,12 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
             }
 
             return matrixMultiply(other);
+        }
+
+        if (rowCount == 2 && resultColumnCount == 1) {
+            // Check both long sums before narrowing either one: a later long overflow takes precedence.
+            final long[] pair = multiplyExactVectorPair(a, other.a);
+            return wrapResult(new int[][] { { Math.toIntExact(pair[0]) }, { Math.toIntExact(pair[1]) } }, 1);
         }
 
         final int overflowBound = classifyProductOverflow(a, other.a, columnCount);
@@ -5302,7 +5361,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
             }
 
             if (packedColumn != null) {
-                multiplyExactPackedCell(leftRow, packedColumn, sums, carries);
+                multiplyExactPackedCell(leftRow, packedColumn, firstNonZero, sums, carries);
             } else {
                 accumulateExactRow(leftRow, rightRows, sums, carries, firstNonZero, resultColumnCount);
             }
@@ -5400,7 +5459,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
         for (int from = fromColumnIndex, width; from < toColumnIndex && !failed.get(); from += width) {
             width = Math.min(sums.length, toColumnIndex - from);
             if (packedColumn != null) {
-                multiplyExactPackedCell(leftRow, packedColumn, sums, carries);
+                multiplyExactPackedCell(leftRow, packedColumn, firstNonZero, sums, carries);
             } else {
                 accumulateExactRowBand(leftRow, rightRows, sums, carries, scratch.rightSlice(from), firstNonZero, from, width);
             }
@@ -5537,7 +5596,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
         for (int from = fromColumnIndex, width; from < toColumnIndex && !longOverflow.get(); from += width) {
             width = Math.min(sums.length, toColumnIndex - from);
             if (packedColumn != null) {
-                multiplyExactPackedCell(leftRow, packedColumn, sums, carries);
+                multiplyExactPackedCell(leftRow, packedColumn, firstNonZero, sums, carries);
             } else {
                 accumulateExactRowBand(leftRow, rightRows, sums, carries, scratch.rightSlice(from), firstNonZero, from, width);
             }

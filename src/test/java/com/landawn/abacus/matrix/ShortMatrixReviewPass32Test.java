@@ -108,8 +108,8 @@ class ShortMatrixReviewPass32Test extends MatrixTestSupport {
         }
 
         for (final ParallelMode mode : ParallelMode.values()) {
-            final ArithmeticException e = assertThrows(ArithmeticException.class,
-                    () -> multiplyExact(mode, ShortMatrix.wrap(left), ShortMatrix.wrap(right)), mode.toString());
+            final ArithmeticException e = assertThrows(ArithmeticException.class, () -> multiplyExact(mode, ShortMatrix.wrap(left), ShortMatrix.wrap(right)),
+                    mode.toString());
 
             // A parallel stream may rethrow a copy that carries the original as its cause.
             final Throwable original = e.getCause() instanceof ArithmeticException ? e.getCause() : e;
