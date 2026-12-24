@@ -67,11 +67,11 @@ import com.landawn.abacus.util.stream.Stream;
  * a {@link LongMatrix}. The {@code map} and {@code zipWith} operators return {@code char}
  * values, so the operator must narrow any {@code int} calculation itself.</p>
  *
- * <p>{@code rowMajorStream().sum()} returns an {@code int} and throws {@link ArithmeticException}
- * on overflow. This can occur with more than 32,768 cells. Use
- * {@code rowMajorStream().summaryStatistics().getSum()} for a {@code long} total with
- * overflow checking. Use
- * {@link #rowStreams()} and {@link #columnStreams()} for per-row and per-column reductions.</p>
+ * <p>{@code rowMajorStream().sum()} throws {@link ArithmeticException} if the final total
+ * falls outside the {@code int} range. This can occur with more than 32,768 cells.
+ * For a {@code long} total, use {@code rowMajorStream().summaryStatistics().getSum()},
+ * which checks the running total for {@code long} overflow. Use {@link #rowStreams()} and
+ * {@link #columnStreams()} for per-row and per-column reductions.</p>
  *
  * <h2>Conversions</h2>
  *
@@ -221,6 +221,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     /**
      * Returns the shared {@code 0 x 0} matrix.
      * A matrix with only one zero dimension is also empty and retains its other dimension.
+     *
+     * <p>Java arrays with no rows carry no column count. Wrapping or copying
+     * {@code new char[0][n]} yields this singleton. To create a {@code 0 x n} matrix,
+     * use {@code CharMatrix.empty().resize(0, n)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1428,7 +1432,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     }
 
     /**
-     * Copies {@code antiDiagonal} onto the anti-diagonal from top to bottom.
+     * Sets the anti-diagonal using values supplied in top-to-bottom order.
      * Entry {@code i} supplies the value at {@code (i, columnCount - 1 - i)}.
      * If the input is a {@link #rowView(int)} of this matrix, the operation uses the
      * original values of that row.
@@ -1850,7 +1854,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * Returns a {@link Matrix} obtained by applying {@code mapper} to each cell value.
      * The result has the same shape as this matrix and independent rows.
      * The result retains the normalized {@code targetElementType} even when empty.
-     * A {@code null} result is stored as a {@code null} cell.
+     * Each cell stores the reference returned by the mapper, including {@code null}.
+     * If the mapper returns the same mutable object for two cells, both cells share it.
      *
      * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
      * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
@@ -2659,13 +2664,22 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             return newBlankResult(columnCount, rowCount);
         }
 
-        final char[][] result = newRows(columnCount, rowCount);
-
-        final boolean reverseRows = order == TransposeOrder.CLOCKWISE;
         final boolean reverseColumns = order == TransposeOrder.COUNTERCLOCKWISE;
+        if (rowCount == 1) {
+            // Initialize each one-cell row while allocating it, avoiding a second pass over the output.
+            final char[] row = a[0];
+            final char[][] vector = new char[columnCount][];
+            for (int i = 0; i < columnCount; i++) {
+                vector[i] = new char[] { row[reverseColumns ? columnCount - 1 - i : i] };
+            }
+            return wrapResult(vector, 1);
+        }
+
+        final char[][] result = newRows(columnCount, rowCount);
+        final boolean reverseRows = order == TransposeOrder.CLOCKWISE;
         final boolean tiled = shouldTileTranspose(rowCount, columnCount);
         if (!tiled && rowCount <= columnCount) {
-            // Read each source row once and keep the long axis inside the loop for wide vectors.
+            // Read each source row once and keep the longer axis inside the loop.
             for (int j = 0; j < rowCount; j++) {
                 final char[] srcRow = a[reverseRows ? rowCount - 1 - j : j];
 
@@ -3208,14 +3222,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * Adds corresponding cells of this matrix and {@code other}.
      * The matrices must have the same shape. Both inputs remain unchanged.
      *
-     * <p><b>&#9888;&#65039; Numeric semantics:</b> this operates on the underlying UTF-16 code-unit values of each
-     * {@code char}, not on text (e.g. {@code (char) ('a' + 1)} yields {@code 'b'}). If you want explicit integer
-     * arithmetic, convert with {@link #toIntMatrix()} first.</p>
-     *
-     * <p><b>Overflow:</b> each result element is computed as {@code (char) (this[i][j] + other[i][j])},
-     * so values wrap modulo {@code 65536} on overflow. To preserve the exact wider sum instead, use
-     * {@link #addWidened(CharMatrix)}; to fail on overflow rather than silently wrapping, use
-     * {@link #addExact(CharMatrix)}.</p>
+     * <p>The operands are unsigned UTF-16 code units. The sum wraps modulo 65536, so
+     * adding one to {@link Character#MAX_VALUE} produces {@code '\0'}.
+     * Use {@link #addWidened(CharMatrix)} for the full {@code int} sum or
+     * {@link #addExact(CharMatrix)} to reject overflow.</p>
      *
      * <p>The operation may be performed in parallel for large matrices.</p>
      *
@@ -3309,15 +3319,10 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * Subtracts each cell of {@code other} from the corresponding cell of this matrix.
      * The matrices must have the same shape. Both inputs remain unchanged.
      *
-     * <p><b>&#9888;&#65039; Numeric semantics:</b> this operates on the underlying UTF-16 code-unit values of each
-     * {@code char}, not on text (e.g. {@code (char) ('d' - 1)} yields {@code 'c'}). If you want explicit integer
-     * arithmetic, convert with {@link #toIntMatrix()} first.</p>
-     *
-     * <p><b>Overflow:</b> each result element is computed as {@code (char) (this[i][j] - other[i][j])},
-     * so values wrap modulo {@code 65536} on underflow (a negative {@code int} difference becomes a
-     * large {@code char}). To preserve the exact signed difference instead, use
-     * {@link #subtractWidened(CharMatrix)}; to fail on underflow rather than silently wrapping, use
-     * {@link #subtractExact(CharMatrix)}.</p>
+     * <p>The operands are unsigned UTF-16 code units. The difference wraps modulo 65536,
+     * so subtracting one from {@code '\0'} produces {@link Character#MAX_VALUE}.
+     * Use {@link #subtractWidened(CharMatrix)} for the signed {@code int} difference or
+     * {@link #subtractExact(CharMatrix)} to reject negative results.</p>
      *
      * <p>The operation may be performed in parallel for large matrices.</p>
      *
@@ -3517,14 +3522,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             // Workers recheck the first cell so every block can use the same loop.
             final AtomicBoolean failed = new AtomicBoolean();
             final BooleanSupplier cancelled = failed::get;
-            Matrices.matrixMultiplyExactInParallel(rowCount, cols, Character.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol, toCol) -> {
-                try {
-                    addOrSubtractExactBlock(left, right, subtract, result, cols, fromRow, toRow, fromCol, toCol, failed, cancelled);
-                } catch (final Throwable t) {
-                    failed.set(true);
-                    throw t;
-                }
-            });
+            Matrices.matrixMultiplyExactInParallel(rowCount, cols, Character.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol,
+                    toCol) -> addOrSubtractExactBlock(left, right, subtract, result, cols, fromRow, toRow, fromCol, toCol, failed, cancelled));
+
             return wrapResult(result, cols);
         }
 
@@ -3579,18 +3579,13 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * Result cell {@code (i, j)} is the dot product of row {@code i} of this matrix and
      * column {@code j} of {@code other}. Both inputs remain unchanged.
      *
-     * <p><b>&#9888;&#65039; Numeric semantics:</b> this operates on the underlying UTF-16 code-unit values of each
-     * {@code char}, not on text. If you want explicit integer arithmetic, use
-     * {@link #matrixMultiplyWidened(CharMatrix)}, or convert both matrices with {@link #toLongMatrix()} first.
-     * {@link #toIntMatrix()} is not enough, because the product of two code units can exceed the range of {@code int}.</p>
+     * <p>Each cell holds the low 16 bits of the dot product of unsigned UTF-16 code units.
+     * Even a single term can exceed {@link Integer#MAX_VALUE}. For example,
+     * {@code 46_341L * 46_341} equals {@code 2_147_488_281L}.
+     * Use {@link #matrixMultiplyWidened(CharMatrix)} for the exact {@code long} result or
+     * {@link #matrixMultiplyExact(CharMatrix)} to reject a result above 65535.</p>
      *
      * <p>For element-wise multiplication, use {@link #zipWith(CharMatrix, Throwables.CharBinaryOperator)}.</p>
-     *
-     * <p>Each result cell holds the low 16 bits of its dot product (the result modulo
-     * 65536). This also holds when an individual product such as {@code 46341 * 46341}
-     * exceeds the range of {@code int}. A dot product of two {@code char} vectors always
-     * fits in a {@code long}. Use {@link #matrixMultiplyWidened(CharMatrix)} to retain that
-     * exact value or {@link #matrixMultiplyExact(CharMatrix)} to reject a result above 65535.</p>
      *
      * <p>With {@link ParallelMode#AUTO}, outer products (one column on the left) estimate work
      * from nonzero left factors because zero factors skip an entire output row.</p>
@@ -3760,6 +3755,22 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         }
 
         if (toCol - fromCol == 1 && toRow - fromRow > 1) {
+            if (toRow - fromRow == 2) {
+                // Both rows can share each right-hand load without packing the column.
+                final char[] first = left[fromRow];
+                final char[] second = left[fromRow + 1];
+                int sum0 = 0;
+                int sum1 = 0;
+                for (int k = 0; k < innerCount; k++) {
+                    final int factor = right[k][fromCol];
+                    sum0 += first[k] * factor;
+                    sum1 += second[k] * factor;
+                }
+                result[fromRow][fromCol] = (char) sum0;
+                result[fromRow + 1][fromCol] = (char) sum1;
+                return;
+            }
+
             // Pack the single right-hand column in bounded L1-sized chunks so each left row dot product
             // scans two contiguous arrays instead of chasing right[k] pointers per row.
             final int packSize = Math.min(innerCount, MATRIX_VECTOR_PACK_CHUNK);
@@ -3849,8 +3860,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
 
     /**
      * Multiplies this matrix by {@code other} and returns exact unsigned UTF-16 dot products in a {@link LongMatrix}.
-     * Because each product is at most {@code 65535 * 65535 < 2^32} and the inner dimension is at most
-     * {@link Integer#MAX_VALUE}, no dot product can ever overflow signed 64-bit {@code long}.
+     * Each term is at most {@code 65_535L * 65_535}, less than 2<sup>32</sup>. There are
+     * fewer than 2<sup>31</sup> terms, so the sum fits in a signed {@code long}.
      *
      * <p>With {@link ParallelMode#AUTO}, outer products (one column on the left) estimate work
      * from nonzero left factors because zero factors skip an entire output row.</p>
@@ -3927,6 +3938,22 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         }
 
         if (toCol - fromCol == 1 && toRow - fromRow > 1) {
+            if (toRow - fromRow == 2) {
+                // Both rows can share each right-hand load without packing the column.
+                final char[] first = left[fromRow];
+                final char[] second = left[fromRow + 1];
+                long sum0 = 0;
+                long sum1 = 0;
+                for (int k = 0; k < innerCount; k++) {
+                    final long factor = right[k][fromCol];
+                    sum0 += first[k] * factor;
+                    sum1 += second[k] * factor;
+                }
+                result[fromRow][fromCol] = sum0;
+                result[fromRow + 1][fromCol] = sum1;
+                return;
+            }
+
             final int packSize = Math.min(innerCount, MATRIX_VECTOR_PACK_CHUNK);
             final char[] rhs = new char[packSize];
 
@@ -4314,7 +4341,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * @param toRowIndex the last row, exclusive
      * @param fromColumnIndex the first column, inclusive
      * @param toColumnIndex the last column, exclusive
-     * @param failed shared cancellation flag set when any worker fails
+     * @param failed shared cancellation flag set before this block propagates a failure
      * @throws ArithmeticException if a sum or difference does not fit in a {@code char}
      */
     static void addOrSubtractExactBlock(final char[][] left, final char[][] right, final boolean subtract, final char[][] result, final int columnCount,
@@ -4338,11 +4365,23 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * @param toRowIndex the last row, exclusive
      * @param fromColumnIndex the first column, inclusive
      * @param toColumnIndex the last column, exclusive
-     * @param failed shared cancellation flag passed to {@link ResultRows}
+     * @param failed shared cancellation flag set before this block propagates a failure
      * @param cancelled supplier polled before each row and between chunks to stop early on cancellation
      * @throws ArithmeticException if a sum or difference does not fit in a {@code char}
      */
     static void addOrSubtractExactBlock(final char[][] left, final char[][] right, final boolean subtract, final char[][] result, final int columnCount,
+            final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex, final AtomicBoolean failed,
+            final BooleanSupplier cancelled) throws ArithmeticException {
+        // Signal here so all callers stop sibling blocks, including direct calls outside the scheduler.
+        try {
+            computeExactBlock(left, right, subtract, result, columnCount, fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex, failed, cancelled);
+        } catch (final Throwable t) {
+            failed.set(true);
+            throw t;
+        }
+    }
+
+    private static void computeExactBlock(final char[][] left, final char[][] right, final boolean subtract, final char[][] result, final int columnCount,
             final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex, final AtomicBoolean failed,
             final BooleanSupplier cancelled) throws ArithmeticException {
         // The first cell is read before the column loop. An empty band can start at columnCount.

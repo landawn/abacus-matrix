@@ -27,7 +27,9 @@ import com.landawn.abacus.util.stream.Stream;
  * {@link #count()} and {@link #advance(long)} run in constant time without invoking the
  * factory. Downstream stream operations may still call {@link #next()} for skipped values.
  * The factory must not capture the matrix or its rows, so clearing the source on exhaustion
- * releases the iterator's only reference to the data.
+ * releases the iterator's only reference to the data. A successful bulk read consumes the
+ * remaining range. If creating or storing an element fails, the preceding elements are
+ * consumed and the failing index remains available for retry.
  *
  * @param <R> the source or dimensions used to create each value, omitted for index-only factories
  * @param <S> the value type
@@ -35,7 +37,7 @@ import com.landawn.abacus.util.stream.Stream;
 abstract class IndexedStreamIterator<R, S> extends ObjIteratorEx<S> {
     /**
      * Creates a value on demand, using only the supplied source and immutable metadata.
-     * A failed array store or factory call leaves the current index available for another attempt.
+     * The same index can be requested again after a failed bulk read.
      */
     @FunctionalInterface
     interface Factory<R, S> {
@@ -52,7 +54,7 @@ abstract class IndexedStreamIterator<R, S> extends ObjIteratorEx<S> {
         end = to;
     }
 
-    /** Returns a lazy stream over the already validated index range {@code [from, to)}. */
+    /** Returns a lazy stream over the validated range {@code [from, to)}, passing absolute indexes to the factory. */
     static <R, S> Stream<S> stream(final R source, final int from, final int to, final Factory<R, S> factory) {
         return from == to ? Stream.empty() : Stream.of(new IndexedStreamIterator<R, S>(source, from, to) {
             @Override

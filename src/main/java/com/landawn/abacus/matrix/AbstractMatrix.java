@@ -78,6 +78,12 @@ import com.landawn.abacus.util.stream.Stream;
  * provide one stream per row or column. Operations that consult {@link ParallelMode} run
  * sequentially by default. Callbacks used in parallel must be thread-safe.</p>
  *
+ * <p>Element streams read live storage. A flat stream follows coordinates, so a vertical
+ * flip can change which row it reads next. An inner stream already obtained from
+ * {@link #rowStreams()} follows its selected row array across the flip. For a stable
+ * snapshot, stream a {@link #copy()} or use {@link #rowCopy(int)} for a single row.
+ * Coordinate streams such as {@link #rowMajorPoints()} need only the dimensions.</p>
+ *
  * <h2>Combining and converting matrices</h2>
  *
  * <p>Each concrete type provides {@code zipWith} for combining corresponding cells of two
@@ -1412,7 +1418,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * For object matrices, this returns the normalized backing row component type (primitive scalar tokens
      * passed to typed factories are normalized to their wrapper classes); it may be a supertype of individual stored values.
      *
-     * <p>This method is useful for reflection-based operations and type checking at runtime.</p>
+     * <p>For a {@link Matrix}, this is the component type of a {@link #rowCopy(int)}.
+     * A {@link #rowView(int)} can have a narrower component type if the matrix was
+     * constructed without an explicit element type.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1439,9 +1447,12 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * Returns a new outer array containing this matrix's live rows in their current order.
      * Reordering or replacing entries in the returned array leaves the matrix unchanged.
      * Writing to a shared row changes the corresponding cell in both the array and the matrix.
+     * A later {@link #flipVerticallyInPlace()} changes the matrix's row order while the
+     * returned array keeps the order it had at the time of this call.
      *
-     * <p>Use {@link #copy()} for independent row storage or {@link #flatten()} for a list of values
-     * in row-major order.</p>
+     * <p>For a zero-row matrix, retain {@link #columnCount()} separately. The returned
+     * array alone cannot distinguish {@code 0 x 0} from {@code 0 x N}. Use {@link #copy()}
+     * for independent row storage that preserves both dimensions.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2613,9 +2624,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * specified position (the four cardinal directions). Only includes points that are within
      * matrix bounds; positions at the edges will have fewer than 4 adjacent points.
      *
-     * <p>This method is useful for grid traversal algorithms, pathfinding, and neighbor analysis
-     * where only orthogonal (non-diagonal) adjacency is considered. Points are returned in the
-     * order: up, right, down, left.</p>
+     * <p>Points appear clockwise starting above the cell, then to the right, below and to the
+     * left. Out-of-bounds neighbors are skipped. A {@code 1 x 1} matrix has no neighbors.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2638,6 +2648,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @return a stream of adjacent points in the four cardinal directions (0 to 4 points depending on position)
      * @throws IndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
      *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #adjacent8Points(int, int)
      */
     public Stream<Point> adjacent4Points(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowColumnIndex(rowIndex, columnIndex);
@@ -2666,14 +2677,11 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
-     * Returns a stream of all 8 points adjacent to the specified position, including the points
-     * directly above, below, to the left of, to the right of, and diagonally adjacent to the
-     * specified position. Only includes points that are within matrix bounds.
+     * Returns the horizontal, vertical and diagonal neighbors of the specified cell.
      *
-     * <p>This method is useful for algorithms requiring full 8-way adjacency, such as
-     * certain pathfinding algorithms, cellular automaton simulations (like Conway's Game of Life),
-     * or flood fill operations. Points are returned clockwise starting from the top-left:
-     * leftUp, up, rightUp, right, rightDown, down, leftDown, left.</p>
+     * <p>Points appear clockwise starting at the upper left. Out-of-bounds neighbors
+     * are skipped. For a single row or column this gives the same points in the same
+     * order as {@link #adjacent4Points(int, int)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2694,6 +2702,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @return a stream of adjacent points in all 8 directions (0 to 8 points depending on position)
      * @throws IndexOutOfBoundsException if {@code rowIndex} is outside {@code [0, rowCount)}
      *         or {@code columnIndex} is outside {@code [0, columnCount)}
+     * @see #adjacent4Points(int, int)
      */
     public Stream<Point> adjacent8Points(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
         checkRowColumnIndex(rowIndex, columnIndex);
@@ -2753,14 +2762,14 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * IntMatrix matrix = IntMatrix.wrap(new int[][] {{1, 2, 3}, {4, 5, 6}, {7, 8, 9}});
-     * matrix.mainDiagonalPoints().toList();                   // returns [(0,0), (1,1), (2,2)]
+     * matrix.mainDiagonalPoints().toList();                   // coordinates (0,0), (1,1), (2,2)
      * matrix.mainDiagonalPoints().count();                    // returns 3
      *
      * IntMatrix single = IntMatrix.wrap(new int[][] {{42}});
      * single.mainDiagonalPoints().count();                    // returns 1: [(0,0)]
      *
      * IntMatrix rectangular = IntMatrix.wrap(new int[][] {{1, 2, 3}, {4, 5, 6}});
-     * rectangular.mainDiagonalPoints().toList();             // returns [(0,0), (1,1)]
+     * rectangular.mainDiagonalPoints().toList();              // coordinates (0,0), (1,1)
      * }</pre>
      *
      * @return a stream of {@code min(rowCount, columnCount)} points, empty if either dimension is zero
@@ -2780,14 +2789,14 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * IntMatrix matrix = IntMatrix.wrap(new int[][] {{1, 2, 3}, {4, 5, 6}, {7, 8, 9}});
-     * matrix.antiDiagonalPoints().toList();                   // returns [(0,2), (1,1), (2,0)]
+     * matrix.antiDiagonalPoints().toList();                   // coordinates (0,2), (1,1), (2,0)
      * matrix.antiDiagonalPoints().count();                    // returns 3
      *
      * IntMatrix single = IntMatrix.wrap(new int[][] {{42}});
      * single.antiDiagonalPoints().count();                    // returns 1: [(0,0)]
      *
      * IntMatrix rectangular = IntMatrix.wrap(new int[][] {{1, 2, 3}, {4, 5, 6}});
-     * rectangular.antiDiagonalPoints().toList();             // returns [(0,2), (1,1)]
+     * rectangular.antiDiagonalPoints().toList();              // coordinates (0,2), (1,1)
      * }</pre>
      *
      * @return a stream of {@code min(rowCount, columnCount)} points, empty if either dimension is zero
@@ -2891,7 +2900,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     public abstract A antiDiagonalCopy();
 
     /**
-     * Copies {@code antiDiagonal} onto the anti-diagonal from top to bottom.
+     * Sets the anti-diagonal using values supplied in top-to-bottom order.
      * Entry {@code i} supplies the value at {@code (i, columnCount - 1 - i)}.
      * If the input is a {@link #rowView(int)} of this matrix, the operation uses the
      * original values of that row.
@@ -2931,7 +2940,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * IntMatrix matrix = IntMatrix.wrap(new int[][] {{1, 2}, {3, 4}});
-     * matrix.rowMajorPoints().toList();                     // returns [(0,0), (0,1), (1,0), (1,1)]
+     * matrix.rowMajorPoints().toList();                     // coordinates (0,0), (0,1), (1,0), (1,1)
      * matrix.rowMajorPoints().count();                      // returns 4
      *
      * IntMatrix single = IntMatrix.wrap(new int[][] {{1, 2, 3}});
@@ -2952,6 +2961,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     /**
      * Returns a stream of positions from the rows in {@code [fromRowIndex, toRowIndex)} in row-major order.
      * The stream visits rows from top to bottom and reads each row from left to right.
+     * Each point retains its row index in the original matrix.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3006,7 +3016,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * IntMatrix matrix = IntMatrix.wrap(new int[][] {{1, 2}, {3, 4}});
-     * matrix.columnMajorPoints().toList();                       // returns [(0,0), (1,0), (0,1), (1,1)]
+     * matrix.columnMajorPoints().toList();                       // coordinates (0,0), (1,0), (0,1), (1,1)
      * matrix.columnMajorPoints().count();                        // returns 4
      *
      * IntMatrix wide = IntMatrix.wrap(new int[][] {{1, 2, 3}, {4, 5, 6}});
@@ -3027,6 +3037,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     /**
      * Returns a stream of positions from the columns in {@code [fromColumnIndex, toColumnIndex)} in column-major order.
      * The stream visits columns from left to right and reads each column from top to bottom.
+     * Each point retains its column index in the original matrix.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3716,21 +3727,24 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     /**
      * Appends this matrix's formatted, multi-line rendering to the given {@code output}.
      *
-     * <p>This is the non-printing counterpart of {@link #println()}: the same row-per-line rendering
-     * (for example {@code "[1, 2]\n[3, 4]"}) is written to {@code output} instead of standard output,
-     * with no trailing line separator added. To capture the rendering as a {@code String}, pass a
-     * {@link StringBuilder}.</p>
+     * <p>Rows are separated by a single line feed ({@code '\n'}) on every platform.
+     * No separator follows the last row. Pass a {@link StringBuilder} to collect the
+     * text in memory. This method leaves the destination open.</p>
      *
      * <p>A zero-row matrix ({@code 0 x 0} or {@code 0 x N}) appends {@code "[]"}, while an {@code N x 0}
      * matrix appends {@code N} empty bracketed rows ({@code "[]"}) separated by {@code "\n"}. Primitive
      * elements use their standard string representation except {@link CharMatrix}, which quotes and
-     * Java-escapes each code unit (for example {@code ['a', '\n']}). Object matrices use
-     * {@link N#toString(Object)} for ordinary cells. Reference arrays are rendered by content
-     * without recursion, using {@code [...]} for each reference to an enclosing array.</p>
+     * Java-escapes each code unit (for example {@code ['a', '\n']}).</p>
+     *
+     * <p>In a reference matrix, arrays are rendered by content. A collection stored directly
+     * in a cell expands in iteration order, including nested collections and arrays.
+     * A reference to an enclosing container appears as {@code [...]}. Repeated siblings
+     * are rendered in full. Character sequences are treated as text even when they also
+     * implement {@link java.util.Collection}.</p>
      *
      * <p>An object matrix is appended cell by cell. If a cell fails to render, the preceding
      * cells and the opening bracket or separator for the failing cell have already been written.
-     * Even nested array cells are formatted completely before their text is appended.</p>
+     * Nested arrays and collections are formatted completely before their text is appended.</p>
      *
      * <p>A primitive matrix's rendering reaches an {@code output} other than
      * a {@link StringBuilder} a few thousand characters at a time, so an {@code output} that fails part way may have
@@ -4014,19 +4028,31 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
         sb.append(']');
     }
 
+    // JDK 25 reserves 24 characters for a double and 15 for a float before formatting.
+    // Near the end, append the actual text to avoid doubling an exactly sized buffer.
+    static void appendDouble(final StringBuilder sb, final double value) {
+        if (sb.capacity() - sb.length() < 24) {
+            sb.append(Double.toString(value));
+        } else {
+            sb.append(value);
+        }
+    }
+
+    static void appendFloat(final StringBuilder sb, final float value) {
+        if (sb.capacity() - sb.length() < 15) {
+            sb.append(Float.toString(value));
+        } else {
+            sb.append(value);
+        }
+    }
+
     private static void appendRow(final StringBuilder sb, final double[] values, final Appendable sink) {
         sb.append('[');
         for (int j = 0; j < values.length; j++) {
             if (j > 0) {
                 sb.append(", ");
             }
-            // JDK 25 reserves 24 characters for a double and 15 for a float before formatting.
-            // Near the end, append the actual text to avoid doubling an exactly sized buffer.
-            if (sb.capacity() - sb.length() < 24) {
-                sb.append(Double.toString(values[j]));
-            } else {
-                sb.append(values[j]);
-            }
+            appendDouble(sb, values[j]);
             flushIfFull(sb, sink);
         }
         sb.append(']');
@@ -4038,11 +4064,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             if (j > 0) {
                 sb.append(", ");
             }
-            if (sb.capacity() - sb.length() < 15) {
-                sb.append(Float.toString(values[j]));
-            } else {
-                sb.append(values[j]);
-            }
+            appendFloat(sb, values[j]);
             flushIfFull(sb, sink);
         }
         sb.append(']');
@@ -4130,10 +4152,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      *   <li>{@link CharMatrix} is the exception: each code unit is quoted and Java-escaped, so a row
      *       renders as {@code ['a', 'b']}, and a newline renders as a quoted two-character escape
      *       ({@code \n} between single quotes)</li>
-     *   <li>Object matrices use {@link N#toString(Object)} for ordinary values. A {@code null} cell
-     *       renders as {@code "null"}. Primitive arrays use the corresponding {@link java.util.Arrays}
-     *       formatting, including unquoted characters in a {@code char[]}. Reference arrays are traversed without
-     *       recursion, with {@code [...]} marking each reference to an enclosing array within the cell</li>
+     *   <li>Object matrices render {@code null} as {@code "null"}. Primitive arrays use the corresponding
+     *       {@link java.util.Arrays} formatting, including unquoted characters in a {@code char[]}.
+     *       Reference arrays and collection cells use the same cycle handling as {@link #appendTo(Appendable)}.</li>
      * </ul>
      *
      * <p>Output is written to {@code System.out} followed by the platform line separator.
@@ -4244,7 +4265,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * An identity-keyed index of positions in a fixed outer array of rows, used by the duplicate-row
      * scan and by {@code copyFrom} to permute rows in place or save the values an overlapping copy still needs.
      *
-     * <p>It stores {@code position + 1} in an open-addressing {@code int[]} table (0 marks an empty slot)
+     * <p>It stores {@code position + 1} in an open-addressing table (0 marks an empty slot).
+     * Positions in arrays of up to 65,535 rows fit in a {@code char[]}, halving the table payload.
+     * Larger inputs use an {@code int[]}. Both layouts store positions directly
      * instead of an {@code IdentityHashMap<A, Integer>}, which boxes an {@code Integer} and holds a key
      * and a value reference per row: on a {@code 300000 x 2} wrap the map made the scan about 3.5x
      * slower and several times larger. The power-of-two table is at most two thirds full, leaving
@@ -4262,11 +4285,13 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
         /** The outer array whose row identities are indexed. */
         private final Object[] rows;
 
-        /** Open-addressing slots or chained bucket heads storing {@code position + 1} ({@code 0} means empty). */
+        /** Exactly one table stores {@code position + 1}. Chained bucket heads always use the full-width table. */
         private final int[] table;
+        private final char[] compact;
 
-        /** Unsigned right-shift count mapping a 32-bit Fibonacci product into {@code [0, table.length)}. */
+        /** Unsigned right-shift count mapping a 32-bit Fibonacci product to a table slot. */
         private final int shift;
+        private final int mask;
 
         /** Next-entry links ({@code position + 1}) for the chained layout, or {@code null} when open-addressed. */
         private final int[] next;
@@ -4308,16 +4333,22 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                 // Round up 1.5 slots per entry. Rounding up twice the count would waste
                 // half the table just above a power of two (e.g. 300,000 rows).
                 final int minSlots = capacity + Math.ceilDiv(capacity, 2);
-                table = new int[Integer.highestOneBit(minSlots - 1) << 1];
+                final int slots = Integer.highestOneBit(minSlots - 1) << 1;
+                // Capacity counts entries, but a sparse index may refer to positions anywhere in rows.
+                compact = rows.length <= Character.MAX_VALUE ? new char[slots] : null;
+                table = compact == null ? new int[slots] : null;
+                mask = slots - 1;
                 next = null;
             } else {
                 N.checkArgument(effectiveChainedBuckets >= 2 && Integer.bitCount(effectiveChainedBuckets) == 1,
                         "chainedBucketCount must be 0 or a power of two >= 2, but got: {}", effectiveChainedBuckets);
                 table = new int[effectiveChainedBuckets];
+                compact = null;
+                mask = effectiveChainedBuckets - 1;
                 next = new int[rows.length]; // next[position] = 1 + the position added before it to the same bucket, 0 ends the chain
             }
 
-            shift = Integer.numberOfLeadingZeros(table.length - 1);
+            shift = Integer.numberOfLeadingZeros(mask);
         }
 
         /**
@@ -4344,17 +4375,19 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                 return indexed;
             }
 
-            final int mask = table.length - 1;
-
             // A failed probe must terminate even if a caller underestimated the number of entries.
             final int start = slotOf(row);
             int slot = start;
 
             do {
-                final int entry = table[slot];
+                final int entry = compact == null ? table[slot] : compact[slot];
 
                 if (entry == 0) {
-                    table[slot] = position + 1;
+                    if (compact == null) {
+                        table[slot] = position + 1;
+                    } else {
+                        compact[slot] = (char) (position + 1);
+                    }
                     return -1;
                 } else if (rows[entry - 1] == row) {
                     return entry - 1;
@@ -4377,12 +4410,11 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                 return indexInChain(table[slotOf(row)], row);
             }
 
-            final int mask = table.length - 1;
             final int start = slotOf(row);
             int slot = start;
 
             do {
-                final int entry = table[slot];
+                final int entry = compact == null ? table[slot] : compact[slot];
 
                 if (entry == 0) {
                     return -1;
@@ -4414,7 +4446,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
         }
 
         /**
-         * Maps {@code row}'s identity hash code into {@code [0, table.length)}.
+         * Maps {@code row}'s identity hash code into a table slot.
          *
          * @param row the row reference to hash; may be {@code null}
          * @return the initial table slot or bucket index

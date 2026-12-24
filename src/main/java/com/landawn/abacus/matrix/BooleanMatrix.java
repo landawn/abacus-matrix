@@ -213,6 +213,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * Returns the shared {@code 0 x 0} matrix.
      * A matrix with only one zero dimension is also empty and retains its other dimension.
      *
+     * <p>Java arrays with no rows carry no column count. Wrapping or copying
+     * {@code new boolean[0][n]} yields this singleton. To create a {@code 0 x n} matrix,
+     * use {@code BooleanMatrix.empty().resize(0, n)}.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanMatrix matrix = BooleanMatrix.empty();
@@ -1320,7 +1324,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Copies {@code antiDiagonal} onto the anti-diagonal from top to bottom.
+     * Sets the anti-diagonal using values supplied in top-to-bottom order.
      * Entry {@code i} supplies the value at {@code (i, columnCount - 1 - i)}.
      * If the input is a {@link #rowView(int)} of this matrix, the operation uses the
      * original values of that row.
@@ -1736,7 +1740,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * Returns a {@link Matrix} obtained by applying {@code mapper} to each cell value.
      * The result has the same shape as this matrix and independent rows.
      * The result retains the normalized {@code targetElementType} even when empty.
-     * A {@code null} result is stored as a {@code null} cell.
+     * Each cell stores the reference returned by the mapper, including {@code null}.
+     * If the mapper returns the same mutable object for two cells, both cells share it.
      *
      * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
      * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
@@ -2585,13 +2590,22 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
             return newBlankResult(columnCount, rowCount);
         }
 
-        final boolean[][] result = newRows(columnCount, rowCount);
-
-        final boolean reverseRows = order == TransposeOrder.CLOCKWISE;
         final boolean reverseColumns = order == TransposeOrder.COUNTERCLOCKWISE;
+        if (rowCount == 1) {
+            // Initialize each one-cell row while allocating it, avoiding a second pass over the output.
+            final boolean[] row = a[0];
+            final boolean[][] vector = new boolean[columnCount][];
+            for (int i = 0; i < columnCount; i++) {
+                vector[i] = new boolean[] { row[reverseColumns ? columnCount - 1 - i : i] };
+            }
+            return wrapResult(vector, 1);
+        }
+
+        final boolean[][] result = newRows(columnCount, rowCount);
+        final boolean reverseRows = order == TransposeOrder.CLOCKWISE;
         final boolean tiled = shouldTileTranspose(rowCount, columnCount);
         if (!tiled && rowCount <= columnCount) {
-            // Read each source row once and keep the long axis inside the loop for wide vectors.
+            // Read each source row once and keep the longer axis inside the loop.
             for (int j = 0; j < rowCount; j++) {
                 final boolean[] srcRow = a[reverseRows ? rowCount - 1 - j : j];
 
@@ -3313,8 +3327,9 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Logically negates every element of this matrix in place ({@code value = !value}).
-     * This modifies the matrix directly; it is a no-op if this matrix is empty.
+     * Inverts every cell in place. Existing {@linkplain #rowView(int) row views} and
+     * arrays shared through {@link #wrap(boolean[]...)} reflect the changes.
+     * Use {@link #not()} to obtain an independent result.
      *
      * <p>The operation may be performed in parallel for large matrices.</p>
      *
@@ -3359,10 +3374,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     /**
      * Counts the number of {@code true} elements in this matrix.
      *
-     * <p>The result is a {@code long} because a matrix can contain up to
-     * {@code (long) rowCount * columnCount} elements, a product that may exceed
-     * {@link Integer#MAX_VALUE}. An {@code int} accumulator would silently
-     * overflow for sufficiently large matrices.</p>
+     * The result is a {@code long} because {@link #elementCount()} can exceed
+     * {@link Integer#MAX_VALUE}. An empty matrix has a count of zero.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4913,6 +4926,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
         return row == null ? 0 : row.length;
     }
 
+    /** Uses one byte per boolean array element to estimate parallel block sizes. */
     @Override
     int elementBytes() {
         return Byte.BYTES;

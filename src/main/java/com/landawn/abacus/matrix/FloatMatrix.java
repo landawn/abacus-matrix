@@ -222,6 +222,10 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * Returns the shared {@code 0 x 0} matrix.
      * A matrix with only one zero dimension is also empty and retains its other dimension.
      *
+     * <p>Java arrays with no rows carry no column count. Wrapping or copying
+     * {@code new float[0][n]} yields this singleton. To create a {@code 0 x n} matrix,
+     * use {@code FloatMatrix.empty().resize(0, n)}.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * FloatMatrix matrix = FloatMatrix.empty();
@@ -1725,7 +1729,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
     }
 
     /**
-     * Copies {@code antiDiagonal} onto the anti-diagonal from top to bottom.
+     * Sets the anti-diagonal using values supplied in top-to-bottom order.
      * Entry {@code i} supplies the value at {@code (i, columnCount - 1 - i)}.
      * If the input is a {@link #rowView(int)} of this matrix, the operation uses the
      * original values of that row.
@@ -2367,7 +2371,8 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * Returns a {@link Matrix} obtained by applying {@code mapper} to each cell value.
      * The result has the same shape as this matrix and independent rows.
      * The result retains the normalized {@code targetElementType} even when empty.
-     * A {@code null} result is stored as a {@code null} cell.
+     * Each cell stores the reference returned by the mapper, including {@code null}.
+     * If the mapper returns the same mutable object for two cells, both cells share it.
      *
      * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
      * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
@@ -3175,13 +3180,22 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
             return newBlankResult(columnCount, rowCount);
         }
 
-        final float[][] result = newRows(columnCount, rowCount);
-
-        final boolean reverseRows = order == TransposeOrder.CLOCKWISE;
         final boolean reverseColumns = order == TransposeOrder.COUNTERCLOCKWISE;
+        if (rowCount == 1) {
+            // Initialize each one-cell row while allocating it, avoiding a second pass over the output.
+            final float[] row = a[0];
+            final float[][] vector = new float[columnCount][];
+            for (int i = 0; i < columnCount; i++) {
+                vector[i] = new float[] { row[reverseColumns ? columnCount - 1 - i : i] };
+            }
+            return wrapResult(vector, 1);
+        }
+
+        final float[][] result = newRows(columnCount, rowCount);
+        final boolean reverseRows = order == TransposeOrder.CLOCKWISE;
         final boolean tiled = shouldTileTranspose(rowCount, columnCount);
         if (!tiled && rowCount <= columnCount) {
-            // Read each source row once and keep the long axis inside the loop for wide vectors.
+            // Read each source row once and keep the longer axis inside the loop.
             for (int j = 0; j < rowCount; j++) {
                 final float[] srcRow = a[reverseRows ? rowCount - 1 - j : j];
 
@@ -3976,13 +3990,11 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      *
      * <p>For element-wise multiplication, use {@link #zipWith(FloatMatrix, Throwables.FloatBinaryOperator)}.</p>
      *
-     * <p><b>Floating-point notes:</b> Standard IEEE-754 arithmetic applies. Each result cell is
-     * initialized to {@code +0.0f} and accumulated in strictly ascending inner-index {@code k} order
-     * ({@code sum += this[i][k] * other[k][j]}) without skipping zero terms, so IEEE-754
-     * {@code 0.0f * Infinity = NaN} and {@code 0.0f * NaN = NaN} propagation and rounding are
-     * preserved identically in sequential and parallel execution modes. Intermediate sums of
-     * {@code +Infinity} and {@code -Infinity} also produce {@code NaN}; no exception is thrown for
-     * these cases.</p>
+     * <p>Each dot product starts at {@code +0.0f} and adds products in increasing inner-index
+     * order in both sequential and parallel execution. A single product of {@code -0.0f}
+     * therefore gives a result of {@code +0.0f}. All terms participate, including zeros.
+     * Multiplying zero by infinity or adding opposite infinities produces {@code NaN}.
+     * The raw bits of a {@code NaN} result are unspecified.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4035,13 +4047,12 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * Multiplies this matrix by {@code other} using {@code double} products and accumulators, returning
      * a {@link DoubleMatrix} directly without allocating temporary widened operand matrices.
      *
-     * <p><b>Floating-point notes:</b> Standard IEEE-754 {@code double} arithmetic applies. Each result cell
-     * is initialized to {@code +0.0} and accumulated in strictly ascending inner-index {@code k} order
-     * ({@code sum += (double) this[i][k] * other[k][j]}) without skipping zero terms, matching
-     * {@code this.toDoubleMatrix().matrixMultiply(other.toDoubleMatrix())} under
-     * {@link Double#doubleToLongBits(double)} / {@link DoubleMatrix#equals(Object)} semantics (including
-     * rounding, signed zeros, infinities, and {@code NaN} propagation; raw {@code NaN} payload bits are
-     * unspecified) in both sequential and parallel execution modes.</p>
+     * <p>The product of any two finite {@code float} values fits exactly in a {@code double}.
+     * Additions can still round. Each dot product starts at {@code +0.0} and includes every
+     * term in increasing inner-index order. Both sequential and parallel execution give the
+     * same result as {@code this.toDoubleMatrix().matrixMultiply(other.toDoubleMatrix())}
+     * according to {@link DoubleMatrix#equals(Object)}, which distinguishes signed zeros
+     * and treats all NaNs as equal.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

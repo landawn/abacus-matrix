@@ -203,6 +203,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * Returns the shared {@code 0 x 0} matrix.
      * A matrix with only one zero dimension is also empty and retains its other dimension.
      *
+     * <p>Java arrays with no rows carry no column count. Wrapping or copying
+     * {@code new long[0][n]} yields this singleton. To create a {@code 0 x n} matrix,
+     * use {@code LongMatrix.empty().resize(0, n)}.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * LongMatrix matrix = LongMatrix.empty();
@@ -1721,7 +1725,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Copies {@code antiDiagonal} onto the anti-diagonal from top to bottom.
+     * Sets the anti-diagonal using values supplied in top-to-bottom order.
      * Entry {@code i} supplies the value at {@code (i, columnCount - 1 - i)}.
      * If the input is a {@link #rowView(int)} of this matrix, the operation uses the
      * original values of that row.
@@ -2288,7 +2292,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * Returns a {@link Matrix} obtained by applying {@code mapper} to each cell value.
      * The result has the same shape as this matrix and independent rows.
      * The result retains the normalized {@code targetElementType} even when empty.
-     * A {@code null} result is stored as a {@code null} cell.
+     * Each cell stores the reference returned by the mapper, including {@code null}.
+     * If the mapper returns the same mutable object for two cells, both cells share it.
      *
      * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
      * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
@@ -3074,13 +3079,22 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
             return newBlankResult(columnCount, rowCount);
         }
 
-        final long[][] result = newRows(columnCount, rowCount);
-
-        final boolean reverseRows = order == TransposeOrder.CLOCKWISE;
         final boolean reverseColumns = order == TransposeOrder.COUNTERCLOCKWISE;
+        if (rowCount == 1) {
+            // Initialize each one-cell row while allocating it, avoiding a second pass over the output.
+            final long[] row = a[0];
+            final long[][] vector = new long[columnCount][];
+            for (int i = 0; i < columnCount; i++) {
+                vector[i] = new long[] { row[reverseColumns ? columnCount - 1 - i : i] };
+            }
+            return wrapResult(vector, 1);
+        }
+
+        final long[][] result = newRows(columnCount, rowCount);
+        final boolean reverseRows = order == TransposeOrder.CLOCKWISE;
         final boolean tiled = shouldTileTranspose(rowCount, columnCount);
         if (!tiled && rowCount <= columnCount) {
-            // Read each source row once and keep the long axis inside the loop for wide vectors.
+            // Read each source row once and keep the longer axis inside the loop.
             for (int j = 0; j < rowCount; j++) {
                 final long[] srcRow = a[reverseRows ? rowCount - 1 - j : j];
 
@@ -3638,9 +3652,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * Adds corresponding cells of this matrix and {@code other}.
      * The matrices must have the same shape. Both inputs remain unchanged.
      *
-     * <p><b>Overflow:</b> arithmetic uses standard Java {@code long} addition, which silently
-     * wraps around modulo 2<sup>64</sup> on overflow.
-     * To be told about an overflow rather than silently wrapping, use {@link #addExact(LongMatrix)}.</p>
+     * <p>Each sum wraps modulo 2<sup>64</sup> on overflow.
+     * Use {@link #addExact(LongMatrix)} to throw {@link ArithmeticException} on overflow.</p>
      *
      * <p>The operation may be performed in parallel for large matrices.</p>
      *
@@ -3708,10 +3721,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * Subtracts each cell of {@code other} from the corresponding cell of this matrix.
      * The matrices must have the same shape. Both inputs remain unchanged.
      *
-     * <p><b>Overflow:</b> arithmetic uses standard Java {@code long} subtraction, which silently
-     * wraps around modulo 2<sup>64</sup> on overflow.
-     * To be told about an overflow rather than silently wrapping, use
-     * {@link #subtractExact(LongMatrix)}.</p>
+     * <p>Each difference wraps modulo 2<sup>64</sup> on overflow.
+     * Use {@link #subtractExact(LongMatrix)} to throw {@link ArithmeticException} on overflow.</p>
      *
      * <p>The operation may be performed in parallel for large matrices.</p>
      *
@@ -3842,14 +3853,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
                 final long[][] result = new long[rowCount][];
                 final AtomicBoolean failed = new AtomicBoolean();
                 final BooleanSupplier cancelled = failed::get;
-                Matrices.matrixMultiplyExactInParallel(rowCount, cols, Long.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol, toCol) -> {
-                    try {
-                        addOrSubtractExactBlock(left, right, subtract, result, cols, fromRow, toRow, fromCol, toCol, failed, cancelled);
-                    } catch (final Throwable t) {
-                        failed.set(true);
-                        throw t;
-                    }
-                });
+                Matrices.matrixMultiplyExactInParallel(rowCount, cols, Long.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol,
+                        toCol) -> addOrSubtractExactBlock(left, right, subtract, result, cols, fromRow, toRow, fromCol, toCol, failed, cancelled));
 
                 return wrapResult(result, cols);
             }
@@ -4059,11 +4064,25 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
         }
 
         if (newColumnCount == 1 && columnCount > 1) {
+            final boolean inParallel = Matrices.shouldRunMatrixMultiplyInParallel(this, 1);
+            if (!inParallel && rowCount == 2) {
+                // Both rows can share each right-hand load without packing the column.
+                final long[] first = a[0];
+                final long[] second = a[1];
+                long sum0 = 0;
+                long sum1 = 0;
+                for (int k = 0; k < columnCount; k++) {
+                    final long factor = otherArray[k][0];
+                    sum0 += first[k] * factor;
+                    sum1 += second[k] * factor;
+                }
+                return wrapResult(new long[][] { { sum0 }, { sum1 } }, 1);
+            }
+
             // Pack the single right-hand column so every row runs a contiguous dot product in a register instead of
             // chasing otherArray[k][0] row references on every inner step. The column is packed one bounded chunk at a
             // time: a full copy of a 1,600,000 x 1 vector ran a 2-row product out of an 80 MB heap.
             final long[][] result = newRows(rowCount, 1);
-            final boolean inParallel = Matrices.shouldRunMatrixMultiplyInParallel(this, 1);
             final long[] rhs = new long[Math.min(columnCount, MATRIX_VECTOR_CHUNK)];
 
             // Advance by the chunk actually processed, never past columnCount: adding a full chunk length after a short
@@ -4885,7 +4904,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
         final int firstNonZero = firstNonZeroIndex(leftRow, innerCount);
 
         if (firstNonZero == innerCount) {
-            // The new row is already zero. No carry checks, clears or right-hand slices are needed.
+            // The new row is already zero. No carry checks or clears are needed.
             ResultRows.acquire(result, rowIndex, resultColumnCount, fromColumnIndex, toColumnIndex, failed, long[]::new);
             return;
         }
@@ -4900,9 +4919,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
             width = Math.min(lo.length, toColumnIndex - from);
 
             if (carry == null) {
-                accumulateExactRow128(leftRow, rightRows, lo, hi, scratch.rightSlice(from), firstNonZero, from, width);
+                accumulateExactRow128(leftRow, rightRows, lo, hi, scratch.rightSlice(from, width), firstNonZero, from, width);
             } else {
-                accumulateExactRowBand(leftRow, rightRows, lo, hi, carry, scratch.rightSlice(from), firstNonZero, from, width);
+                accumulateExactRowBand(leftRow, rightRows, lo, hi, carry, firstNonZero, from, width);
             }
 
             if (!fitInLong(lo, hi, carry, width)) {
@@ -4926,7 +4945,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
 
     /**
      * Reusable 128-bit or 160-bit accumulators for one chunk of a wide or parallel {@link #matrixMultiplyExact(LongMatrix)}.
-     * The kernels also use a slice of a right-hand row for chunks starting after column zero.
+     * The 128-bit kernel uses a zero-based slice of the right-hand row for chunks after column zero.
      */
     private static final class ExactChunkScratch {
         final long[] lo;
@@ -4945,11 +4964,11 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
             this.carry = carry;
         }
 
-        // The first chunk of a whole row reads the right operand directly. Later
-        // chunks and bands starting after column zero need a zero-based slice.
-        long[] rightSlice(final int fromColumn) {
-            if (fromColumn != 0 && rightSlice == null) {
-                rightSlice = new long[lo.length];
+        // Keep the carry loop zero-based without allocating a full chunk for a short tail.
+        // A worker may later receive a wider band, so grow on demand.
+        long[] rightSlice(final int fromColumn, final int width) {
+            if (fromColumn != 0 && (rightSlice == null || rightSlice.length < width)) {
+                rightSlice = new long[width];
             }
 
             return rightSlice;
@@ -4971,7 +4990,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * @param toRowIndex the last row, exclusive
      * @param fromColumnIndex the first column, inclusive
      * @param toColumnIndex the last column, exclusive
-     * @param failed shared cancellation flag set when any worker fails
+     * @param failed shared cancellation flag set before this block propagates a failure
      * @throws ArithmeticException if a sum or difference does not fit in a {@code long}
      */
     static void addOrSubtractExactBlock(final long[][] left, final long[][] right, final boolean subtract, final long[][] result, final int columnCount,
@@ -4995,11 +5014,23 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * @param toRowIndex the last row, exclusive
      * @param fromColumnIndex the first column, inclusive
      * @param toColumnIndex the last column, exclusive
-     * @param failed shared cancellation flag passed to {@link ResultRows}
+     * @param failed shared cancellation flag set before this block propagates a failure
      * @param cancelled supplier polled before each row and between chunks to stop early on cancellation
      * @throws ArithmeticException if a sum or difference does not fit in a {@code long}
      */
     static void addOrSubtractExactBlock(final long[][] left, final long[][] right, final boolean subtract, final long[][] result, final int columnCount,
+            final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex, final AtomicBoolean failed,
+            final BooleanSupplier cancelled) throws ArithmeticException {
+        // Signal here so all callers stop sibling blocks, including direct calls outside the scheduler.
+        try {
+            computeExactBlock(left, right, subtract, result, columnCount, fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex, failed, cancelled);
+        } catch (final Throwable t) {
+            failed.set(true);
+            throw t;
+        }
+    }
+
+    private static void computeExactBlock(final long[][] left, final long[][] right, final boolean subtract, final long[][] result, final int columnCount,
             final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex, final AtomicBoolean failed,
             final BooleanSupplier cancelled) throws ArithmeticException {
         // The first cell is read before the column loop. An empty band can start at columnCount.
@@ -5136,22 +5167,20 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     /**
      * Accumulates one left-hand row's exact mathematical dot products for column band
      * {@code [fromColumnIndex, fromColumnIndex + bandWidth)} into 160-bit accumulators {@code (lo, hi, carry)}.
-     * For columns starting after zero, the kernel copies the remaining right-hand slices into {@code rightSlice}
-     * after the first product. Using zero-based array indexes keeps the carry loop fast.
+     * The accumulator arrays start at zero. Read each right row directly at the column offset
+     * so even a narrow final band needs no additional copy of that row.
      *
      * @param leftRow the left-hand row
      * @param rightRows the right-hand matrix rows
      * @param lo low 64 bits of each band accumulator, overwritten
      * @param hi middle 64 bits of each band accumulator, overwritten
      * @param carry signed top 32 bits of each band accumulator, overwritten
-     * @param rightSlice a buffer of at least {@code bandWidth} elements for one right-hand row's slice, unless
-     *        {@code fromColumnIndex} is {@code 0}
      * @param firstNonZero the first nonzero index in the left row
      * @param fromColumnIndex starting column index of the band
      * @param bandWidth number of columns in the band
      */
     private static void accumulateExactRowBand(final long[] leftRow, final long[][] rightRows, final long[] lo, final long[] hi, final int[] carry,
-            final long[] rightSlice, final int firstNonZero, final int fromColumnIndex, final int bandWidth) {
+            final int firstNonZero, final int fromColumnIndex, final int bandWidth) {
         initializeExactSums(leftRow[firstNonZero], rightRows[firstNonZero], lo, hi, carry, fromColumnIndex, bandWidth);
 
         for (int k = firstNonZero + 1; k < leftRow.length; k++) {
@@ -5161,17 +5190,10 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
                 continue;
             }
 
-            final long[] rightRow;
-
-            if (fromColumnIndex == 0) {
-                rightRow = rightRows[k];
-            } else {
-                System.arraycopy(rightRows[k], fromColumnIndex, rightSlice, 0, bandWidth);
-                rightRow = rightSlice;
-            }
+            final long[] rightRow = rightRows[k];
 
             for (int b = 0; b < bandWidth; b++) {
-                final long bkj = rightRow[b];
+                final long bkj = rightRow[fromColumnIndex + b];
 
                 if (bkj == 0L) {
                     continue;
@@ -5317,7 +5339,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * Converts each cell to {@code int} and returns the result in an {@link IntMatrix}.
      * Java's narrowing conversion retains the low 32 bits. Values outside the {@code int} range
      * wrap modulo 2<sup>32</sup> and can change sign. For example, {@code (int) Long.MAX_VALUE}
-     * is {@code -1}.
+     * is {@code -1}. Use {@code mapToInt(Math::toIntExact)} to reject values outside
+     * the {@code int} range with {@link ArithmeticException}.
      *
      * <p>The conversion preserves both dimensions and may run in parallel.</p>
      *
@@ -5330,6 +5353,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      *
      * LongMatrix max = LongMatrix.wrap(new long[][] {{Long.MAX_VALUE}});
      * max.toIntMatrix().get(0, 0);                // returns -1 (narrowing keeps low 32 bits)
+     * max.mapToInt(Math::toIntExact);             // throws ArithmeticException
      * LongMatrix.empty().toIntMatrix().isEmpty(); // returns true
      * }</pre>
      *

@@ -30,10 +30,13 @@ package com.landawn.abacus.matrix;
  *   <li>{@link #AUTO} combines runtime support with the operation's work-count threshold.</li>
  * </ul>
  *
- * <p>Explicit overloads with an {@code inParallel} argument are controlled by that argument.
+ * <p>Overloads with an explicit {@code inParallel} argument use it independently of this policy.
+ * Passing {@code false} selects sequential execution even under {@link #FORCE_ON}.
  * For {@link Matrices#mapIndices(int, int, com.landawn.abacus.util.Throwables.IntBiFunction, boolean) mapIndices}
  * and {@link Matrices#mapIndicesToInt(int, int, com.landawn.abacus.util.Throwables.IntBinaryOperator, boolean) mapIndicesToInt},
- * it requests a parallel stream for downstream operations. Calls to the source mapper remain serialized.</p>
+ * passing {@code true} requests a parallel stream for downstream operations. Source mapper
+ * calls may move between threads but do not overlap. A terminal {@code count()} can skip
+ * the mapper entirely.</p>
  *
  * <p>The mode is local to the current thread. A callback running on a worker thread uses that
  * worker's own setting for nested matrix operations. A callback running on the caller uses
@@ -91,7 +94,8 @@ public enum ParallelMode {
      * it and the operation-specific work count meets the threshold checked by
      * {@link Matrices#shouldRunInParallel(AbstractMatrix, long)}.
      *
-     * <p>The work count can differ from the number of output cells. A collection fold may count
+     * <p>The threshold is {@value Matrices#MIN_COUNT_FOR_PARALLEL} work units. The work count
+     * can differ from the number of output cells. A collection fold may count
      * every input cell. An integral outer product can skip entire rows for zero left factors,
      * so it may estimate work from a sample of the left column. These estimates affect scheduling
      * only. Every thread starts at {@link #FORCE_OFF}.</p>

@@ -217,6 +217,10 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * Returns the shared {@code 0 x 0} matrix.
      * A matrix with only one zero dimension is also empty and retains its other dimension.
      *
+     * <p>Java arrays with no rows carry no column count. Wrapping or copying
+     * {@code new double[0][n]} yields this singleton. To create a {@code 0 x n} matrix,
+     * use {@code DoubleMatrix.empty().resize(0, n)}.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleMatrix matrix = DoubleMatrix.empty();
@@ -1831,7 +1835,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Copies {@code antiDiagonal} onto the anti-diagonal from top to bottom.
+     * Sets the anti-diagonal using values supplied in top-to-bottom order.
      * Entry {@code i} supplies the value at {@code (i, columnCount - 1 - i)}.
      * If the input is a {@link #rowView(int)} of this matrix, the operation uses the
      * original values of that row.
@@ -2402,7 +2406,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * Returns a {@link Matrix} obtained by applying {@code mapper} to each cell value.
      * The result has the same shape as this matrix and independent rows.
      * The result retains the normalized {@code targetElementType} even when empty.
-     * A {@code null} result is stored as a {@code null} cell.
+     * Each cell stores the reference returned by the mapper, including {@code null}.
+     * If the mapper returns the same mutable object for two cells, both cells share it.
      *
      * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
      * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
@@ -3212,13 +3217,22 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
             return newBlankResult(columnCount, rowCount);
         }
 
-        final double[][] result = newRows(columnCount, rowCount);
-
-        final boolean reverseRows = order == TransposeOrder.CLOCKWISE;
         final boolean reverseColumns = order == TransposeOrder.COUNTERCLOCKWISE;
+        if (rowCount == 1) {
+            // Initialize each one-cell row while allocating it, avoiding a second pass over the output.
+            final double[] row = a[0];
+            final double[][] vector = new double[columnCount][];
+            for (int i = 0; i < columnCount; i++) {
+                vector[i] = new double[] { row[reverseColumns ? columnCount - 1 - i : i] };
+            }
+            return wrapResult(vector, 1);
+        }
+
+        final double[][] result = newRows(columnCount, rowCount);
+        final boolean reverseRows = order == TransposeOrder.CLOCKWISE;
         final boolean tiled = shouldTileTranspose(rowCount, columnCount);
         if (!tiled && rowCount <= columnCount) {
-            // Read each source row once and keep the long axis inside the loop for wide vectors.
+            // Read each source row once and keep the longer axis inside the loop.
             for (int j = 0; j < rowCount; j++) {
                 final double[] srcRow = a[reverseRows ? rowCount - 1 - j : j];
 
@@ -3899,13 +3913,11 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      *
      * <p>For element-wise multiplication, use {@link #zipWith(DoubleMatrix, Throwables.DoubleBinaryOperator)}.</p>
      *
-     * <p><b>Floating-point notes:</b> Standard IEEE-754 arithmetic applies. Each result cell is
-     * initialized to {@code +0.0d} and accumulated in strictly ascending inner-index {@code k} order
-     * ({@code sum += this[i][k] * other[k][j]}) without skipping zero terms, so IEEE-754
-     * {@code 0.0d * Infinity = NaN} and {@code 0.0d * NaN = NaN} propagation and rounding are
-     * preserved identically in sequential and parallel execution modes. Intermediate sums of
-     * {@code +Infinity} and {@code -Infinity} also produce {@code NaN}; no exception is thrown for
-     * these cases.</p>
+     * <p>Each dot product starts at {@code +0.0} and adds products in increasing inner-index
+     * order in both sequential and parallel execution. A single product of {@code -0.0}
+     * therefore gives a result of {@code +0.0}. All terms participate, including zeros.
+     * Multiplying zero by infinity or adding opposite infinities produces {@code NaN}.
+     * The raw bits of a {@code NaN} result are unspecified.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

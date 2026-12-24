@@ -67,11 +67,11 @@ import com.landawn.abacus.util.stream.Stream;
  * a {@link LongMatrix}. The {@code map} and {@code zipWith} operators return {@code byte}
  * values, so the operator must narrow any {@code int} calculation itself.</p>
  *
- * <p>{@code rowMajorStream().sum()} returns an {@code int} and throws {@link ArithmeticException}
- * on overflow. This can occur with more than 16,777,216 cells. Use
- * {@code rowMajorStream().summaryStatistics().getSum()} for a {@code long} total with
- * overflow checking. Use
- * {@link #rowStreams()} and {@link #columnStreams()} for per-row and per-column reductions.</p>
+ * <p>{@code rowMajorStream().sum()} throws {@link ArithmeticException} if the final total
+ * falls outside the {@code int} range. This can occur with more than 16,777,216 cells.
+ * For a {@code long} total, use {@code rowMajorStream().summaryStatistics().getSum()},
+ * which checks the running total for {@code long} overflow. Use {@link #rowStreams()} and
+ * {@link #columnStreams()} for per-row and per-column reductions.</p>
  *
  * <h2>Conversions</h2>
  *
@@ -213,6 +213,10 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
     /**
      * Returns the shared {@code 0 x 0} matrix.
      * A matrix with only one zero dimension is also empty and retains its other dimension.
+     *
+     * <p>Java arrays with no rows carry no column count. Wrapping or copying
+     * {@code new byte[0][n]} yields this singleton. To create a {@code 0 x n} matrix,
+     * use {@code ByteMatrix.empty().resize(0, n)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1469,7 +1473,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
     }
 
     /**
-     * Copies {@code antiDiagonal} onto the anti-diagonal from top to bottom.
+     * Sets the anti-diagonal using values supplied in top-to-bottom order.
      * Entry {@code i} supplies the value at {@code (i, columnCount - 1 - i)}.
      * If the input is a {@link #rowView(int)} of this matrix, the operation uses the
      * original values of that row.
@@ -1882,7 +1886,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * Returns a {@link Matrix} obtained by applying {@code mapper} to each cell value.
      * The result has the same shape as this matrix and independent rows.
      * The result retains the normalized {@code targetElementType} even when empty.
-     * A {@code null} result is stored as a {@code null} cell.
+     * Each cell stores the reference returned by the mapper, including {@code null}.
+     * If the mapper returns the same mutable object for two cells, both cells share it.
      *
      * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
      * enables parallel execution, the order is unspecified and {@code mapper} must be thread-safe.
@@ -2667,13 +2672,22 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             return newBlankResult(columnCount, rowCount);
         }
 
-        final byte[][] result = newRows(columnCount, rowCount);
-
-        final boolean reverseRows = order == TransposeOrder.CLOCKWISE;
         final boolean reverseColumns = order == TransposeOrder.COUNTERCLOCKWISE;
+        if (rowCount == 1) {
+            // Initialize each one-cell row while allocating it, avoiding a second pass over the output.
+            final byte[] row = a[0];
+            final byte[][] vector = new byte[columnCount][];
+            for (int i = 0; i < columnCount; i++) {
+                vector[i] = new byte[] { row[reverseColumns ? columnCount - 1 - i : i] };
+            }
+            return wrapResult(vector, 1);
+        }
+
+        final byte[][] result = newRows(columnCount, rowCount);
+        final boolean reverseRows = order == TransposeOrder.CLOCKWISE;
         final boolean tiled = shouldTileTranspose(rowCount, columnCount);
         if (!tiled && rowCount <= columnCount) {
-            // Read each source row once and keep the long axis inside the loop for wide vectors.
+            // Read each source row once and keep the longer axis inside the loop.
             for (int j = 0; j < rowCount; j++) {
                 final byte[] srcRow = a[reverseRows ? rowCount - 1 - j : j];
 
@@ -3227,12 +3241,10 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * Adds corresponding cells of this matrix and {@code other}.
      * The matrices must have the same shape. Both inputs remain unchanged.
      *
-     * <p><b>Overflow:</b> the sum {@code a[i][j] + other[i][j]} is computed as an {@code int} and
-     * narrowed back to {@code byte} via an explicit cast, so values outside the byte range
-     * {@code [-128, 127]} wrap modulo 256. For example,
-     * {@code (byte) ((byte) 127 + (byte) 1) == (byte) -128}.
-     * Use {@link #addWidened(ByteMatrix)} for an exact {@code int} result or
-     * {@link #addExact(ByteMatrix)} to reject values outside the byte range.</p>
+     * <p>Each sum wraps modulo 2<sup>8</sup> on overflow. For example,
+     * adding one to {@link Byte#MAX_VALUE} gives {@link Byte#MIN_VALUE}.
+     * Use {@link #addWidened(ByteMatrix)} for the full {@code int} sum or
+     * {@link #addExact(ByteMatrix)} to reject overflow.</p>
      *
      * <p>The operation may be performed in parallel for large matrices.</p>
      *
@@ -3332,11 +3344,10 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * Subtracts each cell of {@code other} from the corresponding cell of this matrix.
      * The matrices must have the same shape. Both inputs remain unchanged.
      *
-     * <p><b>Overflow:</b> the difference {@code a[i][j] - other[i][j]} is computed as an {@code int}
-     * and narrowed back to {@code byte} via an explicit cast, so values outside the byte range
-     * {@code [-128, 127]} wrap modulo 256. For example,
-     * {@code (byte) ((byte) -128 - (byte) 1) == (byte) 127}. Use
-     * {@link #subtractWidened(ByteMatrix)} or {@link #subtractExact(ByteMatrix)} to avoid silent wraparound.</p>
+     * <p>Each difference wraps modulo 2<sup>8</sup> on overflow. For example,
+     * subtracting one from {@link Byte#MIN_VALUE} gives {@link Byte#MAX_VALUE}.
+     * Use {@link #subtractWidened(ByteMatrix)} for the full {@code int} difference or
+     * {@link #subtractExact(ByteMatrix)} to reject overflow.</p>
      *
      * <p>The operation may be performed in parallel for large matrices.</p>
      *
@@ -3541,14 +3552,9 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             final byte[][] result = new byte[rowCount][];
             final AtomicBoolean failed = new AtomicBoolean();
             final BooleanSupplier cancelled = failed::get;
-            Matrices.matrixMultiplyExactInParallel(rowCount, cols, Byte.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol, toCol) -> {
-                try {
-                    addOrSubtractExactBlock(left, right, subtract, result, cols, fromRow, toRow, fromCol, toCol, failed, cancelled);
-                } catch (final Throwable t) {
-                    failed.set(true);
-                    throw t;
-                }
-            });
+            Matrices.matrixMultiplyExactInParallel(rowCount, cols, Byte.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol,
+                    toCol) -> addOrSubtractExactBlock(left, right, subtract, result, cols, fromRow, toRow, fromCol, toCol, failed, cancelled));
+
             return wrapResult(result, cols);
         }
 
@@ -3591,7 +3597,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      *
      * <p>For element-wise multiplication, use {@link #zipWith(ByteMatrix, Throwables.ByteBinaryOperator)}.</p>
      *
-     * <p><b>Overflow:</b> each result holds the low eight bits of the mathematical dot product.
+     * <p>Each result holds the low eight bits of the mathematical dot product.
      * Values wrap modulo 256 into the range {@code [-128, 127]}. Use {@link #matrixMultiplyWidened(ByteMatrix)}
      * for an exact {@code long} result or {@link #matrixMultiplyExact(ByteMatrix)} to reject an out-of-range result.</p>
      *
@@ -3761,6 +3767,22 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
         }
 
         if (toColumn - fromColumn == 1 && toRow - fromRow > 1) {
+            if (toRow - fromRow == 2) {
+                // Both rows can share each right-hand load without packing the column.
+                final byte[] first = left[fromRow];
+                final byte[] second = left[fromRow + 1];
+                int sum0 = 0;
+                int sum1 = 0;
+                for (int k = 0; k < innerCount; k++) {
+                    final int factor = right[k][fromColumn];
+                    sum0 += first[k] * factor;
+                    sum1 += second[k] * factor;
+                }
+                result[fromRow][fromColumn] = (byte) sum0;
+                result[fromRow + 1][fromColumn] = (byte) sum1;
+                return;
+            }
+
             final int packSize = Math.min(innerCount, MATRIX_VECTOR_PACK_CHUNK);
             final byte[] rhs = new byte[packSize];
 
@@ -3941,6 +3963,22 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
         }
 
         if (toColumnIndex - fromColumnIndex == 1 && toRowIndex - fromRowIndex > 1) {
+            if (toRowIndex - fromRowIndex == 2) {
+                // Both rows can share each right-hand load without packing the column.
+                final byte[] first = leftArray[fromRowIndex];
+                final byte[] second = leftArray[fromRowIndex + 1];
+                long sum0 = 0;
+                long sum1 = 0;
+                for (int k = 0; k < commonCount; k++) {
+                    final long factor = rightArray[k][fromColumnIndex];
+                    sum0 += first[k] * factor;
+                    sum1 += second[k] * factor;
+                }
+                result[fromRowIndex][fromColumnIndex] = sum0;
+                result[fromRowIndex + 1][fromColumnIndex] = sum1;
+                return;
+            }
+
             final int packSize = Math.min(commonCount, MATRIX_VECTOR_PACK_CHUNK);
             final byte[] rhs = new byte[packSize];
 
@@ -4333,7 +4371,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * @param toRowIndex the last row, exclusive
      * @param fromColumnIndex the first column, inclusive
      * @param toColumnIndex the last column, exclusive
-     * @param failed shared cancellation flag set when any worker fails
+     * @param failed shared cancellation flag set before this block propagates a failure
      * @throws ArithmeticException if a sum or difference does not fit in a {@code byte}
      */
     static void addOrSubtractExactBlock(final byte[][] left, final byte[][] right, final boolean subtract, final byte[][] result, final int columnCount,
@@ -4357,11 +4395,23 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * @param toRowIndex the last row, exclusive
      * @param fromColumnIndex the first column, inclusive
      * @param toColumnIndex the last column, exclusive
-     * @param failed shared cancellation flag passed to {@link ResultRows}
+     * @param failed shared cancellation flag set before this block propagates a failure
      * @param cancelled supplier polled before each row and between chunks to stop early on cancellation
      * @throws ArithmeticException if a sum or difference does not fit in a {@code byte}
      */
     static void addOrSubtractExactBlock(final byte[][] left, final byte[][] right, final boolean subtract, final byte[][] result, final int columnCount,
+            final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex, final AtomicBoolean failed,
+            final BooleanSupplier cancelled) throws ArithmeticException {
+        // Signal here so all callers stop sibling blocks, including direct calls outside the scheduler.
+        try {
+            computeExactBlock(left, right, subtract, result, columnCount, fromRowIndex, toRowIndex, fromColumnIndex, toColumnIndex, failed, cancelled);
+        } catch (final Throwable t) {
+            failed.set(true);
+            throw t;
+        }
+    }
+
+    private static void computeExactBlock(final byte[][] left, final byte[][] right, final boolean subtract, final byte[][] result, final int columnCount,
             final int fromRowIndex, final int toRowIndex, final int fromColumnIndex, final int toColumnIndex, final AtomicBoolean failed,
             final BooleanSupplier cancelled) throws ArithmeticException {
         // The first cell is read before the column loop. An empty band can start at columnCount.

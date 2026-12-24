@@ -21,9 +21,11 @@ import java.util.function.IntFunction;
 
 /**
  * Allocates result rows on demand for matrix maps, zips and arithmetic.
- * A task that owns a complete row can install it directly. Tasks that share a row
- * must acquire the same array before writing their disjoint ranges of columns.
- * Callers publish the completed matrix only after all tasks have finished.
+ * For each row, the scheduler must assign either a single full-width task or
+ * multiple tasks with disjoint column ranges. A full-width task installs a fresh
+ * array. Tasks handling parts of a row acquire the same array and write only their
+ * own columns. Acquiring the row makes the array visible before its cells are
+ * complete, so callers publish the matrix only after all tasks have finished.
  */
 final class ResultRows {
     // Acquire/release element access lets split-row column bands reuse an already-published row
@@ -33,7 +35,7 @@ final class ResultRows {
     private ResultRows() {
     }
 
-    /** Creates a table of null row references with the requested runtime element type. */
+    /** Creates a table of null row references for an already normalized reference element type. */
     @SuppressWarnings("unchecked")
     static <T> T[][] newTable(final Class<T> type, final int rowCount) {
         return type == Object.class ? (T[][]) new Object[rowCount][] : (T[][]) java.lang.reflect.Array.newInstance(type.arrayType(), rowCount);
@@ -53,8 +55,8 @@ final class ResultRows {
     }
 
     /**
-     * Returns the destination reference row for one column band, or {@code null} if another worker
-     * has already failed, without allocating a capturing {@link IntFunction} lambda.
+     * Returns the destination reference row for one column band, or {@code null} if cancellation
+     * is observed, without allocating a capturing {@link IntFunction} lambda.
      */
     static <T> T[] acquire(final T[][] result, final int rowIndex, final int columnCount, final int fromColumnIndex, final int toColumnIndex,
             final AtomicBoolean failed, final Class<T> type) {
@@ -67,15 +69,15 @@ final class ResultRows {
     }
 
     /**
-     * Returns the destination of one column band, or {@code null} if another worker has already failed.
-     * The scheduler assigns a whole row to just one task, or splits it into disjoint column bands.
+     * Returns the destination of one column band, or {@code null} if cancellation is observed.
+     * A worker that has already acquired a row may finish its band after another worker fails.
      *
      * @param <R> the array type of a row
      * @param result the array of result rows, initially all {@code null}
      * @param rowIndex index of the requested row
      * @param columnCount length of a complete row
      * @param fromColumnIndex first column in this band, inclusive
-     * @param toColumnIndex last column in this band, exclusive
+     * @param toColumnIndex exclusive upper bound of this band's column range
      * @param failed cancellation flag, or {@code null} when the scheduler alone handles failures
      * @param newRow constructor for a zero-filled row
      * @return the row shared by all bands at this index, or {@code null} on cancellation

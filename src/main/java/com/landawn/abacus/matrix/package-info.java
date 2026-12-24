@@ -61,6 +61,10 @@
  * for a checked {@code long} result. Floating-point products accumulate terms in ascending inner-index
  * order even during parallel execution, including zero terms that can produce {@code NaN}.</p>
  *
+ * <p>Product dimensions follow the same rule for empty operands. Multiplying an {@code M x 0}
+ * matrix by a {@code 0 x N} matrix gives an {@code M x N} matrix of zeros, since every dot
+ * product has zero terms. The two inner dimensions must match even if the result has no cells.</p>
+ *
  * <h2>Shape and indexing</h2>
  *
  * <p>A matrix is backed by a rectangular two-dimensional array. Every row is non-{@code null} and has
@@ -112,6 +116,14 @@
  * Use {@code copyOf(...)} to copy an input array or {@link com.landawn.abacus.matrix.AbstractMatrix#copy()} to copy a matrix. For reference matrices,
  * these operations copy the array structure but share the referenced element objects.</p>
  *
+ * <p>Choose a reference matrix's runtime type according to the values you intend to write.
+ * For example, {@code Matrix.wrap(Number.class, rows)} requires each row to be a
+ * {@code Number[]}, with exactly that runtime type. If the rows are {@code Integer[]} and
+ * {@code Double[]}, use {@code Matrix.copyOf(Number.class, rows)} to obtain independent
+ * rows that can store either kind of number. A primitive scalar token such as {@code int.class}
+ * selects the wrapper type {@code Integer.class}. An array token such as {@code int[].class}
+ * describes one array-valued cell.</p>
+ *
  * <p>Equality and hashing compare array-valued cells by content, including nested primitive arrays.
  * For cyclic arrays, the contents must match and corresponding back references must reach
  * the same nesting level within each cell.
@@ -119,6 +131,13 @@
  * a reference to an enclosing array as {@code [...]}. A shared sibling array appears in full each time.
  * Modifying a cell or a mutable value it references can change the hash code, so avoid such changes
  * while a matrix is a key in a hash table.</p>
+ *
+ * <p>For multi-line text, {@link com.landawn.abacus.matrix.AbstractMatrix#appendTo(Appendable)}
+ * separates rows with line feeds and leaves the last row unterminated.
+ * {@link com.landawn.abacus.matrix.AbstractMatrix#println()} also writes a final platform line
+ * separator. Both expand collection cells in iteration order and mark cycles through nested
+ * collections and arrays with {@code [...]}. The single-line {@link com.landawn.abacus.matrix.Matrix#toString()}
+ * uses the collection's own string representation.</p>
  *
  * <p>Rows must be rectangular <i>and</i> identity-distinct: no two logical rows may be the same array
  * object, because one physical row cannot represent two independently addressable logical rows. Construction
@@ -194,11 +213,13 @@
  *
  * <h2>Traversal and parallel execution</h2>
  *
- * <p>Element streams are available in row-major and column-major order. Streams of individual rows or
- * columns and streams of coordinate points are also available. A nonempty inner row stream selects its
- * backing row when the outer stream produces it. It stays attached to that array across a vertical
- * flip. A column stream reads from the current row order. Coordinate streams depend only on the
- * dimensions and do not retain the matrix.</p>
+ * <p>Row-major and column-major streams read the live matrix in its current row order.
+ * A nonempty inner row stream selects its backing row when the outer stream produces it.
+ * It stays attached to that array across a vertical flip. An inner column stream follows
+ * the current row order. Coordinate streams depend only on the dimensions and do not
+ * retain the matrix. Coordinates in a subrange keep their original indexes. For example,
+ * the first point of {@code m.rowMajorPoints(2, 4)} is {@code Point.of(2, 0)} when
+ * the matrix has at least four rows and one column.</p>
  *
  * <p>Holding onto a stream or iterator after a short-circuiting operation can keep the
  * matrix's rows or a mapper reachable. For large inputs, retain the result of the terminal
