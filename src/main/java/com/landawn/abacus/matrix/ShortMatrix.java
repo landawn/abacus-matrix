@@ -324,7 +324,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
 
     /**
      * Creates a {@code 1 x columnCount} matrix of random {@code short} values using the supplied generator.
-     * Values are uniformly distributed over the full {@code short} range.
+     * With a uniform generator, values are uniformly distributed over the full {@code short} range.
      *
      * <p>Each cell uses {@code (short) (randomGenerator.nextInt(65536) + Short.MIN_VALUE)}
      * from left to right.
@@ -426,7 +426,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
 
     /**
      * Creates a {@code rowCount x columnCount} matrix of random {@code short} values using the supplied generator.
-     * Values are uniformly distributed over the full {@code short} range.
+     * With a uniform generator, values are uniformly distributed over the full {@code short} range.
      *
      * <p>Each cell uses {@code (short) (randomGenerator.nextInt(65536) + Short.MIN_VALUE)}
      * in row-major order.
@@ -667,8 +667,8 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * starts at the upper left and the anti-diagonal starts at the upper right. All other cells
      * contain {@code 0}.
      *
-     * <p>At least one array must be non-{@code null}. A {@code null} or empty array leaves
-     * that diagonal unspecified. If both arrays contain elements, they must have equal length
+     * <p>At least one array must be non-{@code null}. A {@code null} or empty array supplies
+     * no values for that diagonal. If both arrays contain elements, they must have equal length
      * and the main diagonal takes precedence at the center of an odd-sized matrix.</p>
      *
      * <p><b>Usage Examples:</b></p>

@@ -328,7 +328,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
     /**
      * Creates a {@code 1 x columnCount} matrix of random {@code byte} values using the supplied generator.
-     * Values are uniformly distributed over the full {@code byte} range.
+     * With a uniform generator, values are uniformly distributed over the full {@code byte} range.
      *
      * <p>The generator fills each nonempty row with one call to {@link RandomGenerator#nextBytes(byte[])}.
      * The matrix copies values from a custom generator's buffer, so later changes to that buffer
@@ -453,7 +453,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
     /**
      * Creates a {@code rowCount x columnCount} matrix of random {@code byte} values using the supplied generator.
-     * Values are uniformly distributed over the full {@code byte} range.
+     * With a uniform generator, values are uniformly distributed over the full {@code byte} range.
      *
      * <p>The generator fills each nonempty row with one call to {@link RandomGenerator#nextBytes(byte[])}
      * in ascending row order. A custom generator may receive the same buffer for successive rows.
@@ -723,8 +723,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * starts at the upper left and the anti-diagonal starts at the upper right. All other cells
      * contain {@code 0}.
      *
-     * <p>At least one array must be non-{@code null}. A {@code null} or empty array leaves
-     * that diagonal unspecified. If both arrays contain elements, they must have equal length
+     * <p>At least one array must be non-{@code null}. A {@code null} or empty array supplies
+     * no values for that diagonal. If both arrays contain elements, they must have equal length
      * and the main diagonal takes precedence at the center of an odd-sized matrix.</p>
      *
      * <p><b>Usage Examples:</b></p>

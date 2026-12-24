@@ -898,7 +898,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
 
     /**
      * Creates a {@code 1 x columnCount} matrix of random {@code double} values using the supplied generator.
-     * Values are uniformly distributed in {@code [0.0, 1.0)}.
+     * With a uniform generator, values are uniformly distributed in {@code [0.0, 1.0)}.
      *
      * <p>Each cell uses one call to {@link RandomGenerator#nextDouble()}
      * from left to right.
@@ -957,7 +957,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
 
     /**
      * Creates a {@code rowCount x columnCount} matrix of random {@code double} values using the supplied generator.
-     * Values are uniformly distributed in {@code [0.0, 1.0)}.
+     * With a uniform generator, values are uniformly distributed in {@code [0.0, 1.0)}.
      *
      * <p>Each cell uses one call to {@link RandomGenerator#nextDouble()}
      * in row-major order.
@@ -1083,8 +1083,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * starts at the upper left and the anti-diagonal starts at the upper right. All other cells
      * contain {@code 0.0d}.
      *
-     * <p>At least one array must be non-{@code null}. A {@code null} or empty array leaves
-     * that diagonal unspecified. If both arrays contain elements, they must have equal length
+     * <p>At least one array must be non-{@code null}. A {@code null} or empty array supplies
+     * no values for that diagonal. If both arrays contain elements, they must have equal length
      * and the main diagonal takes precedence at the center of an odd-sized matrix.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -3894,8 +3894,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * Result cell {@code (i, j)} is the dot product of row {@code i} of this matrix and
      * column {@code j} of {@code other}. Both inputs remain unchanged.
      *
-     * <p>Products and partial sums are accumulated as {@code double}. Accumulated rounding errors may
-     * occur for large matrices, since {@code double} has finite precision (~15-16 decimal digits).</p>
+     * <p>Products and partial sums are accumulated as {@code double}, which has finite precision (~15-16 decimal
+     * digits). Each multiplication and addition can round, so the error can grow with the inner dimension.</p>
      *
      * <p>For element-wise multiplication, use {@link #zipWith(DoubleMatrix, Throwables.DoubleBinaryOperator)}.</p>
      *

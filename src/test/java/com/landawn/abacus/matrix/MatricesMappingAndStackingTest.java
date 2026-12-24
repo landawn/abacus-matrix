@@ -158,4 +158,21 @@ class MatricesMappingAndStackingTest extends MatrixTestSupport {
         assertNotSame(empty.rowView(0), vertical.rowView(0));
         assertNotSame(vertical.rowView(0), vertical.rowView(10));
     }
+
+    @Test
+    void anInferredStackTypeCanRejectAValueThatTheStaticTypeAllows() {
+        final Number[][] integers = new Integer[][] { { 1 } };
+        final List<Matrix<Number>> inputs = List.of(Matrix.wrap(integers), Matrix.wrap(integers));
+
+        for (final Matrix<Number> inferred : List.of(Matrices.stackVertically(inputs), Matrices.stackHorizontally(inputs))) {
+            assertEquals(Integer.class, inferred.elementType());
+            assertThrows(ArrayStoreException.class, () -> inferred.set(0, 0, 2.5d));
+        }
+
+        for (final Matrix<Number> typed : List.of(Matrices.stackVertically(inputs, Number.class), Matrices.stackHorizontally(inputs, Number.class))) {
+            assertEquals(Number.class, typed.elementType());
+            typed.set(0, 0, 2.5d);
+            assertEquals(2.5d, typed.get(0, 0));
+        }
+    }
 }

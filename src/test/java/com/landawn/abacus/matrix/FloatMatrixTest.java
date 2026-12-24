@@ -4384,6 +4384,23 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
     }
 
+    @ParameterizedTest
+    @EnumSource(ParallelMode.class)
+    void widenedSumsAndDifferencesRoundAtDoublePrecision(final ParallelMode mode) {
+        Matrices.setParallelMode(mode);
+        final FloatMatrix left = FloatMatrix.wrap(new float[] { 1, 1, 1 }, new float[] { Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, Float.NaN });
+        final FloatMatrix right = FloatMatrix.wrap(new float[] { 0x1p-52f, 0x1p-53f, 0x1p-54f },
+                new float[] { Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, 1 });
+
+        // The double spacing is 2^-52 just above 1 and 2^-53 just below it. Halfway cases round to 1 on both sides.
+        final DoubleMatrix sum = left.addWidened(right);
+        final DoubleMatrix difference = left.subtractWidened(right);
+        assertArrayEquals(new double[] { Math.nextUp(1.0), 1.0, 1.0 }, sum.rowView(0));
+        assertArrayEquals(new double[] { 1.0 - 0x1p-52, Math.nextDown(1.0), 1.0 }, difference.rowView(0));
+        assertArrayEquals(new double[] { Double.NaN, Double.NEGATIVE_INFINITY, Double.NaN }, sum.rowView(1));
+        assertArrayEquals(new double[] { Double.POSITIVE_INFINITY, Double.NaN, Double.NaN }, difference.rowView(1));
+    }
+
     @Nested
     class AddTests {
 

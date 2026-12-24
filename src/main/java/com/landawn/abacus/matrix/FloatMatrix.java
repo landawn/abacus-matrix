@@ -794,7 +794,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
 
     /**
      * Creates a {@code 1 x columnCount} matrix of random {@code float} values using the supplied generator.
-     * Values are uniformly distributed in {@code [0.0f, 1.0f)}.
+     * With a uniform generator, values are uniformly distributed in {@code [0.0f, 1.0f)}.
      *
      * <p>Each cell uses one call to {@link RandomGenerator#nextFloat()}
      * from left to right.
@@ -853,7 +853,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
 
     /**
      * Creates a {@code rowCount x columnCount} matrix of random {@code float} values using the supplied generator.
-     * Values are uniformly distributed in {@code [0.0f, 1.0f)}.
+     * With a uniform generator, values are uniformly distributed in {@code [0.0f, 1.0f)}.
      *
      * <p>Each cell uses one call to {@link RandomGenerator#nextFloat()}
      * in row-major order.
@@ -979,8 +979,8 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * starts at the upper left and the anti-diagonal starts at the upper right. All other cells
      * contain {@code 0.0f}.
      *
-     * <p>At least one array must be non-{@code null}. A {@code null} or empty array leaves
-     * that diagonal unspecified. If both arrays contain elements, they must have equal length
+     * <p>At least one array must be non-{@code null}. A {@code null} or empty array supplies
+     * no values for that diagonal. If both arrays contain elements, they must have equal length
      * and the main diagonal takes precedence at the center of an odd-sized matrix.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -3776,6 +3776,9 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * Adds corresponding cells of this matrix and {@code other}.
      * The matrices must have the same shape. Both inputs remain unchanged.
      * The sum is computed in {@code double} without allocating widened copies of the inputs.
+     * For finite operands, the sum is exact if it fits in the 53 significant bits of a {@code double}.
+     * Otherwise it rounds to the nearest {@code double}, with ties to even.
+     * A {@code NaN} operand or the sum of opposite infinities produces {@code NaN}.
      *
      * <p>The operation may be performed in parallel for large matrices.</p>
      *
@@ -3839,6 +3842,9 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * Subtracts each cell of {@code other} from the corresponding cell of this matrix.
      * The matrices must have the same shape. Both inputs remain unchanged.
      * The difference is computed in {@code double} without allocating widened copies of the inputs.
+     * For finite operands, the difference is exact if it fits in the 53 significant bits of a {@code double}.
+     * Otherwise it rounds to the nearest {@code double}, with ties to even.
+     * A {@code NaN} operand or the difference of equal infinities produces {@code NaN}.
      *
      * <p>The operation may be performed in parallel for large matrices.</p>
      *
@@ -3963,8 +3969,8 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * Result cell {@code (i, j)} is the dot product of row {@code i} of this matrix and
      * column {@code j} of {@code other}. Both inputs remain unchanged.
      *
-     * <p>Products and partial sums are accumulated as {@code float}. Since float has limited precision
-     * (~7 decimal digits), accumulated rounding errors may occur for large matrices. Use
+     * <p>Products and partial sums are accumulated as {@code float}, which has limited precision (~7 decimal
+     * digits). Each multiplication and addition can round, so the error can grow with the inner dimension. Use
      * {@link #matrixMultiplyWidened(FloatMatrix)} to accumulate dot products directly in {@code double}
      * precision without allocating intermediate {@link DoubleMatrix} operands.</p>
      *

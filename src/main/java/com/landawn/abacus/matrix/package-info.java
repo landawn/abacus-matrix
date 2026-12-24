@@ -127,11 +127,12 @@
  * exactly one storage cell, and a value transformation visits each cell exactly once on successful completion,
  * whether it runs sequentially or in parallel.</p>
  *
- * <p>Bulk writes accept live rows as inputs. For example, {@code m.setColumn(0, m.rowView(1))} on a
- * square matrix with at least two rows uses the original row values. {@code copyFrom} also handles
- * overlapping source and destination rows, including repeated references to a source row. A
- * contiguous move can copy in the safe direction. Row permutations can be copied in bounded
- * chunks. For other overlaps the operation saves source values needed after a write.
+ * <p>Bulk writes accept live rows as inputs and use the values those rows held when the call began.
+ * For example, {@code m.setColumn(0, m.rowView(1))} on a square matrix with at least two rows copies
+ * the original values of row 1. The same holds for {@code copyFrom} when source and destination rows
+ * overlap or a source row appears more than once. A contiguous move can copy in the safe direction,
+ * and a row permutation can use a bounded buffer. When a copy must proceed in row order, it may
+ * save a prefix of each row at risk of being overwritten. Later reads of the same row share that copy.
  * A reference row with a narrower runtime type can reject a value with {@code ArrayStoreException}.
  * Earlier writes in row-major order remain visible. These guarantees assume that the
  * caller leaves both the matrix and source arrays unchanged during the copy.</p>
@@ -207,8 +208,9 @@
  * example, use {@code ints.rowStreams().mapToInt(row -> row.sum()).toArray()} to store one
  * sum per row without keeping the intermediate streams. For an integer element stream,
  * {@code toIntList()} stores primitive values and {@code toList()} builds a boxed list.
- * The primitive list and array terminal operations on an unmodified matrix element stream
- * check the remaining size before requesting a single Java array.</p>
+ * Calling {@code toArray()} or a primitive list operation such as {@code toIntList()} directly on a
+ * matrix element stream throws {@code IllegalStateException} if more than {@code Integer.MAX_VALUE}
+ * elements remain.</p>
  *
  * <p>Sequential callback-based operations visit elements in the order documented by the method.
  * An operation may execute in parallel

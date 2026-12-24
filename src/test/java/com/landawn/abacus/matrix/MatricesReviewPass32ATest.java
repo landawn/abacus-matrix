@@ -15,6 +15,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import com.landawn.abacus.exception.UncheckedInterruptedException;
 
@@ -150,14 +152,7 @@ class MatricesReviewPass32ATest extends MatrixTestSupport {
         final AtomicBoolean first = new AtomicBoolean(true);
         try {
             assertThrows(UncheckedInterruptedException.class, () -> m.map(v -> {
-                if (first.compareAndSet(true, false)) {
-                    caller.interrupt();
-                    // The wait for this task clears the flag when it notices the interrupt.
-                    final long start = System.nanoTime();
-                    while (caller.isInterrupted() && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(TIMEOUT_SECONDS)) {
-                        Thread.onSpinWait();
-                    }
-                }
+                interruptOnce(caller, first);
                 return ~v;
             }));
         } finally {
@@ -165,5 +160,59 @@ class MatricesReviewPass32ATest extends MatrixTestSupport {
         }
 
         assertEquals(expected, m.map(v -> ~v));
+    }
+
+    @ParameterizedTest
+    @EnumSource(ParallelMode.class)
+    void explicitlySequentialTraversalsPreserveTheInterruptUnderAnyPolicy(final ParallelMode mode) {
+        Matrices.setParallelMode(mode);
+        final IntMatrix m = IntMatrix.wrap(new int[64][64]);
+        final AtomicInteger visits = new AtomicInteger();
+
+        Thread.currentThread().interrupt();
+        try {
+            Matrices.forEachIndices(0, 64, 0, 64, (i, j) -> visits.incrementAndGet(), false);
+            assertTrue(Thread.currentThread().isInterrupted());
+            assertEquals(64 * 64, visits.getAndSet(0));
+            Matrices.forEachCartesianIndices(m, m, (i, j, k) -> visits.incrementAndGet(), false);
+            assertTrue(Thread.currentThread().isInterrupted());
+            assertEquals(64 * 64 * 64, visits.get());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(ParallelMode.class)
+    void interruptingTheCallerFailsAnExplicitlyParallelTraversalUnderAnyPolicy(final ParallelMode mode) {
+        assumeTrue(parallelWorkersAvailable(), "needs parallel workers");
+        Matrices.setParallelMode(mode);
+        final IntMatrix m = IntMatrix.wrap(new int[64][64]);
+        final Thread caller = Thread.currentThread();
+        final AtomicBoolean firstPair = new AtomicBoolean(true);
+        final AtomicBoolean firstTriple = new AtomicBoolean(true);
+        final List<Runnable> traversals = List.of(() -> Matrices.forEachIndices(0, 64, 0, 64, (i, j) -> interruptOnce(caller, firstPair), true),
+                () -> Matrices.forEachCartesianIndices(m, m, (i, j, k) -> interruptOnce(caller, firstTriple), true));
+
+        for (final Runnable traversal : traversals) {
+            try {
+                assertThrows(UncheckedInterruptedException.class, traversal::run);
+                assertTrue(caller.isInterrupted(), "the interrupt status must be restored");
+            } finally {
+                Thread.interrupted();
+            }
+        }
+    }
+
+    /** Interrupts the caller from the first task, and keeps that task running until the waiting caller has noticed. */
+    private static void interruptOnce(final Thread caller, final AtomicBoolean first) {
+        if (first.compareAndSet(true, false)) {
+            caller.interrupt();
+            // The wait for this task clears the flag when it notices the interrupt.
+            final long start = System.nanoTime();
+            while (caller.isInterrupted() && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(TIMEOUT_SECONDS)) {
+                Thread.onSpinWait();
+            }
+        }
     }
 }

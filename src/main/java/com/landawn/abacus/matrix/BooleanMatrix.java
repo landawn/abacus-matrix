@@ -98,7 +98,7 @@ import com.landawn.abacus.util.stream.Stream;
  */
 public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, Stream<Boolean>, Stream<Stream<Boolean>>, BooleanMatrix> {
 
-    /** The shared {@code 0 x 0} boolean matrix returned by {@link #empty()} and public empty-array factories. */
+    /** The shared {@code 0 x 0} boolean matrix returned by {@link #empty()} and operations that produce a {@code 0 x 0} result. */
     private static final BooleanMatrix EMPTY_BOOLEAN_MATRIX = new BooleanMatrix(new boolean[0][0]);
 
     /**
@@ -326,7 +326,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
 
     /**
      * Creates a {@code 1 x columnCount} matrix of random {@code boolean} values using the supplied generator.
-     * Both boolean values are equally likely.
+     * With a uniform generator, both boolean values are equally likely.
      *
      * <p>Each cell uses one call to {@link RandomGenerator#nextBoolean()}
      * from left to right.
@@ -434,7 +434,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
 
     /**
      * Creates a {@code rowCount x columnCount} matrix of random {@code boolean} values using the supplied generator.
-     * Both boolean values are equally likely.
+     * With a uniform generator, both boolean values are equally likely.
      *
      * <p>Each cell uses one call to {@link RandomGenerator#nextBoolean()}
      * in row-major order.
@@ -561,8 +561,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * starts at the upper left and the anti-diagonal starts at the upper right. All other cells
      * contain {@code false}.
      *
-     * <p>At least one array must be non-{@code null}. A {@code null} or empty array leaves
-     * that diagonal unspecified. If both arrays contain elements, they must have equal length
+     * <p>At least one array must be non-{@code null}. A {@code null} or empty array supplies
+     * no values for that diagonal. If both arrays contain elements, they must have equal length
      * and the main diagonal takes precedence at the center of an odd-sized matrix.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -4359,7 +4359,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
              * @throws IllegalStateException if the number of remaining elements exceeds {@link Integer#MAX_VALUE};
              *         no elements are consumed
              * @throws NullPointerException if {@code c} is {@code null}; no elements are consumed
-             * @throws ArrayStoreException if a value cannot be stored in {@code c}; that value remains unconsumed
+             * @throws ArrayStoreException if elements remain and {@code c} cannot hold {@code Boolean} values; no elements are consumed
              */
             @SuppressWarnings("unchecked")
             @Override
@@ -4589,7 +4589,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
              * @throws IllegalStateException if the number of remaining elements exceeds {@link Integer#MAX_VALUE};
              *         no elements are consumed
              * @throws NullPointerException if {@code c} is {@code null}; no elements are consumed
-             * @throws ArrayStoreException if a value cannot be stored in {@code c}; that value remains unconsumed
+             * @throws ArrayStoreException if elements remain and {@code c} cannot hold {@code Boolean} values; no elements are consumed
              */
             @SuppressWarnings("unchecked")
             @Override

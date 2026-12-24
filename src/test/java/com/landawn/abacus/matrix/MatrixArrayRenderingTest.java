@@ -172,6 +172,17 @@ class MatrixArrayRenderingTest extends MatrixTestSupport {
         assertEquals("[[[[...]]]]", matrix.copy().toString());
     }
 
+    @Test
+    void onlyMultilineOutputFormatsArraysHeldByACollection() {
+        final Object cell = java.util.Collections.singletonList(new int[] { 1, 2 });
+        final Matrix<Object> matrix = Matrix.wrap(Object.class, new Object[][] { { cell, new int[] { 3 } } });
+
+        assertEquals("[[" + cell + ", [3]]]", matrix.toString());
+        final StringBuilder output = new StringBuilder();
+        matrix.appendTo(output);
+        assertEquals("[[[1, 2]], [3]]", output.toString());
+    }
+
     private static void assertRendering(final Matrix<Object> matrix, final String cell) {
         final String row = "[" + cell + "]";
         assertEquals("[" + row + "]", matrix.toString());

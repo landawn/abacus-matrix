@@ -669,7 +669,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
 
     /**
      * Creates a {@code 1 x columnCount} matrix of random {@code long} values using the supplied generator.
-     * Values are uniformly distributed over the full {@code long} range.
+     * With a uniform generator, values are uniformly distributed over the full {@code long} range.
      *
      * <p>Each cell uses one call to {@link RandomGenerator#nextLong()}
      * from left to right.
@@ -727,7 +727,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
 
     /**
      * Creates a {@code rowCount x columnCount} matrix of random {@code long} values using the supplied generator.
-     * Values are uniformly distributed over the full {@code long} range.
+     * With a uniform generator, values are uniformly distributed over the full {@code long} range.
      *
      * <p>Each cell uses one call to {@link RandomGenerator#nextLong()}
      * in row-major order.
@@ -970,8 +970,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * starts at the upper left and the anti-diagonal starts at the upper right. All other cells
      * contain {@code 0L}.
      *
-     * <p>At least one array must be non-{@code null}. A {@code null} or empty array leaves
-     * that diagonal unspecified. If both arrays contain elements, they must have equal length
+     * <p>At least one array must be non-{@code null}. A {@code null} or empty array supplies
+     * no values for that diagonal. If both arrays contain elements, they must have equal length
      * and the main diagonal takes precedence at the center of an odd-sized matrix.</p>
      *
      * <p><b>Usage Examples:</b></p>

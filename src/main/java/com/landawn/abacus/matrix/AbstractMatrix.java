@@ -260,7 +260,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
 
     /**
      * Maximum row count for which duplicate-row validation uses an inline pairwise identity scan
-     * instead of allocating a {@link RowIdentityIndex}.
+     * instead of allocating a {@link RowIdentityIndex}. {@code copyFrom} applies the same limit when it
+     * looks for source rows that are also destination rows.
      */
     static final int SMALL_ROW_IDENTITY_SCAN_LIMIT = 16;
 
@@ -320,17 +321,19 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
-     * Returns whether a sequential integral matrix product should use the cache-blocked kernel: when every dimension
-     * reaches {@code minDimension} and the right-hand operand ({@code innerCount x resultColumnCount} elements of
-     * {@code elementBytes} bytes) is at least {@code minRightBytes}.
+     * Returns whether the supplied dimensions and right-hand operand size meet the thresholds
+     * for cache-blocked integral matrix multiplication. Sequential callers pass the actual dimensions.
+     * Parallel callers check for at least 32 rows in a block, then pass {@code max(blockRows, 64)}
+     * so the 64-element minimum applies only to the inner dimension and block width. The size check
+     * counts only the right-hand columns used by the block.
      *
      * <p>While the right-hand matrix stays cache-resident, the plain i-k-j loop, with its longer vectorized {@code j}
      * runs, is faster; tiling only wins once it outgrows the cache, at a size each kernel measures for itself.</p>
      *
-     * @param rowCount the left-hand row count
+     * @param rowCount the actual row count or the adjusted count for a parallel block
      * @param innerCount the shared inner dimension
-     * @param resultColumnCount the result column count
-     * @param minDimension the least size every dimension needs for the kernel's tiles to fill
+     * @param resultColumnCount the number of columns in the result or block
+     * @param minDimension the minimum for each supplied dimension
      * @param elementBytes the size in bytes of one right-hand element
      * @param minRightBytes the smallest right-hand operand, in bytes, for which the kernel pays off
      * @return {@code true} to use the cache-blocked kernel
@@ -582,7 +585,40 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             return;
         }
 
-        copyRowsForward(snapshotRowsIfBackingRows(source, destRowIndex, destColumnIndex), destRowIndex, destColumnIndex, rows, columns);
+        final A[] prepared = snapshotRowsIfBackingRows(source, destRowIndex, destColumnIndex);
+        if (prepared != source && columns > 1) {
+            // Compare before writing. If the outer source is itself overwritten, all saved
+            // prefixes are complete and the ordinary loop must use only the prepared table.
+            for (int i = 0; i < rows; i++) {
+                if (prepared[i] != source[i] && length(prepared[i]) < columns) {
+                    copyRowsForward(prepared, destRowIndex, destColumnIndex, i, columns);
+                    copyRowsWithShortPrefixes(source, prepared, destRowIndex, destColumnIndex, i, rows, columns);
+                    return;
+                }
+            }
+        }
+        copyRowsForward(prepared, destRowIndex, destColumnIndex, rows, columns);
+    }
+
+    /** Each destination row is written once, so the suffix beyond an earlier short write is still live. */
+    private void copyRowsWithShortPrefixes(final A[] source, final A[] prepared, final int start, final int column, final int first, final int rows,
+            final int columns) {
+        for (int i = first; i < rows; i++) {
+            final A row = prepared[i];
+            final int count = Math.min(length(row), columns);
+            if (count == 0) {
+                continue;
+            }
+
+            // The target can be the source table itself, so read the original reference before writing.
+            // Finish both parts in order since a covariant destination can reject a value in either part.
+            final A original = source[i];
+            final A target = a[start + i];
+            System.arraycopy(row, 0, target, column, count);
+            if (count < columns && row != original) {
+                System.arraycopy(original, count, target, column + count, columns - count);
+            }
+        }
     }
 
     /**
@@ -837,7 +873,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @param destRowIndex validated destination row index, inclusive
      * @param destColumnIndex validated destination column index, inclusive
      * @return the original source when no snapshot is needed, otherwise a new outer array holding
-     *         only the source rows that will be copied, with at-risk reads replaced by saved prefixes
+     *         only the source rows that will be copied, with at-risk reads replaced by saved prefixes.
+     *         A replacement shorter than the copy width uses the original row for its untouched suffix.
      * @throws IllegalArgumentException if source is {@code null} and this matrix has backing rows
      */
     final A[] snapshotRowsIfBackingRows(final A[] source, final int destRowIndex, final int destColumnIndex) throws IllegalArgumentException {
@@ -928,7 +965,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @param lastCandidate last source position that could read an overwritten row
      * @param candidates number of such positions after the first write, including repeated reads
      * @param outerSnapshot saved references if the source itself is a destination row, otherwise {@code null}
-     * @return the source or a snapshot that protects unread values during a forward copy
+     * @return the source or saved prefixes to use with the original rows during a forward copy
      */
     final A[] snapshotRowReads(final A[] source, final int destRowIndex, final int destColumnIndex, final int firstWrite, final int lastCandidate,
             final int candidates, final A[] outerSnapshot) {
@@ -986,7 +1023,11 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                 if (snapshot == null) {
                     snapshot = java.util.Arrays.copyOf(source, copiedRows);
                 }
-                snapshot[lastRead] = copyArrayPrefix(target, copiedColumns);
+                // A one-cell write to a wide row need not duplicate the entire row. Stop at the
+                // write's end unless the outer source itself can lose the reference to the live suffix.
+                final int written = Math.min(length(row), copiedColumns);
+                final int prefix = outerSnapshot == null ? Math.min(copiedColumns, destColumnIndex + written) : copiedColumns;
+                snapshot[lastRead] = copyArrayPrefix(target, prefix);
             }
         }
 
@@ -4201,7 +4242,7 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
 
     /**
      * An identity-keyed index of positions in a fixed outer array of rows, used by the duplicate-row
-     * scan and the aliasing snapshot of {@code copyFrom}.
+     * scan and by {@code copyFrom} to permute rows in place or save the values an overlapping copy still needs.
      *
      * <p>It stores {@code position + 1} in an open-addressing {@code int[]} table (0 marks an empty slot)
      * instead of an {@code IdentityHashMap<A, Integer>}, which boxes an {@code Integer} and holds a key

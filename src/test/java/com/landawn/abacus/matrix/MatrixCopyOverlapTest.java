@@ -51,6 +51,7 @@ class MatrixCopyOverlapTest extends MatrixTestSupport {
             final Object[][] rows = new Object[size][size];
             rows[0] = source;
             rows[1][0] = "old";
+            rows[1][size - 1] = "tail";
             source[0] = new Object[] { null, new Object[] { "replacement" } };
             source[1] = new Object[] { "new" };
             source[2] = rows[1];
@@ -60,7 +61,65 @@ class MatrixCopyOverlapTest extends MatrixTestSupport {
 
             assertEquals("new", matrix.get(1, 0));
             assertEquals("old", matrix.get(2, 0));
+            assertEquals("tail", matrix.get(2, size - 1));
         }
+    }
+
+    @Test
+    void shortWritesToWideRowsSaveOnlyThroughTheLastWrittenColumn() {
+        for (final int column : new int[] { 0, 3 }) {
+            final int[][] rows = new int[5][100_000];
+            java.util.Arrays.setAll(rows[0], j -> j + 1);
+            java.util.Arrays.setAll(rows[1], j -> -j - 1);
+            final IntMatrix matrix = IntMatrix.wrap(rows);
+            final int[][] source = { { 99 }, rows[0], null, rows[1], rows[0] };
+            final IntMatrix expected = matrix.copy();
+            expected.copyFrom(0, column, source);
+
+            // The two later reads share a short prefix. Row 1 is overwritten in full from the offset.
+            final int[][] prepared = matrix.snapshotRowsIfBackingRows(source, 0, column);
+            assertEquals(column + 1, prepared[1].length);
+            assertSame(prepared[1], prepared[4]);
+            assertEquals(matrix.columnCount() - column, prepared[3].length);
+            matrix.copyFrom(0, column, source);
+            assertEquals(expected, matrix);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("deprecation") // The narrower destination must be able to reject a Number.
+    void aRejectedStoreInEitherPartOfASavedRowLeavesOnlyEarlierWrites() {
+        for (final int rejected : new int[] { 1, 3 }) {
+            final Number[][] rows = { { 1, 2, 3, 4, 5 }, new Integer[] { 0, 0, 0, 0, 0 }, { 0, 0, 0, 0, 0 } };
+            rows[0][rejected] = 2.5;
+            final Matrix<Number> matrix = new Matrix<>(rows);
+            final Number[][] source = { { 8, 9 }, rows[0], { 10 } };
+
+            assertThrows(ArrayStoreException.class, () -> matrix.copyFrom(source));
+            assertEquals(8, rows[0][0]);
+            assertEquals(9, rows[0][1]);
+            for (int j = 0; j < rows[1].length; j++) {
+                assertEquals(j < rejected ? j + 1 : 0, rows[1][j]);
+            }
+            assertEquals(0, rows[2][0]);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("deprecation") // The outer source array is also a covariant destination row.
+    void replacingTheCurrentSourceEntryDoesNotTurnAShortRowIntoASavedPrefix() {
+        final Object[][] source = new Object[4][];
+        final Object[][] rows = { { 1, 2, 3, 4 }, new Object[4], source, new Object[4] };
+        source[0] = new Object[] { 9 };
+        source[1] = source[3] = rows[0];
+        source[2] = new Object[] { null, null, new Object[] { 8 } };
+        final Matrix<Object> matrix = new Matrix<>(rows);
+
+        matrix.copyFrom(source);
+
+        assertArrayEquals(new Object[] { 1, 2, 3, 4 }, rows[1]);
+        assertArrayEquals(new Object[] { 8 }, source[2]);
+        assertArrayEquals(new Object[] { 1, 2, 3, 4 }, rows[3]);
     }
 
     @Test

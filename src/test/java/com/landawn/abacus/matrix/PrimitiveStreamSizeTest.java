@@ -1,5 +1,6 @@
 package com.landawn.abacus.matrix;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -16,6 +17,7 @@ import com.landawn.abacus.util.stream.DoubleStream;
 import com.landawn.abacus.util.stream.FloatStream;
 import com.landawn.abacus.util.stream.IntStream;
 import com.landawn.abacus.util.stream.LongStream;
+import com.landawn.abacus.util.stream.ObjIteratorEx;
 import com.landawn.abacus.util.stream.ShortStream;
 import com.landawn.abacus.util.stream.Stream;
 
@@ -33,7 +35,30 @@ class PrimitiveStreamSizeTest extends MatrixTestSupport {
         check(DoubleMatrix.wrapResult(repeat(new double[columns]), columns), DoubleStream::toDoubleList);
     }
 
-    // The checked operations consult only the shape. Sharing one row avoids allocating billions of cells.
+    @Test
+    void oversizedReferenceStreamsRejectArraysAndListsWithoutConsumingTheIterator() {
+        final Integer[] row = new Integer[1 << 15];
+        row[row.length - 2] = 7;
+        row[row.length - 1] = 9;
+        final Matrix<Integer> matrix = Matrix.newResult(repeat(row), Integer.class, row.length);
+        check(matrix, Stream::toList);
+
+        // After rejecting an oversized result, the cursor can still skip to the last two cells.
+        try (Stream<Integer> rows = matrix.rowMajorStream();
+             Stream<Integer> columns = matrix.columnMajorStream()) {
+            checkReferenceTail(matrixIterator(rows), new Integer[] { 7, 9 });
+            checkReferenceTail(matrixIterator(columns), new Integer[] { 9, 9 });
+        }
+    }
+
+    private static void checkReferenceTail(final ObjIteratorEx<Integer> iterator, final Integer[] expected) {
+        assertThrows(IllegalStateException.class, () -> iterator.toArray(new Integer[0]));
+        assertThrows(IllegalStateException.class, iterator::toList);
+        iterator.advance((1L << 31) - 2);
+        assertArrayEquals(expected, iterator.toArray(new Integer[0]));
+    }
+
+    // Sharing one row simulates 2^31 cells without allocating billions of elements.
     @SuppressWarnings("unchecked")
     private static <R> R[] repeat(final R row) {
         final R[] rows = (R[]) Array.newInstance(row.getClass(), 1 << 16);

@@ -111,7 +111,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      */
     private static final int BOUND = Character.MAX_VALUE + 1;
 
-    /** The shared {@code 0 x 0} char matrix returned by {@link #empty()} and public empty-array factories. */
+    /** The shared {@code 0 x 0} char matrix returned by {@link #empty()} and operations that produce a {@code 0 x 0} result. */
     private static final CharMatrix EMPTY_CHAR_MATRIX = new CharMatrix(new char[0][0]);
 
     /** Column strip width for {@link #matrixMultiply(CharMatrix)} so active {@code char[]} result slices (~16 KB) stay L1-resident. */
@@ -677,8 +677,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * starts at the upper left and the anti-diagonal starts at the upper right. All other cells
      * contain {@code '\0'}.
      *
-     * <p>At least one array must be non-{@code null}. A {@code null} or empty array leaves
-     * that diagonal unspecified. If both arrays contain elements, they must have equal length
+     * <p>At least one array must be non-{@code null}. A {@code null} or empty array supplies
+     * no values for that diagonal. If both arrays contain elements, they must have equal length
      * and the main diagonal takes precedence at the center of an odd-sized matrix.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -3581,8 +3581,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      *
      * <p><b>&#9888;&#65039; Numeric semantics:</b> this operates on the underlying UTF-16 code-unit values of each
      * {@code char}, not on text. If you want explicit integer arithmetic, use
-     * {@link #matrixMultiplyWidened(CharMatrix)} (or convert with {@link #toLongMatrix()} first; see the
-     * overflow note below for why {@link #toIntMatrix()} is not enough).</p>
+     * {@link #matrixMultiplyWidened(CharMatrix)}, or convert both matrices with {@link #toLongMatrix()} first.
+     * {@link #toIntMatrix()} is not enough, because the product of two code units can exceed the range of {@code int}.</p>
      *
      * <p>For element-wise multiplication, use {@link #zipWith(CharMatrix, Throwables.CharBinaryOperator)}.</p>
      *
@@ -5718,7 +5718,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
     /**
      * Returns a compact diagnostic representation with every UTF-16 code unit quoted and escaped.
      * Printable ASCII characters ({@code 0x20} through {@code 0x7E}) other than {@code '\''} and {@code '\\'}
-     * appear directly; {@code '\''}, {@code '\\'}, common control escapes, and every other code unit use
+     * appear directly; {@code '\''}, {@code '\\'}, common control characters, and every other code unit use
      * Java-style escapes. For example, a newline is rendered as a backslash followed by {@code n},
      * and a surrogate is rendered as a four-digit hexadecimal escape. Any zero-row matrix
      * (including {@code 0 x N} with {@code N > 0}) renders as {@code "[]"}.

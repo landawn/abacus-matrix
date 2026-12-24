@@ -105,9 +105,10 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
     private static final IntMatrix EMPTY_INT_MATRIX = new IntMatrix(new int[0][0]);
 
     /**
-     * The smallest right-hand operand, in bytes, for the cache-blocked sequential {@code matrixMultiply} and
-     * {@code matrixMultiplyWidened} kernels. Below it the plain i-k-j loop measured faster (about 1.2x at {@code 300^3},
-     * 5% at {@code 64 x 512 x 2048}, a 4 MiB right-hand matrix); from 8 MiB the tiled kernels won 1.3-2.2x.
+     * The smallest right-hand operand, in bytes, for the cache-blocked {@code matrixMultiply} and
+     * {@code matrixMultiplyWidened} kernels. A parallel block counts only the columns it computes. Below this size the
+     * plain i-k-j loop measured faster (about 1.2x at {@code 300^3}, 5% at {@code 64 x 512 x 2048}, a 4 MiB right-hand
+     * matrix); from 8 MiB the tiled kernels won 1.3-2.2x.
      */
     private static final long MATRIX_MULTIPLY_TILE_MIN_RIGHT_BYTES = 8L << 20;
 
@@ -585,7 +586,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
 
     /**
      * Creates a {@code 1 x columnCount} matrix of random {@code int} values using the supplied generator.
-     * Values are uniformly distributed over the full {@code int} range.
+     * With a uniform generator, values are uniformly distributed over the full {@code int} range.
      *
      * <p>Each cell uses one call to {@link RandomGenerator#nextInt()}
      * from left to right.
@@ -643,7 +644,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
 
     /**
      * Creates a {@code rowCount x columnCount} matrix of random {@code int} values using the supplied generator.
-     * Values are uniformly distributed over the full {@code int} range.
+     * With a uniform generator, values are uniformly distributed over the full {@code int} range.
      *
      * <p>Each cell uses one call to {@link RandomGenerator#nextInt()}
      * in row-major order.
@@ -886,8 +887,8 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      * starts at the upper left and the anti-diagonal starts at the upper right. All other cells
      * contain {@code 0}.
      *
-     * <p>At least one array must be non-{@code null}. A {@code null} or empty array leaves
-     * that diagonal unspecified. If both arrays contain elements, they must have equal length
+     * <p>At least one array must be non-{@code null}. A {@code null} or empty array supplies
+     * no values for that diagonal. If both arrays contain elements, they must have equal length
      * and the main diagonal takes precedence at the center of an odd-sized matrix.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -4832,8 +4833,8 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
     /**
      * Multiplies this matrix by {@code other} and returns the exact {@code int} product.
      *
-     * <p>Only the completed dot products must fit in an {@code int}. Intermediate sums can exceed
-     * even the {@code long} range and later cancel. For example, multiplying
+     * <p>Only the completed dot products must fit in an {@code int}. Intermediate sums can leave the
+     * {@code int} range, or even the {@code long} range, and later cancel. For example, multiplying
      * {@code [[2000000000, 2000000000, -2000000000]]} by {@code [[1], [1], [1]]} gives
      * {@code [[2000000000]]}, although the first two terms sum to {@code 4000000000}.</p>
      *

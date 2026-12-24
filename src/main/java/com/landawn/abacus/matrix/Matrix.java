@@ -853,8 +853,8 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * starts at the upper left and the anti-diagonal starts at the upper right. All other cells
      * contain {@code null}.
      *
-     * <p>At least one array must be non-{@code null}. A {@code null} or empty array leaves
-     * that diagonal unspecified. If both arrays contain elements, they must have equal length
+     * <p>At least one array must be non-{@code null}. A {@code null} or empty array supplies
+     * no values for that diagonal. If both arrays contain elements, they must have equal length
      * and the main diagonal takes precedence at the center of an odd-sized matrix, even
      * when its center value is {@code null}.</p>
      *
@@ -904,8 +904,8 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * starts at the upper left and the anti-diagonal starts at the upper right. All other cells
      * contain {@code null}.
      *
-     * <p>At least one array must be non-{@code null}. A {@code null} or empty array leaves
-     * that diagonal unspecified. If both arrays contain elements, they must have equal length
+     * <p>At least one array must be non-{@code null}. A {@code null} or empty array supplies
+     * no values for that diagonal. If both arrays contain elements, they must have equal length
      * and the main diagonal takes precedence at the center of an odd-sized matrix, even
      * when its center value is {@code null}.</p>
      *
@@ -6669,6 +6669,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * {@code "[[], []]"} for {@code 2 x 0}).
      * Nested reference arrays are traversed without recursion. A reference to an enclosing array
      * renders as {@code [...]}, and a repeated array outside the current path renders in full.
+     *
+     * <p>Any other value, including a collection, is formatted by its own {@code toString()}.
+     * {@link #println()} and {@link #appendTo(Appendable)} pass such a cell to
+     * {@link N#toString(Object)} instead, which also formats arrays held by a collection.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

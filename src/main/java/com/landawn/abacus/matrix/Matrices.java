@@ -390,7 +390,8 @@ public final class Matrices {
      * @return {@code true} if the product should use the parallel path
      * @throws IllegalArgumentException if the matrix or predicate is null or the number of result columns is negative
      */
-    static boolean shouldRunOuterProductInParallel(final AbstractMatrix<?, ?, ?, ?, ?> m, final int resultColumnCount, final IntPredicate isNonZeroLeft) {
+    static boolean shouldRunOuterProductInParallel(final AbstractMatrix<?, ?, ?, ?, ?> m, final int resultColumnCount, final IntPredicate isNonZeroLeft)
+            throws IllegalArgumentException {
         N.checkArgNotNull(m, cs.m);
         N.checkArgument(resultColumnCount >= 0, AbstractMatrix.MSG_NEGATIVE_DIMENSION, cs.resultColumnCount, resultColumnCount);
         N.checkArgNotNull(isNonZeroLeft, "isNonZeroLeft");
@@ -587,7 +588,7 @@ public final class Matrices {
      * each a group of consecutive full-width rows (group sizes differ by at most one row): one task per
      * row cost more than a narrow row's whole product, so a tall, narrow product ran several times slower
      * than the sequential loop. A product with fewer rows also splits each row into column bands until there are
-     * about that many tasks, so a {@code 1 x 100000} by {@code 100000 x 64} product still runs on
+     * about that many tasks, so a {@code 1 x 100000} by {@code 100000 x 64} double product still runs on
      * several cores. A band is never narrower than {@link #MATRIX_MULTIPLY_MIN_BAND_BYTES}, though:
      * every task rewrites its result cells once per inner index, and two tasks sharing a cache line of
      * a result row make it bounce between cores on each of those writes (8-cell {@code byte} bands
@@ -1473,7 +1474,7 @@ public final class Matrices {
      * @return the wrapper type for a primitive scalar, otherwise {@code elementType}
      * @throws IllegalArgumentException if {@code elementType} is {@code null}, {@code void.class}, or has more than 253 array dimensions
      */
-    static <T> Class<T> normalizeElementType(final Class<T> elementType) {
+    static <T> Class<T> normalizeElementType(final Class<T> elementType) throws IllegalArgumentException {
         final Class<T> normalized = boxScalarType(elementType);
 
         // The JVM counts the two dimensions of T[][] as well as the dimensions of T.
@@ -1681,6 +1682,8 @@ public final class Matrices {
      *     each block is visited in row-major order, and the encounter order across blocks is unspecified.
      *     If parallel streams are unavailable, execution falls back to row-major order.</li>
      * </ul>
+     *
+     * <p>{@link ParallelMode} describes what happens if the calling thread is interrupted during a parallel run.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2457,7 +2460,8 @@ public final class Matrices {
      * parallel loop runs over the larger of {@code i} ({@code a.rowCount}) and {@code j}
      * ({@code b.columnCount}). Each parallel iteration therefore targets an independent set of output
      * cells. If parallel streams are unavailable, sequential execution is used even when
-     * {@code inParallel} is {@code true}.</p>
+     * {@code inParallel} is {@code true}. {@link ParallelMode} describes what happens if the calling thread is
+     * interrupted during a parallel run.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2618,9 +2622,10 @@ public final class Matrices {
      * <p>All inputs are copied into one result allocation in encounter order. For {@link Matrix} inputs
      * whose element types differ, the result's element type is resolved left to right, each step combining
      * the type resolved so far with the next input's element type exactly as the pairwise operation would, so
-     * the final element type can depend on the input order. To choose the result's element type explicitly,
-     * use the overload that takes a target element type. An input with no rows still participates
-     * in shape checks and type inference.</p>
+     * the final element type can depend on the input order. The result's element type can also be
+     * narrower than the static one, so a later write to the result can throw {@link ArrayStoreException}.
+     * To choose the result's element type explicitly, use the overload that takes a target element type.
+     * An input with no rows still participates in shape checks and type inference.</p>
      *
      * <p>A single input is normally copied. When that input is the shared {@link Matrix#empty()}
      * instance, it is returned as-is because it has no mutable cells. A collection of two or more
@@ -2670,9 +2675,10 @@ public final class Matrices {
      * <p>All inputs are copied into one result allocation in encounter order. For {@link Matrix} inputs
      * whose element types differ, the result's element type is resolved left to right, each step combining
      * the type resolved so far with the next input's element type exactly as the pairwise operation would, so
-     * the final element type can depend on the input order. To choose the result's element type explicitly,
-     * use the overload that takes a target element type. An input with no columns still participates
-     * in shape checks and type inference.</p>
+     * the final element type can depend on the input order. The result's element type can also be
+     * narrower than the static one, so a later write to the result can throw {@link ArrayStoreException}.
+     * To choose the result's element type explicitly, use the overload that takes a target element type.
+     * An input with no columns still participates in shape checks and type inference.</p>
      *
      * <p>A single input is normally copied. When that input is the shared {@link Matrix#empty()}
      * instance, it is returned as-is because it has no mutable cells. A collection of two or more
@@ -7411,7 +7417,8 @@ public final class Matrices {
      * <p>An element type that is assignable from every other matrix element type is returned directly.
      * Otherwise this method ranks the types that are assignable from every original matrix element
      * type using the distance-first ranking described by {@link #resolveCommonAssignableType(Class, Class)}.
-     * Considering all inputs together keeps the result independent of matrix order. The result need not be
+     * Considering all inputs together keeps the result independent of matrix order. A type declared by several
+     * matrices counts once. The result need not be
      * the most specific possible common type; {@link Object} is returned when no candidate is selected. Empty matrices
      * participate because their declared runtime element type still constrains the component type
      * of the resulting backing array. When every input element type is a reference-array
@@ -7713,9 +7720,9 @@ public final class Matrices {
      * as the first. The second matrix is verified separately by {@link #checkShapeForZip(AbstractMatrix, AbstractMatrix)}
      * so that each argument is validated in signature order.
      *
-     * @param a the first matrix; must not be {@code null}
+     * @param a the first matrix, already checked against the second
      * @param c the third matrix; must not be {@code null}
-     * @throws IllegalArgumentException if either matrix is {@code null} or their dimensions differ
+     * @throws IllegalArgumentException if {@code c} is {@code null} or its dimensions differ from those of {@code a}
      */
     private static void checkThirdShapeForZip(final AbstractMatrix<?, ?, ?, ?, ?> a, final AbstractMatrix<?, ?, ?, ?, ?> c) throws IllegalArgumentException {
         N.checkArgNotNull(c, cs.c);
