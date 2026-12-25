@@ -20,7 +20,7 @@ class DoubleMatrixReviewPass31Test extends MatrixTestSupport {
         for (int j = 0; j < values.length; j++) {
             assertEquals(values[j], (int) single.get(0, j), "single-row column " + j);
             assertEquals(values[j], (long) multi.get(1, j), "multi-row column " + j);
-            assertEquals((double) values[j], multi.get(0, j), 0.0, "multi-row column " + j);
+            assertEquals(values[j], multi.get(0, j), 0.0, "multi-row column " + j);
         }
 
         // The rendered values used in the Javadoc example.

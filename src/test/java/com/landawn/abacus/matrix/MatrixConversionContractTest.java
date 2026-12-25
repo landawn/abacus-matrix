@@ -73,14 +73,17 @@ class MatrixConversionContractTest extends MatrixTestSupport {
         final char[] chars = { 65000, 42 };
         final int[] ints = { -100_000, 42 };
         final long[] longs = { -100_000_000_000L, 42 };
+        // No float equals -100_000_000_000, so the expected cell is the nearest one, -99_999_997_952. This is a float literal
+        // because widening(...) takes doubles: an IDE cleanup removes a (float) cast there as unnecessary, and the rounding with it.
+        final float roundedLong = -100_000_000_000f;
         final float[] floats = { -1.25f, 4.5f };
 
         return Stream.of(widening("byte to long", bytes, -7, 4, LongMatrix::from), widening("short to long", shorts, -700, 42, LongMatrix::from),
                 widening("char to long", chars, 65000, 42, LongMatrix::from), widening("int to long", ints, -100_000, 42, LongMatrix::from),
                 widening("byte to float", bytes, -7, 4, FloatMatrix::from), widening("short to float", shorts, -700, 42, FloatMatrix::from),
                 widening("char to float", chars, 65000, 42, FloatMatrix::from), widening("int to float", ints, -100_000, 42, FloatMatrix::from),
-                widening("long to float", longs, (float) -100_000_000_000L, 42, FloatMatrix::from),
-                widening("int to double", ints, -100_000, 42, DoubleMatrix::from), widening("long to double", longs, -100_000_000_000L, 42, DoubleMatrix::from),
+                widening("long to float", longs, roundedLong, 42, FloatMatrix::from), widening("int to double", ints, -100_000, 42, DoubleMatrix::from),
+                widening("long to double", longs, -100_000_000_000L, 42, DoubleMatrix::from),
                 widening("float to double", floats, -1.25, 4.5, DoubleMatrix::from));
     }
 

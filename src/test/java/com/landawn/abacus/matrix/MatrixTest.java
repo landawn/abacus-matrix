@@ -28,14 +28,14 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.util.Dataset;
-import com.landawn.abacus.util.Sheet.Point;
 import com.landawn.abacus.util.Sheet;
+import com.landawn.abacus.util.Sheet.Point;
 import com.landawn.abacus.util.Throwables;
+import com.landawn.abacus.util.u;
+import com.landawn.abacus.util.u.Nullable;
 import com.landawn.abacus.util.stream.IntStream;
 import com.landawn.abacus.util.stream.ObjIteratorEx;
 import com.landawn.abacus.util.stream.Stream;
-import com.landawn.abacus.util.u.Nullable;
-import com.landawn.abacus.util.u;
 
 class MatrixTest extends MatrixTestSupport {
 
@@ -8219,7 +8219,7 @@ class MatrixTest extends MatrixTestSupport {
             assertEquals(
                     "Matrix outer array must have exact element type java.lang.String but has java.lang.Object. "
                             + "Use copyOf(Class, Object[][]) to widen covariant input",
-                    assertThrows(IllegalArgumentException.class, () -> new Matrix((Class) String.class, new Object[][] { second })).getMessage());
+                    assertThrows(IllegalArgumentException.class, () -> new Matrix(String.class, new Object[][] { second })).getMessage());
         }
 
         private static <X> Matrix<X> wrapTwoRowsGenerically(final Class<X> elementType, final X[] first, final X[] second) {

@@ -27,14 +27,14 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.util.IntList;
-import com.landawn.abacus.util.Sheet.Point;
 import com.landawn.abacus.util.Sheet;
+import com.landawn.abacus.util.Sheet.Point;
 import com.landawn.abacus.util.Throwables;
+import com.landawn.abacus.util.u;
+import com.landawn.abacus.util.u.OptionalInt;
 import com.landawn.abacus.util.stream.IntIteratorEx;
 import com.landawn.abacus.util.stream.IntStream;
 import com.landawn.abacus.util.stream.ObjIteratorEx;
-import com.landawn.abacus.util.u.OptionalInt;
-import com.landawn.abacus.util.u;
 
 class IntMatrixTest extends MatrixTestSupport {
 
@@ -5279,9 +5279,9 @@ class IntMatrixTest extends MatrixTestSupport {
             final IntMatrix source = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
             final LongMatrix converted = source.toLongMatrix();
             assertEquals(LongMatrix.wrap(new long[][] { { 1, 2 }, { 3, 4 } }), converted);
-            source.set(0, 1, (int) 9);
+            source.set(0, 1, 9);
             assertEquals(2, converted.get(0, 1));
-            converted.set(1, 0, (long) 8);
+            converted.set(1, 0, 8);
             assertEquals(3, source.get(1, 0));
         }
 
@@ -5327,9 +5327,9 @@ class IntMatrixTest extends MatrixTestSupport {
             final IntMatrix source = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
             final FloatMatrix converted = source.toFloatMatrix();
             assertEquals(FloatMatrix.wrap(new float[][] { { 1, 2 }, { 3, 4 } }), converted);
-            source.set(0, 1, (int) 9);
+            source.set(0, 1, 9);
             assertEquals(2, converted.get(0, 1));
-            converted.set(1, 0, (float) 8);
+            converted.set(1, 0, 8);
             assertEquals(3, source.get(1, 0));
         }
 

@@ -222,7 +222,7 @@ class MatrixObjectLayoutTest extends MatrixTestSupport {
     @Test
     @SuppressWarnings("deprecation")
     void anIncompatibleFillIsRejectedOnlyWhenTheResultNeedsIt() {
-        final Matrix<Number> narrow = new Matrix<Number>(new Integer[2][0]);
+        final Matrix<Number> narrow = new Matrix<>(new Integer[2][0]);
         assertEquals(4, narrow.pad(1, 1, 0, 0, 2.5).rowCount());
         assertEquals(3, narrow.resize(0, 3, 2.5).columnCount());
         assertThrows(ArrayStoreException.class, () -> narrow.pad(0, 0, 1, 0, 2.5));

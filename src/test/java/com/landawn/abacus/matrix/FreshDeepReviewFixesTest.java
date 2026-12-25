@@ -151,8 +151,7 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
 
         // Matrices.mapIndices, the other lazy object stream that can exceed an array without backing storage, agrees.
         // (Matrix<T> and BooleanMatrix streams use the same order, but no test heap holds a matrix that large.)
-        assertThrows(IllegalStateException.class,
-                () -> ((ObjIteratorEx<Integer>) Matrices.mapIndices(50_000, 50_000, (i, j) -> i, false).iterator()).toArray((Integer[]) null));
+        assertThrows(IllegalStateException.class, () -> Matrices.mapIndices(50_000, 50_000, (i, j) -> i, false).iterator().toArray((Integer[]) null));
 
         // Incompatible component type must throw ArrayStoreException without consuming elements or allocating len elements.
         final ObjIteratorEx<Point> rowMajor = (ObjIteratorEx<Point>) ((Stream<Point>) rowMajorPointStream.invoke(null, 0, 1000, 1000)).iterator();
@@ -530,7 +529,7 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
         // ofDiagonals(Class, T[], T[]): center cell of antiDiagonal overwritten by mainDiagonal must NOT falsely reject.
         final Object[] mainOk = new Object[] { "a", "center", "c" };
         final Object[] antiBadCenterOnly = new Object[] { "x", 999, "z" };
-        final Matrix<String> diag = ((Matrix<String>) (Matrix) Matrix.ofDiagonals((Class) String.class, mainOk, antiBadCenterOnly));
+        final Matrix<String> diag = (Matrix.ofDiagonals((Class) String.class, mainOk, antiBadCenterOnly));
         assertEquals("center", diag.get(1, 1));
         assertEquals("x", diag.get(0, 2));
         assertEquals("z", diag.get(2, 0));
@@ -1670,7 +1669,7 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
         // Also verify concrete subclass array acceptance (probing first element rather than rejecting subclasses).
         final IntStream sample = IntMatrix.wrap(new int[][] { { 1 } }).rowStreams().findFirst().orElseThrow();
         final IntStream[] typedSubArray = (IntStream[]) Array.newInstance(sample.getClass(), 0);
-        final IntStream[] out = ((ObjIteratorEx<IntStream>) IntMatrix.wrap(new int[][] { { 1 }, { 2 } }).rowStreams().iterator()).toArray(typedSubArray);
+        final IntStream[] out = IntMatrix.wrap(new int[][] { { 1 }, { 2 } }).rowStreams().iterator().toArray(typedSubArray);
         assertEquals(2, out.length);
         assertArrayEquals(new int[] { 1 }, out[0].toArray());
         assertArrayEquals(new int[] { 2 }, out[1].toArray());
@@ -2015,7 +2014,7 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
             final long refs = allocatedBytes(threads, () -> new Object[width].hashCode());
             wide.flatten(); // warm up
             final long flattenBytes = allocatedBytes(threads, wide::flatten);
-            final long toListBytes = allocatedBytes(threads, () -> ((ObjIteratorEx<Integer>) wide.rowMajorStream().iterator()).toList());
+            final long toListBytes = allocatedBytes(threads, () -> wide.rowMajorStream().iterator().toList());
             assertTrue(flattenBytes < refs + refs / 2, "flatten allocated " + flattenBytes + " bytes for a " + refs + "-byte result");
             assertTrue(toListBytes < refs + refs / 2, "toList allocated " + toListBytes + " bytes for a " + refs + "-byte result");
         }
@@ -2152,31 +2151,28 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
     @Test
     @SuppressWarnings("unchecked")
     void mapIndicesBulkOperationsReportAnEarlyMapperFailureOnAHugeGridBeforeAllocating() {
-        final IllegalStateException failure = assertThrows(IllegalStateException.class,
-                () -> ((ObjIteratorEx<Object>) Matrices.mapIndices(1, 30_000_000, (i, j) -> {
-                    throw new IllegalStateException("mapper failed at " + j);
-                }, false).iterator()).toList());
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> Matrices.mapIndices(1, 30_000_000, (i, j) -> {
+            throw new IllegalStateException("mapper failed at " + j);
+        }, false).iterator().toList());
         assertEquals("mapper failed at 0", failure.getMessage());
 
         final com.sun.management.ThreadMXBean threads = allocationBeanOrNull();
 
         if (threads != null) {
-            final long bytes = allocatedBytes(threads,
-                    () -> assertThrows(IllegalStateException.class, () -> ((ObjIteratorEx<Object>) Matrices.mapIndices(1, 30_000_000, (i, j) -> {
-                        throw new IllegalStateException("x");
-                    }, false).iterator()).toList()));
+            final long bytes = allocatedBytes(threads, () -> assertThrows(IllegalStateException.class, () -> Matrices.mapIndices(1, 30_000_000, (i, j) -> {
+                throw new IllegalStateException("x");
+            }, false).iterator().toList()));
             assertTrue(bytes < 4_000_000, "toList reserved " + bytes + " bytes before the first mapper call");
 
             final long intBytes = allocatedBytes(threads,
-                    () -> assertThrows(IllegalStateException.class, () -> ((IntIteratorEx) Matrices.mapIndicesToInt(1, 30_000_000, (i, j) -> {
+                    () -> assertThrows(IllegalStateException.class, () -> Matrices.mapIndicesToInt(1, 30_000_000, (i, j) -> {
                         throw new IllegalStateException("x");
-                    }, false).iterator()).toArray()));
+                    }, false).iterator().toArray()));
             assertTrue(intBytes < 4_000_000, "int toArray reserved " + intBytes + " bytes before the first mapper call");
 
-            final long arrayBytes = allocatedBytes(threads,
-                    () -> assertThrows(IllegalStateException.class, () -> ((ObjIteratorEx<Object>) Matrices.mapIndices(1, 30_000_000, (i, j) -> {
-                        throw new IllegalStateException("x");
-                    }, false).iterator()).toArray(new Object[0])));
+            final long arrayBytes = allocatedBytes(threads, () -> assertThrows(IllegalStateException.class, () -> Matrices.mapIndices(1, 30_000_000, (i, j) -> {
+                throw new IllegalStateException("x");
+            }, false).iterator().toArray(new Object[0])));
             assertTrue(arrayBytes < 4_000_000, "toArray(A[]) reserved " + arrayBytes + " bytes before the first mapper call");
         }
 
@@ -2197,10 +2193,9 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
         }
 
         // A successful call still allocates the result at its exact size (no growth from a smaller initial capacity).
-        assertEquals(List.of(0, 1, 2, 10, 11, 12), ((ObjIteratorEx<Integer>) Matrices.mapIndices(2, 3, (i, j) -> i * 10 + j, false).iterator()).toList());
-        assertArrayEquals(new int[] { 0, 1, 2, 10, 11, 12 },
-                ((IntIteratorEx) Matrices.mapIndicesToInt(2, 3, (i, j) -> i * 10 + j, false).iterator()).toArray());
-        assertArrayEquals(new int[0], ((IntIteratorEx) Matrices.mapIndicesToInt(0, 3, (i, j) -> i, false).iterator()).toArray());
+        assertEquals(List.of(0, 1, 2, 10, 11, 12), Matrices.mapIndices(2, 3, (i, j) -> i * 10 + j, false).iterator().toList());
+        assertArrayEquals(new int[] { 0, 1, 2, 10, 11, 12 }, Matrices.mapIndicesToInt(2, 3, (i, j) -> i * 10 + j, false).iterator().toArray());
+        assertArrayEquals(new int[0], Matrices.mapIndicesToInt(0, 3, (i, j) -> i, false).iterator().toArray());
     }
 
     /**
@@ -2343,7 +2338,7 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
         final Matrix<String> zx3 = Matrix.empty(String.class, 3);
         final Stream<Stream<Point>> emptyColPointStreams = zx3.columnPoints(0, 3);
         assertFalse(retains(emptyColPointStreams, zx3));
-        final Stream<Point>[] colStreamArr = ((ObjIteratorEx<Stream<Point>>) emptyColPointStreams.iterator()).toArray(new Stream[0]);
+        final Stream<Point>[] colStreamArr = emptyColPointStreams.iterator().toArray(new Stream[0]);
         assertEquals(3, colStreamArr.length);
         for (final Stream<Point> inner : colStreamArr) {
             assertEquals(0L, inner.count());
@@ -2437,7 +2432,7 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
         final com.sun.management.ThreadMXBean threads = allocationBeanOrNull();
         if (threads != null) {
             final long bytes = allocatedBytes(threads, () -> assertThrows(ArrayStoreException.class,
-                    () -> ((ObjIteratorEx<Integer>) Matrices.mapIndices(1, 10_000_000, (i, j) -> i + j, false).iterator()).toArray(new String[0])));
+                    () -> Matrices.mapIndices(1, 10_000_000, (i, j) -> i + j, false).iterator().toArray(new String[0])));
             assertTrue(bytes < 512_000, "mapIndices.toArray(String[]) allocated " + bytes + " bytes before checking compatibility");
         }
 
@@ -2793,7 +2788,7 @@ class FreshDeepReviewFixesTest extends MatrixTestSupport {
         assertEquals(FloatMatrix.wrap(new float[][] { { -32_768.0f, 0.0f, 32_767.0f } }),
                 FloatMatrix.from(new short[][] { { Short.MIN_VALUE, 0, Short.MAX_VALUE } }));
         assertEquals(FloatMatrix.wrap(new float[][] { { 0.0f, 65.0f, 65_535.0f } }), FloatMatrix.from(new char[][] { { '\0', 'A', '\uFFFF' } }));
-        assertEquals(FloatMatrix.wrap(new float[][] { { -1_000_000_000_000L, (float) Long.MAX_VALUE } }),
+        assertEquals(FloatMatrix.wrap(new float[][] { { -1_000_000_000_000L, Long.MAX_VALUE } }),
                 under(ParallelMode.FORCE_ON, () -> FloatMatrix.from(new long[][] { { -1_000_000_000_000L, Long.MAX_VALUE } })));
         assertSame(FloatMatrix.empty(), FloatMatrix.from(new long[0][0]));
         assertSame(FloatMatrix.empty(), FloatMatrix.from(new byte[0][0]));

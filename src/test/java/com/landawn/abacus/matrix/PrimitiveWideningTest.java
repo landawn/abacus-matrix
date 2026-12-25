@@ -53,7 +53,7 @@ class PrimitiveWideningTest extends MatrixTestSupport {
         final long[] longs = singleColumn ? new long[] { aboveHalfway }
                 : new long[] { Long.MIN_VALUE, -aboveHalfway, (1L << 53) + 1, aboveHalfway, Long.MAX_VALUE };
         final LongMatrix longMatrix = LongMatrix.copyOf(longs, longs);
-        assertEquals((float) aboveHalfway, FloatMatrix.from(longs).get(0, singleColumn ? 0 : 3));
+        assertEquals(aboveHalfway, FloatMatrix.from(longs).get(0, singleColumn ? 0 : 3));
         check(longs, FloatMatrix.from(longs, longs), longMatrix.toFloatMatrix());
         check(longs, DoubleMatrix.from(longs, longs), longMatrix.toDoubleMatrix());
 

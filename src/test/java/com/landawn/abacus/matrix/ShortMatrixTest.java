@@ -27,15 +27,15 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
-import com.landawn.abacus.util.Sheet.Point;
 import com.landawn.abacus.util.Sheet;
+import com.landawn.abacus.util.Sheet.Point;
 import com.landawn.abacus.util.ShortList;
 import com.landawn.abacus.util.Throwables;
+import com.landawn.abacus.util.u.OptionalShort;
 import com.landawn.abacus.util.stream.ObjIteratorEx;
 import com.landawn.abacus.util.stream.ShortIteratorEx;
 import com.landawn.abacus.util.stream.ShortStream;
 import com.landawn.abacus.util.stream.Stream;
-import com.landawn.abacus.util.u.OptionalShort;
 
 class ShortMatrixTest extends MatrixTestSupport {
 
@@ -5248,7 +5248,7 @@ class ShortMatrixTest extends MatrixTestSupport {
             assertEquals(IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } }), converted);
             source.set(0, 1, (short) 9);
             assertEquals(2, converted.get(0, 1));
-            converted.set(1, 0, (int) 8);
+            converted.set(1, 0, 8);
             assertEquals(3, source.get(1, 0));
         }
 
@@ -5291,7 +5291,7 @@ class ShortMatrixTest extends MatrixTestSupport {
             assertEquals(LongMatrix.wrap(new long[][] { { 1, 2 }, { 3, 4 } }), converted);
             source.set(0, 1, (short) 9);
             assertEquals(2, converted.get(0, 1));
-            converted.set(1, 0, (long) 8);
+            converted.set(1, 0, 8);
             assertEquals(3, source.get(1, 0));
         }
 
@@ -5350,7 +5350,7 @@ class ShortMatrixTest extends MatrixTestSupport {
             assertEquals(FloatMatrix.wrap(new float[][] { { 1, 2 }, { 3, 4 } }), converted);
             source.set(0, 1, (short) 9);
             assertEquals(2, converted.get(0, 1));
-            converted.set(1, 0, (float) 8);
+            converted.set(1, 0, 8);
             assertEquals(3, source.get(1, 0));
         }
 
@@ -5392,7 +5392,7 @@ class ShortMatrixTest extends MatrixTestSupport {
             assertEquals(DoubleMatrix.wrap(new double[][] { { 1, 2 }, { 3, 4 } }), converted);
             source.set(0, 1, (short) 9);
             assertEquals(2, converted.get(0, 1));
-            converted.set(1, 0, (double) 8);
+            converted.set(1, 0, 8);
             assertEquals(3, source.get(1, 0));
         }
 

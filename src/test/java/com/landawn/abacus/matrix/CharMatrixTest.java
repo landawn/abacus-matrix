@@ -32,11 +32,11 @@ import org.junit.jupiter.params.provider.ValueSource;
 import com.landawn.abacus.util.CharList;
 import com.landawn.abacus.util.Sheet.Point;
 import com.landawn.abacus.util.Throwables;
+import com.landawn.abacus.util.u.OptionalChar;
 import com.landawn.abacus.util.stream.CharIteratorEx;
 import com.landawn.abacus.util.stream.CharStream;
 import com.landawn.abacus.util.stream.ObjIteratorEx;
 import com.landawn.abacus.util.stream.Stream;
-import com.landawn.abacus.util.u.OptionalChar;
 
 class CharMatrixTest extends MatrixTestSupport {
 

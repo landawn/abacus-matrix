@@ -1966,7 +1966,7 @@ public class FreshDeepReviewRound2Test extends TestBase {
                 }
                 totalCovered.addAndGet(bandSum);
             });
-            assertEquals((long) nearMaxCols, totalCovered.get());
+            assertEquals(nearMaxCols, totalCovered.get());
         }
 
         // 4. Packed matrix-vector chunk progression using production Matrices.nextChunkEnd near Integer.MAX_VALUE:

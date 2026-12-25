@@ -140,9 +140,9 @@ class FloatingPointVectorProductTest extends MatrixTestSupport {
         final DoubleMatrix widened = matrix.matrixMultiplyWidened(column);
         final DoubleMatrix doubles = matrix.toDoubleMatrix().matrixMultiply(column.toDoubleMatrix());
         for (int i = 0; i < rows; i++) {
-            assertEquals((float) i, product.get(i, 0));
-            assertEquals((double) i, widened.get(i, 0));
-            assertEquals((double) i, doubles.get(i, 0));
+            assertEquals(i, product.get(i, 0));
+            assertEquals(i, widened.get(i, 0));
+            assertEquals(i, doubles.get(i, 0));
         }
     }
 

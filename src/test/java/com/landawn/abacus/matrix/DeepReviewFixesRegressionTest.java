@@ -1188,19 +1188,19 @@ class DeepReviewFixesRegressionTest extends MatrixTestSupport {
 
         // Destination array aliases a backing row in mainDiagonal / antiDiagonal / rowMajor / columnMajor / columnStreams.
         final Object[] diagTarget = m.rowView(0);
-        final Object[] diagOut = ((ObjIteratorEx<Object>) m.mainDiagonalStream().iterator()).toArray(diagTarget);
+        final Object[] diagOut = m.mainDiagonalStream().iterator().toArray(diagTarget);
         assertSame(diagTarget, diagOut);
         assertArrayEquals(new Object[] { "a", "e", "i" }, diagOut);
 
         final Matrix<Object> m2 = Matrix.wrap(Object.class, new Object[][] { { "a", "b", "c" }, { "d", "e", "f" }, { "g", "h", "i" } });
         final Object[] antiTarget = m2.rowView(0);
-        final Object[] antiOut = ((ObjIteratorEx<Object>) m2.antiDiagonalStream().iterator()).toArray(antiTarget);
+        final Object[] antiOut = m2.antiDiagonalStream().iterator().toArray(antiTarget);
         assertSame(antiTarget, antiOut);
         assertArrayEquals(new Object[] { "c", "e", "g" }, antiOut);
 
         final Matrix<Object> m3 = Matrix.wrap(Object.class, new Object[][] { { "a", "b", "c" }, { "d", "e", "f" }, { "g", "h", "i" } });
         final Object[] colTarget = m3.rowView(0);
-        final Object[] colOut = ((ObjIteratorEx<Object>) m3.columnStreams(1, 2).iterator().next().iterator()).toArray(colTarget);
+        final Object[] colOut = m3.columnStreams(1, 2).iterator().next().iterator().toArray(colTarget);
         assertSame(colTarget, colOut);
         assertArrayEquals(new Object[] { "b", "e", "h" }, colOut);
 
