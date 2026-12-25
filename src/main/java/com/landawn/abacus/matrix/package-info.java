@@ -109,8 +109,8 @@
  * the matrix and vice versa, but replacing a whole row in either outer array is not.
  * {@link com.landawn.abacus.matrix.Matrix#wrap(Class, Object[][])} does the same, as do the primitive
  * {@code wrap(...)} factories when the input has at least one row. A primitive {@code wrap(...)} factory
- * canonicalizes a zero-row input to its shared {@code 0 x 0} singleton, so the caller's empty outer-array
- * identity is not retained. Primitive {@code copyOf(...)} factories do the same for zero-row inputs and copy
+ * canonicalizes a zero-row input to its shared {@code 0 x 0} singleton instead of allocating a new matrix
+ * instance. Primitive {@code copyOf(...)} factories do the same for zero-row inputs and copy
  * every row of non-empty inputs. {@link com.landawn.abacus.matrix.Matrix#copyOf(Class, Object[][])} always creates an
  * independent outer array and independently copies every row, including a new outer array for a zero-row input.
  * Use {@code copyOf(...)} to copy an input array or {@link com.landawn.abacus.matrix.AbstractMatrix#copy()} to copy a matrix. For reference matrices,

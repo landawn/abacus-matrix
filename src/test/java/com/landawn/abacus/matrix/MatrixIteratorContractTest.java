@@ -1000,7 +1000,9 @@ class MatrixIteratorContractTest extends MatrixTestSupport {
         @Test
         void bothOrdersCountMoreThanIntMaxAndRejectOversizedArraysAndPrimitiveLists() {
             final int columns = 1 << 15;
-            check(BooleanMatrix.wrapResult(repeat(new boolean[columns]), columns), Stream::toList);
+            final BooleanMatrix booleans = BooleanMatrix.wrapResult(repeat(new boolean[columns]), columns);
+            check(booleans, Stream::toList);
+            check(booleans, stream -> stream.toArray(Boolean[]::new));
             check(ByteMatrix.wrapResult(repeat(new byte[columns]), columns), ByteStream::toByteList);
             check(CharMatrix.wrapResult(repeat(new char[columns]), columns), CharStream::toCharList);
             check(ShortMatrix.wrapResult(repeat(new short[columns]), columns), ShortStream::toShortList);
@@ -1017,12 +1019,28 @@ class MatrixIteratorContractTest extends MatrixTestSupport {
             row[row.length - 1] = 9;
             final Matrix<Integer> matrix = Matrix.newResult(repeat(row), Integer.class, row.length);
             check(matrix, Stream::toList);
+            check(matrix, stream -> stream.toArray(Integer[]::new));
 
             // After rejecting an oversized result, the cursor can still skip to the last two cells.
             try (Stream<Integer> rows = matrix.rowMajorStream();
                  Stream<Integer> columns = matrix.columnMajorStream()) {
                 checkReferenceTail(matrixIterator(rows), new Integer[] { 7, 9 });
                 checkReferenceTail(matrixIterator(columns), new Integer[] { 9, 9 });
+            }
+        }
+
+        @Test
+        void oversizedPointStreamsRejectArraysAndLists() {
+            final int columns = 1 << 15;
+            final BooleanMatrix matrix = BooleanMatrix.wrapResult(repeat(new boolean[columns]), columns);
+            final List<Supplier<Stream<Point>>> streams = List.of(matrix::rowMajorPoints, () -> matrix.rowMajorPoints(0, matrix.rowCount()),
+                    matrix::columnMajorPoints, () -> matrix.columnMajorPoints(0, columns));
+
+            for (final Supplier<Stream<Point>> points : streams) {
+                assertEquals(1L << 31, points.get().count());
+                assertThrows(IllegalStateException.class, () -> points.get().toArray());
+                assertThrows(IllegalStateException.class, () -> points.get().toArray(Point[]::new));
+                assertThrows(IllegalStateException.class, () -> points.get().toList());
             }
         }
     }

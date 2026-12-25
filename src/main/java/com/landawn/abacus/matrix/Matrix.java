@@ -238,7 +238,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * such as {@code new Integer[columnCount]} for each row in {@link IntMatrix#boxed()} --
      * so ownership, rectangularity, and distinct row identities are guaranteed by construction.
      * Unlike the primitive variants' {@code wrapResult},
-     * this does <b>not</b> canonicalise a {@code 0 x 0} result to {@link #empty()}, because that
+     * this does <b>not</b> canonicalize a {@code 0 x 0} result to {@link #empty()}, because that
      * singleton is {@code Object}-typed and would discard the result's element type.</p>
      *
      * @param <T> the element type
@@ -268,7 +268,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      */
     @SuppressWarnings("unchecked")
     private Matrix(final T[][] a, final Class<T> explicitElementType, final int columnCount) throws IllegalArgumentException {
-        // Normalise here rather than at each call site: `int.class` has static type Class<Integer>, so
+        // Normalize here rather than at each call site: `int.class` has static type Class<Integer>, so
         // mapToObj(fn, int.class) compiles, and the backing array really holds Integers. Storing the
         // unwrapped type would make elementType disagree with arrayType and every method that allocates
         // a row from elementType would fail with ClassCastException deep inside copy()/transpose()/...
@@ -2029,7 +2029,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * }</pre>
      *
      * @param <E> the type of exception the mapper may throw
-     * @param mapper the function to apply to each cell value, which may be {@code null}
+     * @param mapper the function to apply to each cell value (cell values may be {@code null})
      * @return a matrix of the mapped values with the same shape as this matrix
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @throws E if {@code mapper} throws while mapping a cell
@@ -2074,7 +2074,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      *
      * @param <R> the element type of the result
      * @param <E> the type of exception the mapper may throw
-     * @param mapper the function to apply to each cell value, which may be {@code null}
+     * @param mapper the function to apply to each cell value (cell values may be {@code null})
      * @param targetElementType the runtime element type for the result, with primitive scalar types
      *        normalized to their wrapper classes
      * @return a matrix of the mapped values with the same shape as this matrix
@@ -2177,7 +2177,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * }</pre>
      *
      * @param <E> the type of exception the mapper may throw
-     * @param mapper the function to apply to each cell value, which may be {@code null}
+     * @param mapper the function to apply to each cell value (cell values may be {@code null})
      * @return a matrix of the mapped values with the same shape as this matrix,
      *         or {@link BooleanMatrix#empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
@@ -2255,7 +2255,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * }</pre>
      *
      * @param <E> the type of exception the mapper may throw
-     * @param mapper the function to apply to each cell value, which may be {@code null}
+     * @param mapper the function to apply to each cell value (cell values may be {@code null})
      * @return a matrix of the mapped values with the same shape as this matrix,
      *         or {@link ByteMatrix#empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
@@ -2335,7 +2335,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * }</pre>
      *
      * @param <E> the type of exception the mapper may throw
-     * @param mapper the function to apply to each cell value, which may be {@code null}
+     * @param mapper the function to apply to each cell value (cell values may be {@code null})
      * @return a matrix of the mapped values with the same shape as this matrix,
      *         or {@link CharMatrix#empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
@@ -2413,7 +2413,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * }</pre>
      *
      * @param <E> the type of exception the mapper may throw
-     * @param mapper the function to apply to each cell value, which may be {@code null}
+     * @param mapper the function to apply to each cell value (cell values may be {@code null})
      * @return a matrix of the mapped values with the same shape as this matrix,
      *         or {@link ShortMatrix#empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
@@ -2492,7 +2492,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * }</pre>
      *
      * @param <E> the type of exception the mapper may throw
-     * @param mapper the function to apply to each cell value, which may be {@code null}
+     * @param mapper the function to apply to each cell value (cell values may be {@code null})
      * @return a matrix of the mapped values with the same shape as this matrix,
      *         or {@link IntMatrix#empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
@@ -2570,7 +2570,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * }</pre>
      *
      * @param <E> the type of exception the mapper may throw
-     * @param mapper the function to apply to each cell value, which may be {@code null}
+     * @param mapper the function to apply to each cell value (cell values may be {@code null})
      * @return a matrix of the mapped values with the same shape as this matrix,
      *         or {@link LongMatrix#empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
@@ -2648,7 +2648,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * }</pre>
      *
      * @param <E> the type of exception the mapper may throw
-     * @param mapper the function to apply to each cell value, which may be {@code null}
+     * @param mapper the function to apply to each cell value (cell values may be {@code null})
      * @return a matrix of the mapped values with the same shape as this matrix,
      *         or {@link FloatMatrix#empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
@@ -2727,7 +2727,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * }</pre>
      *
      * @param <E> the type of exception the mapper may throw
-     * @param mapper the function to apply to each cell value, which may be {@code null}
+     * @param mapper the function to apply to each cell value (cell values may be {@code null})
      * @return a matrix of the mapped values with the same shape as this matrix,
      *         or {@link DoubleMatrix#empty()} for a {@code 0 x 0} result
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
@@ -3064,7 +3064,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * Rows and columns can grow or shrink independently. Excess rows are removed from the bottom
      * and excess columns from the right. New cells are filled with {@code defaultValue}.
      *
-     * <p>Use {@link #pad(int, int, int, int)} to add a border without discarding any cells.</p>
+     * <p>Use {@link #pad(int, int, int, int, Object)} to add a border without discarding any cells.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3154,7 +3154,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * The original cell at {@code (i, j)} appears at {@code (padTop + i, padLeft + j)}.
      * All original cells are preserved. New cells are filled with {@code defaultValue}.
      *
-     * <p>Use {@link #resize(int, int)} to specify the dimensions of the result directly.</p>
+     * <p>Use {@link #resize(int, int, Object)} to specify the dimensions of the result directly.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5704,7 +5704,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      *
      * @param columnNames the collection of names to assign to the resulting Dataset columns; the collection must be
      *        non-{@code null}, each name must be non-{@code null}, non-empty, and unique, and the collection size must equal
-     *        {@code columnCount}. An empty collection is valid only for a {@code 0x0} matrix; a matrix with rows but
+     *        {@code columnCount}. An empty collection is valid only for a {@code 0 x 0} matrix; a matrix with rows but
      *        zero columns cannot be converted at all
      * @return a Dataset containing the matrix data with the specified column names
      *         (one row per matrix row)

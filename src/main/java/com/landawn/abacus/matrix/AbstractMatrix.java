@@ -592,19 +592,11 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             return;
         }
 
-        final A[] prepared = snapshotRowsIfBackingRows(source, destRowIndex, destColumnIndex);
-        if (prepared != source && columns > 1) {
-            // Compare before writing. If the outer source is itself overwritten, all saved
-            // prefixes are complete and the ordinary loop must use only the prepared table.
-            for (int i = 0; i < rows; i++) {
-                if (prepared[i] != source[i] && length(prepared[i]) < columns) {
-                    copyRowsForward(prepared, destRowIndex, destColumnIndex, i, columns);
-                    copyRowsWithShortPrefixes(source, prepared, destRowIndex, destColumnIndex, i, rows, columns);
-                    return;
-                }
-            }
-        }
-        copyRowsForward(prepared, destRowIndex, destColumnIndex, rows, columns);
+        // Prepare and copy the rows in one pass, since a short saved prefix also needs its original
+        // row for the suffix. The pass uses a private row table if the copy would overwrite unread
+        // entries of the source array, or if it detects that the number of possible reads changed.
+        // The latter only guards the read index. Callers must still leave the source unchanged.
+        snapshotRows(source, destRowIndex, destColumnIndex, true);
     }
 
     /** Each destination row is written once, so the suffix beyond an earlier short write is still live. */
@@ -900,9 +892,12 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
-     * Prepares the source rows used by a bounded, top-to-bottom {@code copyFrom} operation.
-     * Only a read after a potentially overlapping write needs a saved prefix. Repeated reads
-     * after that write share one prefix. Rows outside the copied range are ignored.
+     * Prepares the source rows for a bounded, top-to-bottom copy without copying them. Only tests
+     * call this method, to check which rows are saved. {@code copyFrom} prepares and copies the rows
+     * in one pass.
+     *
+     * <p>Only a read after a potentially overlapping write needs a saved prefix. Repeated reads
+     * after that write share one prefix. Rows outside the copied range are ignored.</p>
      *
      * <p>The caller validates the destination indices before invoking this helper. When all aliases
      * are at their own destination positions, {@link System#arraycopy} handles any overlap within
@@ -916,11 +911,30 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @return the original source when no snapshot is needed, otherwise a new outer array holding
      *         only the source rows that will be copied, with at-risk reads replaced by saved prefixes.
      *         A replacement shorter than the copy width uses the original row for its untouched suffix.
+     *         Replacements have the full copy width if they were prepared from a private row table,
+     *         since the caller cannot read the original rows from that table.
      * @throws IllegalArgumentException if source is {@code null} and this matrix has backing rows
      */
     final A[] snapshotRowsIfBackingRows(final A[] source, final int destRowIndex, final int destColumnIndex) throws IllegalArgumentException {
+        return snapshotRows(source, destRowIndex, destColumnIndex, false);
+    }
+
+    /**
+     * Prepares the source rows for an ordered copy, and copies them if requested. Uses a private copy
+     * of the source array if the ordered copy would overwrite its unread entries.
+     *
+     * @param source source rows, possibly containing {@code null}; may itself be {@code null} only
+     *        when this matrix has no rows
+     * @param destRowIndex validated destination row index, inclusive
+     * @param destColumnIndex validated destination column index, inclusive
+     * @param copy {@code true} to copy the rows into this matrix, or {@code false} to only prepare them
+     * @return {@code null} if {@code copy} is {@code true}, otherwise the source or saved prefixes to use
+     *         with the original rows during a forward copy
+     * @throws IllegalArgumentException if source is {@code null} and this matrix has backing rows
+     */
+    private A[] snapshotRows(final A[] source, final int destRowIndex, final int destColumnIndex, final boolean copy) throws IllegalArgumentException {
         if (a.length == 0) {
-            return source;
+            return copy ? null : source;
         }
 
         N.checkArgNotNull(source, cs.source);
@@ -928,7 +942,10 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
         final int copiedColumns = columnCount - destColumnIndex;
 
         if (copiedRows <= 1 || copiedColumns == 0) {
-            return source;
+            if (copy && copiedRows > 0 && copiedColumns > 0) {
+                copyRowsForward(source, destRowIndex, destColumnIndex, copiedRows, copiedColumns);
+            }
+            return copy ? null : source;
         }
 
         A[] snapshot = null;
@@ -947,10 +964,41 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             }
         }
 
+        if (snapshot != null) {
+            // Read only from the private table, since the copy overwrites the source array. The table
+            // keeps the original rows, so a copy made here needs only short prefixes. A caller that
+            // only prepares the rows does not get the table and needs full-width rows instead.
+            return snapshotRowsWithPolicy(snapshot, destRowIndex, destColumnIndex, copiedRows, copiedColumns, copy, copy);
+        }
+
+        return snapshotRowsWithPolicy(source, destRowIndex, destColumnIndex, copiedRows, copiedColumns, true, copy);
+    }
+
+    /**
+     * Prepares the rows of a source array whose unread entries the ordered copy does not overwrite,
+     * and copies them if requested. Skips the snapshot if no write can change a later read.
+     *
+     * @param source the caller's source array or a private copy of it
+     * @param destRowIndex first destination row
+     * @param destColumnIndex first destination column
+     * @param copiedRows number of rows to copy; at least two
+     * @param copiedColumns number of columns that fit at the destination; must be positive
+     * @param allowShortPrefixes {@code true} to save only up to the end of the write that puts a row at
+     *        risk, or {@code false} to save the full copy width
+     * @param copy {@code true} to copy the rows into this matrix, or {@code false} to only prepare them
+     * @return {@code null} if {@code copy} is {@code true}, otherwise the source or saved prefixes to use
+     *         with the original rows during a forward copy
+     */
+    private A[] snapshotRowsWithPolicy(final A[] source, final int destRowIndex, final int destColumnIndex, final int copiedRows, final int copiedColumns,
+            final boolean allowShortPrefixes, final boolean copy) {
         // The source prefix [0, copiedColumns) is disjoint from every row write in this case.
         // The outer array above is different: its unread references can extend beyond that prefix.
         if (destColumnIndex >= copiedColumns) {
-            return snapshot == null ? source : snapshot;
+            if (copy) {
+                copyRowsForward(source, destRowIndex, destColumnIndex, copiedRows, copiedColumns);
+                return null;
+            }
+            return source;
         }
 
         if (copiedRows > SMALL_ROW_IDENTITY_SCAN_LIMIT && destRowIndex + copiedRows < rowCount) {
@@ -958,7 +1006,11 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             // compare by identity, so this shallow range comparison needs no identity table.
             final int start = lastIndexOfRow(a, source[0], destRowIndex + 1, Math.min(destRowIndex + copiedRows, rowCount - copiedRows + 1));
             if (start >= 0 && java.util.Arrays.equals(a, start, start + copiedRows, source, 0, copiedRows)) {
-                return snapshot == null ? source : snapshot;
+                if (copy) {
+                    copyRowsForward(source, destRowIndex, destColumnIndex, copiedRows, copiedColumns);
+                    return null;
+                }
+                return source;
             }
         }
 
@@ -969,7 +1021,11 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                 i++;
             }
             if (i == copiedRows) {
-                return snapshot == null ? source : snapshot;
+                if (copy) {
+                    copyRowsForward(source, destRowIndex, destColumnIndex, copiedRows, copiedColumns);
+                    return null;
+                }
+                return source;
             }
         }
 
@@ -990,14 +1046,27 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
         }
 
         if (candidates == 0) {
-            return snapshot == null ? source : snapshot;
+            if (copy) {
+                copyRowsForward(source, destRowIndex, destColumnIndex, copiedRows, copiedColumns);
+                return null;
+            }
+            return source;
         }
 
-        return snapshotRowReads(source, destRowIndex, destColumnIndex, firstWrite, lastCandidate, candidates, snapshot);
+        return snapshotRowReads(source, destRowIndex, destColumnIndex, firstWrite, lastCandidate, candidates, allowShortPrefixes, copy);
     }
 
     /**
-     * Saves the prefixes at risk between the first write and the last possible aliased read.
+     * Saves the prefixes at risk between the first write and the last possible aliased read,
+     * and copies the rows if requested.
+     *
+     * <p>If the source array is itself a destination row and writing that row could overwrite
+     * unread row references, the caller must pass a private copy of the array. The caller can
+     * use the original array if the write reaches only references already read, including the
+     * current one.</p>
+     *
+     * <p>If this method detects a count mismatch while indexing possible reads, it retries
+     * once with a private copy of the source array.</p>
      *
      * @param source source rows for the ordered copy
      * @param destRowIndex first destination row
@@ -1005,11 +1074,15 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @param firstWrite first source position that could change a destination row
      * @param lastCandidate last source position that could read an overwritten row
      * @param candidates number of such positions after the first write, including repeated reads
-     * @param outerSnapshot saved references if the source itself is a destination row, otherwise {@code null}
-     * @return the source or saved prefixes to use with the original rows during a forward copy
+     * @param allowShortPrefixes {@code true} to save only up to the end of the write that puts a row at
+     *        risk, or {@code false} to save the full copy width. A retry saves short prefixes only if it
+     *        also copies the rows.
+     * @param copy {@code true} to copy the rows into this matrix, or {@code false} to only prepare them
+     * @return {@code null} if {@code copy} is {@code true}, otherwise the source or saved prefixes to use
+     *         with the original rows during a forward copy
      */
     final A[] snapshotRowReads(final A[] source, final int destRowIndex, final int destColumnIndex, final int firstWrite, final int lastCandidate,
-            final int candidates, final A[] outerSnapshot) {
+            final int candidates, final boolean allowShortPrefixes, final boolean copy) {
         final int copiedRows = Math.min(rowCount - destRowIndex, source.length);
         final int copiedColumns = columnCount - destColumnIndex;
 
@@ -1036,12 +1109,16 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             if (count != candidates) {
                 // A changed source invalidates the read index. Recount once on a private
                 // row table so the retry cannot outgrow its index, even if replacements continue.
-                final A[] stable = outerSnapshot == null ? java.util.Arrays.copyOf(source, copiedRows) : outerSnapshot;
-                return snapshotRowsIfBackingRows(stable, destRowIndex, destColumnIndex);
+                // A copy made here reads the suffix after a short prefix from this table. A caller that
+                // only prepares the rows does not get the table, and the changed source may no longer
+                // hold the original row, so save full-width rows for it.
+                final A[] stable = java.util.Arrays.copyOf(source, copiedRows);
+                return snapshotRowsWithPolicy(stable, destRowIndex, destColumnIndex, copiedRows, copiedColumns, copy, copy);
             }
         }
 
-        A[] snapshot = outerSnapshot;
+        A[] snapshot = null;
+        int firstShortPrefix = copiedRows;
         for (int i = firstWrite; i < lastCandidate; i++) {
             final A row = source[i];
             final int destination = destRowIndex + i;
@@ -1054,7 +1131,13 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             if (snapshot != null && repeatedReads && row != a[destination] && length(row) == columnCount) {
                 final int lastRead = reads == null ? lastIndexOfRow(source, row, scanStart, lastCandidate + 1) : reads.indexOf(row);
                 if (lastRead > i) {
-                    snapshot[i] = snapshot[lastRead];
+                    final A saved = snapshot[lastRead];
+                    snapshot[i] = saved;
+                    // `row` has length == columnCount >= copiedColumns, so a shorter cached entry is
+                    // always a saved short prefix from an earlier write to that backing row.
+                    if (allowShortPrefixes && length(saved) < copiedColumns && i < firstShortPrefix) {
+                        firstShortPrefix = i;
+                    }
                 }
             }
 
@@ -1065,14 +1148,27 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                     snapshot = java.util.Arrays.copyOf(source, copiedRows);
                 }
                 // A one-cell write to a wide row need not duplicate the entire row. Stop at the
-                // write's end unless the outer source itself can lose the reference to the live suffix.
+                // write's end if the copy can still read the untouched suffix from the original row.
                 final int written = Math.min(length(row), copiedColumns);
-                final int prefix = outerSnapshot == null ? Math.min(copiedColumns, destColumnIndex + written) : copiedColumns;
+                final int prefix = allowShortPrefixes ? Math.min(copiedColumns, destColumnIndex + written) : copiedColumns;
                 snapshot[lastRead] = copyArrayPrefix(target, prefix);
+                if (prefix < copiedColumns && lastRead < firstShortPrefix) {
+                    firstShortPrefix = lastRead;
+                }
             }
         }
 
-        return snapshot == null ? source : snapshot;
+        final A[] prepared = snapshot == null ? source : snapshot;
+        if (copy) {
+            if (firstShortPrefix < copiedRows) {
+                copyRowsForward(prepared, destRowIndex, destColumnIndex, firstShortPrefix, copiedColumns);
+                copyRowsWithShortPrefixes(source, prepared, destRowIndex, destColumnIndex, firstShortPrefix, copiedRows, copiedColumns);
+            } else {
+                copyRowsForward(prepared, destRowIndex, destColumnIndex, copiedRows, copiedColumns);
+            }
+            return null;
+        }
+        return prepared;
     }
 
     /** Empty inputs and aligned copies at column zero leave the destination unchanged. */
@@ -1670,8 +1766,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * A matrix is considered empty if either the number of rows or columns is zero,
      * resulting in a total count of zero elements.
      *
-     * <p>Note: An empty matrix has zero elements. This includes shapes such as {@code 0 × 0},
-     * {@code rowCount × 0}, and {@code 0 × columnCount}, so an empty matrix does not necessarily have zero rows.</p>
+     * <p>Note: An empty matrix has zero elements. This includes shapes such as {@code 0 x 0},
+     * {@code rowCount x 0}, and {@code 0 x columnCount}, so an empty matrix does not necessarily have zero rows.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2972,6 +3068,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * Returns a stream of all positions in row-major order.
      * The stream visits rows from top to bottom and reads each row from left to right.
      *
+     * <p>Calling {@code toArray(...)} or {@code toList()} directly on this stream throws
+     * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} points remain.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * IntMatrix matrix = IntMatrix.wrap(new int[][] {{1, 2}, {3, 4}});
@@ -2997,6 +3096,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * Returns a stream of positions from the rows in {@code [fromRowIndex, toRowIndex)} in row-major order.
      * The stream visits rows from top to bottom and reads each row from left to right.
      * Each point retains its row index in the original matrix.
+     *
+     * <p>Calling {@code toArray(...)} or {@code toList()} directly on this stream throws
+     * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} points remain.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3048,6 +3150,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * Returns a stream of all positions in column-major order.
      * The stream visits columns from left to right and reads each column from top to bottom.
      *
+     * <p>Calling {@code toArray(...)} or {@code toList()} directly on this stream throws
+     * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} points remain.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * IntMatrix matrix = IntMatrix.wrap(new int[][] {{1, 2}, {3, 4}});
@@ -3073,6 +3178,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * Returns a stream of positions from the columns in {@code [fromColumnIndex, toColumnIndex)} in column-major order.
      * The stream visits columns from left to right and reads each column from top to bottom.
      * Each point retains its column index in the original matrix.
+     *
+     * <p>Calling {@code toArray(...)} or {@code toList()} directly on this stream throws
+     * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} points remain.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4187,13 +4295,13 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      *
      * <p>Every matrix type shares the same layout: one row per line, each row rendered as its elements
      * separated by {@code ", "} and enclosed in square brackets; a zero-row matrix prints {@code "[]"}.
-     * Values are not padded, so columns are not aligned. Only the per-element rendering differs:
+     * Values are not padded, so columns are not aligned. Only the per-element rendering differs:</p>
      * <ul>
      *   <li>Primitive matrices display each element's natural string form (for example {@code 1} for
-     *       {@code int}, {@code 1.0} for {@code double}, {@code true} for {@code boolean})</li>
+     *       {@code int}, {@code 1.0} for {@code double}, {@code true} for {@code boolean}).</li>
      *   <li>{@link CharMatrix} is the exception: each code unit is quoted and Java-escaped, so a row
      *       renders as {@code ['a', 'b']}, and a newline renders as a quoted two-character escape
-     *       ({@code \n} between single quotes)</li>
+     *       ({@code \n} between single quotes).</li>
      *   <li>Object matrices render {@code null} as {@code "null"}. Primitive arrays use the corresponding
      *       {@link java.util.Arrays} formatting, including unquoted characters in a {@code char[]}.
      *       Reference arrays and collection cells use the same cycle handling as {@link #appendTo(Appendable)}.</li>

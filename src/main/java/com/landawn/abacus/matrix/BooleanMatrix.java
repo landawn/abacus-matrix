@@ -1540,7 +1540,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      *
      * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
      * enables parallel execution, the order is unspecified and {@code predicate} must be thread-safe.
-     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * On normal completion, each cell is visited exactly once. If the predicate throws, sequential
      * traversal stops at that cell. In parallel, other calls may already be running.
      * Completed updates remain in effect.</p>
      *
@@ -1600,7 +1600,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      *
      * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
      * enables parallel execution, the order is unspecified and {@code predicate} must be thread-safe.
-     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * On normal completion, each cell is visited exactly once. If the predicate throws, sequential
      * traversal stops at that cell. In parallel, other calls may already be running.
      * Completed updates remain in effect.</p>
      *
@@ -2143,7 +2143,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * and excess columns from the right. New cells are filled with {@code defaultValue}.
      * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <p>Use {@link #pad(int, int, int, int)} to add a border without discarding any cells.</p>
+     * <p>Use {@link #pad(int, int, int, int, boolean)} to add a border without discarding any cells.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2246,7 +2246,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * All original cells are preserved. New cells are filled with {@code defaultValue}.
      * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <p>Use {@link #resize(int, int)} to specify the dimensions of the result directly.</p>
+     * <p>Use {@link #resize(int, int, boolean)} to specify the dimensions of the result directly.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3284,7 +3284,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     }
 
     /**
-     * Returns a new {@code BooleanMatrix} whose elements are the logical negation ({@code !value})
+     * Returns a {@code BooleanMatrix} whose elements are the logical negation ({@code !value})
      * of the corresponding elements in this matrix.
      * The original matrix is not modified.
      *
@@ -3390,8 +3390,10 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     /**
      * Counts the number of {@code true} elements in this matrix.
      *
-     * The result is a {@code long} because {@link #elementCount()} can exceed
-     * {@link Integer#MAX_VALUE}. An empty matrix has a count of zero.
+     * <p>The result is a {@code long} because {@link #elementCount()} can exceed
+     * {@link Integer#MAX_VALUE}. An empty matrix has a count of zero.</p>
+     *
+     * <p>The count may be performed in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3402,8 +3404,6 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * BooleanMatrix.wrap(new boolean[][] {{false, false}}).countTrue();               // returns 0
      * BooleanMatrix.empty().countTrue();                                            // returns 0
      * }</pre>
-     *
-     * <p>The count may be performed in parallel for large matrices.</p>
      *
      * @return the number of {@code true} elements in this matrix, as a non-negative {@code long}
      * @see #countFalse()
@@ -4238,7 +4238,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * the read are visible.
      * The stream contains boxed {@code Boolean} values.
      *
-     * <p>Calling {@code toArray()} or {@code toList()} directly on this stream throws
+     * <p>Calling {@code toArray(...)} or {@code toList()} directly on this stream throws
      * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -4268,7 +4268,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * the read are visible.
      * The stream contains boxed {@code Boolean} values.
      *
-     * <p>Calling {@code toArray()} or {@code toList()} directly on this stream throws
+     * <p>Calling {@code toArray(...)} or {@code toList()} directly on this stream throws
      * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -4469,7 +4469,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * the read are visible.
      * The stream contains boxed {@code Boolean} values.
      *
-     * <p>Calling {@code toArray()} or {@code toList()} directly on this stream throws
+     * <p>Calling {@code toArray(...)} or {@code toList()} directly on this stream throws
      * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -4499,7 +4499,7 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
      * the read are visible.
      * The stream contains boxed {@code Boolean} values.
      *
-     * <p>Calling {@code toArray()} or {@code toList()} directly on this stream throws
+     * <p>Calling {@code toArray(...)} or {@code toList()} directly on this stream throws
      * {@link IllegalStateException} if more than {@link Integer#MAX_VALUE} elements remain.</p>
      *
      * <p><b>Usage Examples:</b></p>

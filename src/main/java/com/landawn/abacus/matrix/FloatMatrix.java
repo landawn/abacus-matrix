@@ -181,7 +181,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
     }
 
     /**
-     * Canonicalises a derived result: a genuinely {@code 0 x 0} result becomes the shared empty
+     * Canonicalizes a derived result: a genuinely {@code 0 x 0} result becomes the shared empty
      * instance, while {@code 0 x N} and {@code N x 0} results keep their logical shape. Callers
      * must supply a freshly allocated outer array and non-{@code null}, rectangular, identity-distinct
      * rows of length {@code columnCount}; this helper trusts the supplied storage directly without
@@ -315,8 +315,8 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * {@code Integer.MAX_VALUE} rounds to 2<sup>31</sup>. All {@code int} values are within the finite
      * range of {@code float}.
      *
-     * <p>Each input row is copied into an independent result row. Changes to the source
-     * array leave the matrix unchanged.</p>
+     * <p>Each input row is copied into an independent result row, and the conversion may run in
+     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -413,8 +413,8 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * {@code Long.MAX_VALUE} rounds to 2<sup>63</sup>. All {@code long} values are within the finite
      * range of {@code float}.
      *
-     * <p>Each input row is copied into an independent result row. Changes to the source
-     * array leave the matrix unchanged.</p>
+     * <p>Each input row is copied into an independent result row, and the conversion may run in
+     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -509,8 +509,8 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * Every {@code byte} value is exactly representable with the 24 bits of significand precision
      * of a {@code float}.
      *
-     * <p>Each input row is copied into an independent result row. Changes to the source
-     * array leave the matrix unchanged.</p>
+     * <p>Each input row is copied into an independent result row, and the conversion may run in
+     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -603,8 +603,8 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * Every {@code short} value is exactly representable with the 24 bits of significand precision
      * of a {@code float}.
      *
-     * <p>Each input row is copied into an independent result row. Changes to the source
-     * array leave the matrix unchanged.</p>
+     * <p>Each input row is copied into an independent result row, and the conversion may run in
+     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -697,8 +697,8 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * Each UTF-16 code unit becomes its unsigned numeric value in {@code [0, 65535]}.
      * For example, {@code 'A'} has the value {@code 65}. The conversion is exact.
      *
-     * <p>Each input row is copied into an independent result row. Changes to the source
-     * array leave the matrix unchanged.</p>
+     * <p>Each input row is copied into an independent result row, and the conversion may run in
+     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1954,7 +1954,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      *
      * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
      * enables parallel execution, the order is unspecified and {@code predicate} must be thread-safe.
-     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * On normal completion, each cell is visited exactly once. If the predicate throws, sequential
      * traversal stops at that cell. In parallel, other calls may already be running.
      * Completed updates remain in effect.</p>
      *
@@ -2017,7 +2017,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      *
      * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
      * enables parallel execution, the order is unspecified and {@code predicate} must be thread-safe.
-     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * On normal completion, each cell is visited exactly once. If the predicate throws, sequential
      * traversal stops at that cell. In parallel, other calls may already be running.
      * Completed updates remain in effect.</p>
      *
@@ -2775,7 +2775,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * and excess columns from the right. New cells are filled with {@code defaultValue}.
      * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <p>Use {@link #pad(int, int, int, int)} to add a border without discarding any cells.</p>
+     * <p>Use {@link #pad(int, int, int, int, float)} to add a border without discarding any cells.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2872,7 +2872,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * All original cells are preserved. New cells are filled with {@code defaultValue}.
      * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <p>Use {@link #resize(int, int)} to specify the dimensions of the result directly.</p>
+     * <p>Use {@link #resize(int, int, float)} to specify the dimensions of the result directly.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3785,6 +3785,8 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * {@code NaN}. If either operand is {@code NaN}, the result at that position is {@code NaN}.
      * No exception is thrown for these cases.</p>
      *
+     * <p>The operation may be performed in parallel for large matrices.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * FloatMatrix a = FloatMatrix.wrap(new float[][] {{1.0f, 2.0f}, {3.0f, 4.0f}});
@@ -3851,6 +3853,8 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * <p><b>Floating-point notes:</b> Subtracting {@code +Infinity} from {@code +Infinity}
      * (or {@code -Infinity} from {@code -Infinity}) produces {@code NaN}. If either operand is
      * {@code NaN}, the result at that position is {@code NaN}. No exception is thrown for these cases.</p>
+     *
+     * <p>The operation may be performed in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4022,6 +4026,8 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * Multiplying zero by infinity or adding opposite infinities produces {@code NaN}.
      * The raw bits of a {@code NaN} result are unspecified.</p>
      *
+     * <p>The operation may be performed in parallel for large matrices.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * FloatMatrix a = FloatMatrix.wrap(new float[][] {{1.0f, 2.0f}, {3.0f, 4.0f}});
@@ -4079,6 +4085,8 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * same result as {@code this.toDoubleMatrix().matrixMultiply(other.toDoubleMatrix())}
      * according to {@link DoubleMatrix#equals(Object)}, which distinguishes signed zeros
      * and treats all NaNs as equal.</p>
+     *
+     * <p>The operation may be performed in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

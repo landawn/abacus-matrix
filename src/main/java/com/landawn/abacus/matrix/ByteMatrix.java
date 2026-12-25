@@ -334,7 +334,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * Creates a {@code 1 x columnCount} matrix of random {@code byte} values using the supplied generator.
      * With a uniform generator, values are uniformly distributed over the full {@code byte} range.
      *
-     * <p>The generator fills each nonempty row with one call to {@link RandomGenerator#nextBytes(byte[])}.
+     * <p>The generator fills the row when nonempty with one call to {@link RandomGenerator#nextBytes(byte[])}.
      * The matrix copies values from a custom generator's buffer, so later changes to that buffer
      * leave the matrix unchanged.
      * An empty matrix consumes no random values. Use a deterministically seeded generator
@@ -1684,7 +1684,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      *
      * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
      * enables parallel execution, the order is unspecified and {@code predicate} must be thread-safe.
-     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * On normal completion, each cell is visited exactly once. If the predicate throws, sequential
      * traversal stops at that cell. In parallel, other calls may already be running.
      * Completed updates remain in effect.</p>
      *
@@ -1744,7 +1744,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      *
      * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
      * enables parallel execution, the order is unspecified and {@code predicate} must be thread-safe.
-     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * On normal completion, each cell is visited exactly once. If the predicate throws, sequential
      * traversal stops at that cell. In parallel, other calls may already be running.
      * Completed updates remain in effect.</p>
      *
@@ -2269,7 +2269,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * and excess columns from the right. New cells are filled with {@code defaultValue}.
      * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <p>Use {@link #pad(int, int, int, int)} to add a border without discarding any cells.</p>
+     * <p>Use {@link #pad(int, int, int, int, byte)} to add a border without discarding any cells.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2354,7 +2354,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * All original cells are preserved. New cells are filled with {@code defaultValue}.
      * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <p>Use {@link #resize(int, int)} to specify the dimensions of the result directly.</p>
+     * <p>Use {@link #resize(int, int, byte)} to specify the dimensions of the result directly.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3621,8 +3621,9 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * by a {@code K x N} matrix produces a {@code 0 x N} matrix, and a {@code 0 x 0} result returns
      * the shared {@link #empty()} instance.</p>
      *
-     * <p>With {@link ParallelMode#AUTO}, outer products (one column on the left) estimate work
-     * from nonzero left factors because zero factors skip an entire output row.</p>
+     * <p>The operation may be performed in parallel for large matrices. With {@link ParallelMode#AUTO},
+     * outer products (one column on the left) estimate work from nonzero left factors because zero
+     * factors skip an entire output row.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3895,8 +3896,9 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      * by a {@code K x N} matrix produces a {@code 0 x N} matrix, and a {@code 0 x 0} result returns
      * {@link LongMatrix#empty()}.</p>
      *
-     * <p>With {@link ParallelMode#AUTO}, outer products (one column on the left) estimate work
-     * from nonzero left factors because zero factors skip an entire output row.</p>
+     * <p>The operation may be performed in parallel for large matrices. With {@link ParallelMode#AUTO},
+     * outer products (one column on the left) estimate work from nonzero left factors because zero
+     * factors skip an entire output row.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

@@ -1809,9 +1809,26 @@ class MatrixStorageContractTest extends MatrixTestSupport {
             assertEquals(before, matrix);
         }
 
+        /**
+         * Runs the ordered copy with a stale read count, which makes it retry on a private row table.
+         * {@code copyFrom} prepares and copies the rows in one call. In the other mode, clear the source
+         * before the copy to check that the prepared rows no longer depend on it.
+         */
+        private static <A> A[] copyWithStaleCount(final AbstractMatrix<A, ?, ?, ?, ?> matrix, final A[] source, final int destRowIndex,
+                final int destColumnIndex, final int counted, final boolean allowShortPrefixes, final boolean copy) {
+            final A[] prepared = matrix.snapshotRowReads(source, destRowIndex, destColumnIndex, 0, source.length - 1, counted, allowShortPrefixes, copy);
+            if (copy) {
+                assertNull(prepared);
+            } else {
+                Arrays.fill(source, null);
+                matrix.copyRowsForward(prepared, destRowIndex, destColumnIndex, source.length, matrix.columnCount() - destColumnIndex);
+            }
+            return prepared;
+        }
+
         @ParameterizedTest
-        @CsvSource({ "2, 63", "63, 2" })
-        void orderedCopyRecountsChangedReadsOnStableRowTable(final int counted, final int actual) {
+        @CsvSource({ "2, 63, false", "63, 2, false", "2, 63, true", "63, 2, true" })
+        void orderedCopyRecountsChangedReadsOnStableRowTable(final int counted, final int actual, final boolean copy) {
             final IntMatrix matrix = IntMatrix.range(0, 66 * 17).reshape(66, 17);
             final int[][] source = Arrays.copyOfRange(matrix.unsafeBackingArray(), 2, 66);
             // After the first write, only the suffix reads different backing rows.
@@ -1822,15 +1839,14 @@ class MatrixStorageContractTest extends MatrixTestSupport {
             final IntMatrix expected = matrix.copy();
             expected.copyFrom(2, 1, source);
 
-            final int[][] prepared = matrix.snapshotRowReads(source, 2, 1, 0, source.length - 1, counted, null);
-            Arrays.fill(source, null);
-            matrix.copyRowsForward(prepared, 2, 1, source.length, 16);
+            copyWithStaleCount(matrix, source, 2, 1, counted, true, copy);
             assertEquals(expected, matrix);
         }
 
-        @Test
+        @ParameterizedTest
+        @CsvSource({ "2, false", "19, false", "2, true", "19, true" })
         @SuppressWarnings("deprecation")
-        void recountKeepsSavedReferencesWhenSourceIsDestinationRow() {
+        void recountKeepsSavedReferencesWhenSourceIsDestinationRow(final int replaced, final boolean copy) {
             final Object[][] rows = new Object[20][20];
             final Object[][] source = rows.clone();
             rows[0] = source;
@@ -1843,16 +1859,192 @@ class MatrixStorageContractTest extends MatrixTestSupport {
             source[19] = rows[1];
             final Matrix<Object> matrix = new Matrix<>(rows);
 
-            // Overwriting row zero destroys the source table. Simulate a replacement after
-            // its references and two possible reads were recorded, before building the index.
+            // Overwriting row zero destroys the source table, so copyFrom reads only from a private
+            // copy of its references. Replace a live reference after that copy: the change at row 2
+            // adds a possible read, while the change at row 19 keeps their number. Neither can matter.
+            // The private copy has two possible reads, so a count of three forces the retry.
             final Object[][] saved = source.clone();
-            source[2] = rows[3];
-            final Object[][] prepared = matrix.snapshotRowReads(source, 0, 0, 0, 19, 2, saved);
-            matrix.copyRowsForward(prepared, 0, 0, 20, 20);
+            source[replaced] = rows[3];
+            copyWithStaleCount(matrix, saved, 0, 0, 3, copy, copy);
             assertSame(first, matrix.get(0, 0));
             assertSame(second, matrix.get(1, 0));
             assertSame(second, matrix.get(2, 0));
             assertSame(first, matrix.get(19, 0));
+        }
+
+        @ParameterizedTest
+        @CsvSource({ "2, false", "19, false", "2, true", "19, true" })
+        @SuppressWarnings("deprecation")
+        void recountWithShortWriteKeepsFullPrefixWhenSourceIsDestinationRow(final int replaced, final boolean copy) {
+            final Object[][] rows = new Object[20][20];
+            final Object[][] source = rows.clone();
+            rows[0] = source;
+            final Object[] first = { 1 };
+            final Object[] tail = { 2 };
+            final Object[] second = { 3 };
+            rows[1][0] = first;
+            rows[1][1] = tail;
+            source[0] = rows[1];
+            source[1] = new Object[] { second };
+            source[5] = rows[1];
+            source[19] = rows[1];
+            final Matrix<Object> matrix = new Matrix<>(rows);
+
+            // Overwriting row zero destroys the live source table, and row one performs a short write
+            // to rows[1] before repeated reads at rows 5 and 19. A retry that only prepares the rows must
+            // keep full-width snapshots for both reads. One that copies them can read the suffixes from
+            // its private table. Neither may change the saved table backing RowIdentityIndex. As above,
+            // neither replacement in the live table can matter once its references are saved.
+            final Object[][] saved = source.clone();
+            source[replaced] = rows[3];
+            final Object[][] prepared = copyWithStaleCount(matrix, saved, 0, 0, 3, copy, copy);
+            if (copy) {
+                assertSame(rows[1], saved[19]);
+            } else {
+                assertEquals(20, prepared[5].length);
+                assertEquals(20, prepared[19].length);
+            }
+
+            assertSame(first, matrix.get(0, 0));
+            assertSame(tail, matrix.get(0, 1));
+            assertSame(second, matrix.get(1, 0));
+            assertSame(tail, matrix.get(1, 1));
+            assertSame(first, matrix.get(5, 0));
+            assertSame(tail, matrix.get(5, 1));
+            assertSame(first, matrix.get(19, 0));
+            assertSame(tail, matrix.get(19, 1));
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = { false, true })
+        void orderedCopyRecountsChangedReadsWithShortWriteAsFullPrefix(final boolean copy) {
+            final IntMatrix matrix = IntMatrix.range(0, 66 * 17).reshape(66, 17);
+            final int[][] source = Arrays.copyOfRange(matrix.unsafeBackingArray(), 2, 66);
+            // Row 0 performs a 1-element short write to row 2, which is later read at rows 40 and 63.
+            source[0] = new int[] { 999 };
+            source[40] = matrix.rowView(2);
+            source[62] = matrix.rowView(63);
+            source[63] = matrix.rowView(2);
+
+            final IntMatrix expected = matrix.copy();
+            expected.copyFrom(2, 1, source);
+
+            // Supply a stale candidate count so snapshotRowReads retries on a private copy of source.
+            // Because live source is already mutating, prepared rows must be full-width and independent of source.
+            final int[][] prepared = copyWithStaleCount(matrix, source, 2, 1, 2, true, copy);
+            if (!copy) {
+                assertEquals(16, prepared[40].length);
+                assertEquals(16, prepared[63].length);
+            }
+            assertEquals(expected, matrix);
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = { false, true })
+        @SuppressWarnings("deprecation")
+        void copyFromWithOverwrittenOuterSourceAndShortWritePreservesFullSuffix(final boolean prepareOnly) {
+            final Object[][] rows = new Object[20][20];
+            final Object[][] source = rows.clone();
+            rows[0] = source;
+            final Object[] first = { 1 };
+            final Object[] tail = { 2 };
+            final Object[] shortWrite = { 3 };
+            final Object[] normalShort = { 4 };
+            rows[1][0] = first;
+            rows[1][1] = tail;
+            source[0] = rows[1];
+            source[1] = new Object[] { shortWrite };
+            source[4] = new Object[] { normalShort };
+            source[5] = rows[1];
+            source[19] = rows[1];
+            final Matrix<Object> matrix = new Matrix<>(rows);
+
+            if (prepareOnly) {
+                // The private row table is not returned, so the prepared rows must include the suffixes.
+                matrix.copyRowsForward(matrix.snapshotRowsIfBackingRows(source, 0, 0), 0, 0, 20, 20);
+            } else {
+                matrix.copyFrom(0, 0, source);
+            }
+
+            assertSame(first, matrix.get(0, 0));
+            assertSame(tail, matrix.get(0, 1));
+            assertSame(shortWrite, matrix.get(1, 0));
+            assertSame(tail, matrix.get(1, 1));
+            assertSame(normalShort, matrix.get(4, 0));
+            assertSame(first, matrix.get(5, 0));
+            assertSame(tail, matrix.get(5, 1));
+            assertSame(first, matrix.get(19, 0));
+            assertSame(tail, matrix.get(19, 1));
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = { false, true })
+        @SuppressWarnings("deprecation")
+        void copyFromPrivateRowTableSavesOnlyWrittenPrefixes(final boolean recount) {
+            final int size = 1000;
+            final int half = size / 2;
+            final Object[][] rows = new Object[size][size];
+            for (int i = 0; i < size; i++) {
+                Arrays.fill(rows[i], i);
+            }
+            // Rows 1 to 499 each receive one cell. Rows 501 to 999 then read their original values.
+            final Object[][] source = new Object[size][];
+            source[0] = new Object[size];
+            for (int i = 1; i < half; i++) {
+                source[i] = new Object[] { -i };
+                source[half + i] = rows[i];
+            }
+            if (!recount) {
+                rows[0] = source; // The first write now overwrites the whole source table.
+            }
+            final Matrix<Object> matrix = new Matrix<>(rows);
+
+            // Saving full-width rows would take about 2 MB, although only one cell of each is at risk.
+            checkCopyAllocation(() -> {
+                if (recount) {
+                    assertNull(matrix.snapshotRowReads(source, 0, 0, 0, size - 1, 2, true, true));
+                } else {
+                    matrix.copyFrom(0, 0, source);
+                }
+            }, 128 * 1024);
+            for (int i = 1; i < half; i++) {
+                assertEquals(-i, matrix.get(i, 0));
+                assertEquals(i, matrix.get(i, size - 1));
+                assertEquals(i, matrix.get(half + i, 0));
+                assertEquals(i, matrix.get(half + i, size - 1));
+            }
+        }
+
+        @Test
+        void copyFromHandlesRepeatedShortPrefixReadsWithNormalShortRows() {
+            final IntMatrix matrix = IntMatrix.range(0, 20 * 10).reshape(20, 10);
+            final int[][] source = matrix.unsafeBackingArray();
+            // Row 0 writes a 1-element prefix into row 0; rows 5 and 19 both read row 0, lowering
+            // firstShortPrefix from 19 to 5. Normal short rows before (row 3) and after (row 7)
+            // firstShortPrefix must keep their short writes without reading a live suffix.
+            source[0] = new int[] { 777 };
+            source[3] = new int[] { 333, 334 };
+            source[5] = matrix.rowView(0);
+            source[7] = new int[] { 701, 702, 703 };
+            source[19] = matrix.rowView(0);
+
+            final int[] expectedRow0Before = matrix.rowCopy(0);
+            final IntMatrix expected = matrix.copy();
+            final int[][] detached = new int[20][];
+            for (int i = 0; i < 20; i++) {
+                detached[i] = source[i].clone();
+            }
+            expected.copyFrom(0, 0, detached);
+
+            matrix.copyFrom(0, 0, source);
+
+            assertEquals(expected, matrix);
+            assertArrayEquals(expectedRow0Before, matrix.rowCopy(5));
+            assertArrayEquals(expectedRow0Before, matrix.rowCopy(19));
+            assertEquals(333, matrix.get(3, 0));
+            assertEquals(334, matrix.get(3, 1));
+            assertEquals(701, matrix.get(7, 0));
+            assertEquals(703, matrix.get(7, 2));
         }
 
         @Test

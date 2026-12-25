@@ -162,7 +162,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
     }
 
     /**
-     * Canonicalises a derived result: a genuinely {@code 0 x 0} result becomes the shared empty
+     * Canonicalizes a derived result: a genuinely {@code 0 x 0} result becomes the shared empty
      * instance, while {@code 0 x N} and {@code N x 0} results keep their logical shape. Callers
      * must supply a freshly allocated outer array and non-null, rectangular, identity-distinct rows
      * of length {@code columnCount}; this helper trusts those invariants without cloning the outer
@@ -293,8 +293,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * Creates a matrix by converting the supplied {@code int} values to {@code long}.
      * Java's widening conversion preserves the value and sign of every {@code int}.
      *
-     * <p>Each input row is copied into an independent result row. Changes to the source
-     * array leave the matrix unchanged.</p>
+     * <p>Each input row is copied into an independent result row, and the conversion may run in
+     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -385,8 +385,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * Each UTF-16 code unit becomes its unsigned numeric value in {@code [0, 65535]}.
      * For example, {@code 'A'} has the value {@code 65}. The conversion is exact.
      *
-     * <p>Each input row is copied into an independent result row. Changes to the source
-     * array leave the matrix unchanged.</p>
+     * <p>Each input row is copied into an independent result row, and the conversion may run in
+     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -476,8 +476,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * Creates a matrix by converting the supplied {@code byte} values to {@code long}.
      * Java's widening conversion preserves the value and sign of every {@code byte}.
      *
-     * <p>Each input row is copied into an independent result row. Changes to the source
-     * array leave the matrix unchanged.</p>
+     * <p>Each input row is copied into an independent result row, and the conversion may run in
+     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -570,8 +570,8 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * Creates a matrix by converting the supplied {@code short} values to {@code long}.
      * Java's widening conversion preserves the value and sign of every {@code short}.
      *
-     * <p>Each input row is copied into an independent result row. Changes to the source
-     * array leave the matrix unchanged.</p>
+     * <p>Each input row is copied into an independent result row, and the conversion may run in
+     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1944,7 +1944,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      *
      * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
      * enables parallel execution, the order is unspecified and {@code predicate} must be thread-safe.
-     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * On normal completion, each cell is visited exactly once. If the predicate throws, sequential
      * traversal stops at that cell. In parallel, other calls may already be running.
      * Completed updates remain in effect.</p>
      *
@@ -2004,7 +2004,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      *
      * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
      * enables parallel execution, the order is unspecified and {@code predicate} must be thread-safe.
-     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * On normal completion, each cell is visited exactly once. If the predicate throws, sequential
      * traversal stops at that cell. In parallel, other calls may already be running.
      * Completed updates remain in effect.</p>
      *
@@ -2688,7 +2688,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * and excess columns from the right. New cells are filled with {@code defaultValue}.
      * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <p>Use {@link #pad(int, int, int, int)} to add a border without discarding any cells.</p>
+     * <p>Use {@link #pad(int, int, int, int, long)} to add a border without discarding any cells.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2773,7 +2773,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * All original cells are preserved. New cells are filled with {@code defaultValue}.
      * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <p>Use {@link #resize(int, int)} to specify the dimensions of the result directly.</p>
+     * <p>Use {@link #resize(int, int, long)} to specify the dimensions of the result directly.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3536,7 +3536,7 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * matrix.mutateViaFlatArray(arr -> captured[0] = arr.length);
      * int flattenedLength = captured[0];      // 4 (temporary array length)
      *
-     * LongMatrix.empty().mutateViaFlatArray(arr -> { });  // no-op on empty matrix
+     * LongMatrix.empty().mutateViaFlatArray(arr -> { });  // zero rows: action is not invoked
      * }</pre>
      *
      * @param <E> the type of exception the action may throw
@@ -4019,8 +4019,9 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * so values wrap modulo 2<sup>64</sup>. Use {@link #matrixMultiplyExact(LongMatrix)} to
      * reject a finished dot product outside the {@code long} range.</p>
      *
-     * <p>With {@link ParallelMode#AUTO}, outer products (one column on the left) estimate work
-     * from nonzero left factors because zero factors skip an entire output row.</p>
+     * <p>The operation may be performed in parallel for large matrices. With {@link ParallelMode#AUTO},
+     * outer products (one column on the left) estimate work from nonzero left factors because zero
+     * factors skip an entire output row.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4848,7 +4849,11 @@ public final class LongMatrix extends AbstractMatrix<long[], LongList, LongStrea
      * Returns whether the first {@code width} accumulators all fit in a {@code long}: every word above {@code lo} must
      * extend its sign.
      *
+     * @param lo the low 64-bit words of the accumulators
+     * @param hi the middle 64-bit words of the accumulators
      * @param carry the top words of 160-bit accumulators, or {@code null} for 128-bit ones
+     * @param width the number of leading accumulators to check
+     * @return {@code true} if all checked accumulators fit in signed 64-bit {@code long} values
      */
     private static boolean fitInLong(final long[] lo, final long[] hi, final int[] carry, final int width) {
         long excess = 0L;

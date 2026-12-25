@@ -41,14 +41,14 @@ final class ResultRows {
         return type == Object.class ? (T[][]) new Object[rowCount][] : (T[][]) java.lang.reflect.Array.newInstance(type.arrayType(), rowCount);
     }
 
-    /** Reject an incompatible value before allocating a potentially large result array. */
+    /** Rejects an incompatible value before allocating a potentially large result array. */
     static void checkElementType(final Class<?> type, final Object value) {
         if (value != null && !type.isInstance(value)) {
             throw new ArrayStoreException(value.getClass().getName());
         }
     }
 
-    /** Avoid creating a capturing row factory for reference rows on both full-width and split-row paths. */
+    /** Returns the destination reference row for one column band without creating a capturing row factory. */
     static <T> T[] acquire(final T[][] result, final int rowIndex, final int columnCount, final int fromColumnIndex, final int toColumnIndex,
             final Class<T> type) {
         return acquire(result, rowIndex, columnCount, fromColumnIndex, toColumnIndex, null, type);
@@ -79,7 +79,7 @@ final class ResultRows {
      * @param fromColumnIndex first column in this band, inclusive
      * @param toColumnIndex exclusive upper bound of this band's column range
      * @param failed cancellation flag, or {@code null} when the scheduler alone handles failures
-     * @param newRow constructor for a zero-filled row
+     * @param newRow constructor for a default-initialized row
      * @return the row shared by all bands at this index, or {@code null} on cancellation
      */
     static <R> R acquire(final R[] result, final int rowIndex, final int columnCount, final int fromColumnIndex, final int toColumnIndex,

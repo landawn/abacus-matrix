@@ -1594,7 +1594,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * CharMatrix matrix = CharMatrix.wrap(new char[3][4]);
-     * matrix.updateAll((i, j) -> (char)('a' + i * 4 + j));
+     * matrix.updateAll((i, j) -> (char) ('a' + i * 4 + j));
      * // Result: [['a', 'b', 'c', 'd'],
      * //          ['e', 'f', 'g', 'h'],
      * //          ['i', 'j', 'k', 'l']]
@@ -1651,7 +1651,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      *
      * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
      * enables parallel execution, the order is unspecified and {@code predicate} must be thread-safe.
-     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * On normal completion, each cell is visited exactly once. If the predicate throws, sequential
      * traversal stops at that cell. In parallel, other calls may already be running.
      * Completed updates remain in effect.</p>
      *
@@ -1712,7 +1712,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      *
      * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
      * enables parallel execution, the order is unspecified and {@code predicate} must be thread-safe.
-     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * On normal completion, each cell is visited exactly once. If the predicate throws, sequential
      * traversal stops at that cell. In parallel, other calls may already be running.
      * Completed updates remain in effect.</p>
      *
@@ -2246,7 +2246,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * and excess columns from the right. New cells are filled with {@code defaultValue}.
      * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <p>Use {@link #pad(int, int, int, int)} to add a border without discarding any cells.</p>
+     * <p>Use {@link #pad(int, int, int, int, char)} to add a border without discarding any cells.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2336,7 +2336,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * All original cells are preserved. New cells are filled with {@code defaultValue}.
      * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <p>Use {@link #resize(int, int)} to specify the dimensions of the result directly.</p>
+     * <p>Use {@link #resize(int, int, char)} to specify the dimensions of the result directly.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2975,7 +2975,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * repeated.rowView(1);        // returns ['c', 'd', 'c', 'd', 'c', 'd']
      * repeated.rowCount();        // returns 4
      *
-     * matrix.repeatMatrix(1, 1).equals(matrix); // returns true (1x1 repeating is a copy)
+     * matrix.repeatMatrix(1, 1).equals(matrix); // returns true (1x1 repeat is a copy)
      * matrix.repeatMatrix(0, 1);                // throws IllegalArgumentException (repeats must be positive)
      * }</pre>
      *
@@ -3101,7 +3101,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * m.mutateViaFlatArray(arr -> { for (int i = 0; i < arr.length; i++) arr[i] = Character.toUpperCase(arr[i]); });
      * m.rowView(0);               // returns ['A', 'B']
      *
-     * CharMatrix.empty().mutateViaFlatArray(arr -> java.util.Arrays.sort(arr)); // no-op on an empty matrix
+     * CharMatrix.empty().mutateViaFlatArray(arr -> java.util.Arrays.sort(arr)); // zero rows: action is not invoked
      * }</pre>
      *
      * @param <E> the type of exception the action may throw
@@ -3603,8 +3603,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      *
      * <p>For element-wise multiplication, use {@link #zipWith(CharMatrix, Throwables.CharBinaryOperator)}.</p>
      *
-     * <p>With {@link ParallelMode#AUTO}, outer products (one column on the left) estimate work
-     * from nonzero left factors because zero factors skip an entire output row.</p>
+     * <p>The operation may be performed in parallel for large matrices. With {@link ParallelMode#AUTO},
+     * outer products (one column on the left) estimate work from nonzero left factors because zero
+     * factors skip an entire output row.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3879,8 +3880,9 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * Each term is at most {@code 65_535L * 65_535}, less than 2<sup>32</sup>. There are
      * fewer than 2<sup>31</sup> terms, so the sum fits in a signed {@code long}.
      *
-     * <p>With {@link ParallelMode#AUTO}, outer products (one column on the left) estimate work
-     * from nonzero left factors because zero factors skip an entire output row.</p>
+     * <p>The operation may be performed in parallel for large matrices. With {@link ParallelMode#AUTO},
+     * outer products (one column on the left) estimate work from nonzero left factors because zero
+     * factors skip an entire output row.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4072,7 +4074,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
      * CharMatrix a = CharMatrix.wrap(new char[][] {{2, 3}, {4, 5}});
      * CharMatrix b = CharMatrix.wrap(new char[][] {{1, 2}, {3, 4}});
      * CharMatrix product = a.matrixMultiplyExact(b);
-     * int topLeft = product.get(0, 0);   // returns 11
+     * int topLeft = product.get(0, 0);   // 11
      *
      * CharMatrix.wrap(new char[][] {{40_000}})
      *     .matrixMultiplyExact(CharMatrix.wrap(new char[][] {{2}}));   // throws ArithmeticException

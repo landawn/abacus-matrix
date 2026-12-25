@@ -1621,7 +1621,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      *
      * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
      * enables parallel execution, the order is unspecified and {@code predicate} must be thread-safe.
-     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * On normal completion, each cell is visited exactly once. If the predicate throws, sequential
      * traversal stops at that cell. In parallel, other calls may already be running.
      * Completed updates remain in effect.</p>
      *
@@ -1681,7 +1681,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      *
      * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
      * enables parallel execution, the order is unspecified and {@code predicate} must be thread-safe.
-     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * On normal completion, each cell is visited exactly once. If the predicate throws, sequential
      * traversal stops at that cell. In parallel, other calls may already be running.
      * Completed updates remain in effect.</p>
      *
@@ -2205,7 +2205,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * and excess columns from the right. New cells are filled with {@code defaultValue}.
      * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <p>Use {@link #pad(int, int, int, int)} to add a border without discarding any cells.</p>
+     * <p>Use {@link #pad(int, int, int, int, short)} to add a border without discarding any cells.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2290,7 +2290,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * All original cells are preserved. New cells are filled with {@code defaultValue}.
      * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <p>Use {@link #resize(int, int)} to specify the dimensions of the result directly.</p>
+     * <p>Use {@link #resize(int, int, short)} to specify the dimensions of the result directly.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3055,7 +3055,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * matrix.mutateViaFlatArray(arr -> captured[0] = arr.length);
      * int flattenedLength = captured[0];      // 4 (temporary array length)
      *
-     * ShortMatrix.empty().mutateViaFlatArray(arr -> { });  // no-op on empty matrix
+     * ShortMatrix.empty().mutateViaFlatArray(arr -> { });  // zero rows: action is not invoked
      * }</pre>
      *
      * @param <E> the type of exception the action may throw
@@ -3542,8 +3542,9 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * {@link #matrixMultiplyExact(ShortMatrix)} to throw when any final dot product falls outside the
      * {@code short} range.</p>
      *
-     * <p>With {@link ParallelMode#AUTO}, outer products (one column on the left) estimate work
-     * from nonzero left factors because zero factors skip an entire output row.</p>
+     * <p>The operation may be performed in parallel for large matrices. With {@link ParallelMode#AUTO},
+     * outer products (one column on the left) estimate work from nonzero left factors because zero
+     * factors skip an entire output row.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3824,8 +3825,9 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      * A dot product of two {@code short} vectors whose length is representable by Java arrays
      * cannot overflow {@code long}.
      *
-     * <p>With {@link ParallelMode#AUTO}, outer products (one column on the left) estimate work
-     * from nonzero left factors because zero factors skip an entire output row.</p>
+     * <p>The operation may be performed in parallel for large matrices. With {@link ParallelMode#AUTO},
+     * outer products (one column on the left) estimate work from nonzero left factors because zero
+     * factors skip an entire output row.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

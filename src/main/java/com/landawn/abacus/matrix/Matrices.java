@@ -535,7 +535,7 @@ public final class Matrices {
      * {@link #forEachBlockInParallel(int, int, int, int, int, int, BlockAction)} gives one task, except under the two-task floor
      * that method describes. Element-wise operations cost about one operation per cell, unlike a matrix-product cell, so smaller tasks
      * spend more time being scheduled than computing. Regions that run a caller's callback may get smaller tasks; see
-     * {@link #minCallbackTaskWork(long, int)}.
+     * {@code minCallbackTaskWork(long, int)}.
      */
     static final int MIN_PARALLEL_BLOCK_WORK = 1024;
 
@@ -4451,7 +4451,7 @@ public final class Matrices {
      * Combines multiple {@link IntMatrix} objects element-wise using a function that returns {@code Long} values,
      * with control over intermediate array sharing.
      *
-     * <p>At each cell, {@code zipFunction} receives a {@code int[]} containing the
+     * <p>At each cell, {@code zipFunction} receives an {@code int[]} containing the
      * corresponding values in collection iteration order.</p>
      *
      * <p>When {@code shareIntermediateArray} is {@code false}, each call receives a fresh array.
@@ -4825,7 +4825,7 @@ public final class Matrices {
      * Combines multiple {@link IntMatrix} objects element-wise using a function that returns {@code Double} values,
      * with control over intermediate array sharing.
      *
-     * <p>At each cell, {@code zipFunction} receives a {@code int[]} containing the
+     * <p>At each cell, {@code zipFunction} receives an {@code int[]} containing the
      * corresponding values in collection iteration order.</p>
      *
      * <p>When {@code shareIntermediateArray} is {@code false}, each call receives a fresh array.
@@ -5020,7 +5020,7 @@ public final class Matrices {
      * Combines multiple {@link IntMatrix} objects element-wise using a function that operates on integer arrays,
      * with control over intermediate array sharing.
      *
-     * <p>At each cell, {@code zipFunction} receives a {@code int[]} containing the
+     * <p>At each cell, {@code zipFunction} receives an {@code int[]} containing the
      * corresponding values in collection iteration order.</p>
      *
      * <p>When {@code shareIntermediateArray} is {@code false}, each call receives a fresh array.

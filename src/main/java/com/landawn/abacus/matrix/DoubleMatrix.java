@@ -176,7 +176,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
     }
 
     /**
-     * Canonicalises a derived result: a genuinely {@code 0 x 0} result becomes the shared empty
+     * Canonicalizes a derived result: a genuinely {@code 0 x 0} result becomes the shared empty
      * instance, while {@code 0 x N} and {@code N x 0} results keep their logical shape. Callers
      * must supply a freshly allocated outer array and non-{@code null}, rectangular, identity-distinct
      * rows of length {@code columnCount}; this helper trusts the supplied storage directly without
@@ -312,8 +312,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * Every {@code int} value is exactly representable with the 53 bits of significand precision
      * of a {@code double}.
      *
-     * <p>Each input row is copied into an independent result row. Changes to the source
-     * array leave the matrix unchanged.</p>
+     * <p>Each input row is copied into an independent result row, and the conversion may run in
+     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -414,8 +414,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * {@code Long.MAX_VALUE} rounds to 2<sup>63</sup>. All {@code long} values are within the finite
      * range of {@code double}.
      *
-     * <p>Each input row is copied into an independent result row. Changes to the source
-     * array leave the matrix unchanged.</p>
+     * <p>Each input row is copied into an independent result row, and the conversion may run in
+     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -513,8 +513,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * Finite values convert exactly, including the sign of zero. Infinities retain their signs.
      * A NaN remains a NaN, although its raw bits can change.
      *
-     * <p>Each input row is copied into an independent result row. Changes to the source
-     * array leave the matrix unchanged.</p>
+     * <p>Each input row is copied into an independent result row, and the conversion may run in
+     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -613,8 +613,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * Every {@code byte} value is exactly representable with the 53 bits of significand precision
      * of a {@code double}.
      *
-     * <p>Each input row is copied into an independent result row. Changes to the source
-     * array leave the matrix unchanged.</p>
+     * <p>Each input row is copied into an independent result row, and the conversion may run in
+     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -708,8 +708,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * Every {@code short} value is exactly representable with the 53 bits of significand precision
      * of a {@code double}.
      *
-     * <p>Each input row is copied into an independent result row. Changes to the source
-     * array leave the matrix unchanged.</p>
+     * <p>Each input row is copied into an independent result row, and the conversion may run in
+     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -803,8 +803,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * Each UTF-16 code unit becomes its unsigned numeric value in {@code [0, 65535]}.
      * For example, {@code 'A'} has the value {@code 65}. The conversion is exact.
      *
-     * <p>Each input row is copied into an independent result row. Changes to the source
-     * array leave the matrix unchanged.</p>
+     * <p>Each input row is copied into an independent result row, and the conversion may run in
+     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2065,7 +2065,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      *
      * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
      * enables parallel execution, the order is unspecified and {@code predicate} must be thread-safe.
-     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * On normal completion, each cell is visited exactly once. If the predicate throws, sequential
      * traversal stops at that cell. In parallel, other calls may already be running.
      * Completed updates remain in effect.</p>
      *
@@ -2128,7 +2128,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      *
      * <p>By default, traversal is sequential in row-major order. If {@link ParallelMode}
      * enables parallel execution, the order is unspecified and {@code predicate} must be thread-safe.
-     * On normal completion, each cell is visited exactly once. If an update fails, sequential
+     * On normal completion, each cell is visited exactly once. If the predicate throws, sequential
      * traversal stops at that cell. In parallel, other calls may already be running.
      * Completed updates remain in effect.</p>
      *
@@ -2815,7 +2815,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * and excess columns from the right. New cells are filled with {@code defaultValue}.
      * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <p>Use {@link #pad(int, int, int, int)} to add a border without discarding any cells.</p>
+     * <p>Use {@link #pad(int, int, int, int, double)} to add a border without discarding any cells.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2912,7 +2912,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * All original cells are preserved. New cells are filled with {@code defaultValue}.
      * A {@code 0 x 0} result uses {@link #empty()}.
      *
-     * <p>Use {@link #resize(int, int)} to specify the dimensions of the result directly.</p>
+     * <p>Use {@link #resize(int, int, double)} to specify the dimensions of the result directly.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3827,6 +3827,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * {@code NaN}. If either operand is {@code NaN}, the result at that position is {@code NaN}.
      * No exception is thrown for these cases.</p>
      *
+     * <p>The operation may be performed in parallel for large matrices.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleMatrix a = DoubleMatrix.wrap(new double[][] {{1.0, 2.0}, {3.0, 4.0}});
@@ -3860,6 +3862,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * <p><b>Floating-point notes:</b> Subtracting {@code +Infinity} from {@code +Infinity}
      * (or {@code -Infinity} from {@code -Infinity}) produces {@code NaN}. If either operand is
      * {@code NaN}, the result at that position is {@code NaN}. No exception is thrown for these cases.</p>
+     *
+     * <p>The operation may be performed in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3948,6 +3952,8 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * therefore gives a result of {@code +0.0}. All terms participate, including zeros.
      * Multiplying zero by infinity or adding opposite infinities produces {@code NaN}.
      * The raw bits of a {@code NaN} result are unspecified.</p>
+     *
+     * <p>The operation may be performed in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
