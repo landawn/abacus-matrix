@@ -2145,8 +2145,14 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
 
         final short[][] c = new short[newRowCount][];
 
-        for (int i = fromRowIndex; i < toRowIndex; i++) {
-            c[i - fromRowIndex] = java.util.Arrays.copyOfRange(a[i], fromColumnIndex, toColumnIndex);
+        if (newColumnCount == 1) {
+            for (int i = fromRowIndex; i < toRowIndex; i++) {
+                c[i - fromRowIndex] = new short[] { a[i][fromColumnIndex] };
+            }
+        } else {
+            for (int i = fromRowIndex; i < toRowIndex; i++) {
+                c[i - fromRowIndex] = java.util.Arrays.copyOfRange(a[i], fromColumnIndex, toColumnIndex);
+            }
         }
 
         return wrapResult(c, newColumnCount);
@@ -2761,56 +2767,60 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
             return wrapResult(c, 1);
         }
 
-        final short[][] c = newRows(newRowCount, newColumnCount);
-        final int rowLen = (int) Math.ceilDiv(elementCount, newColumnCount);
+        final short[][] c = new short[newRowCount][];
+        final int dataRows = (int) Math.ceilDiv(elementCount, newColumnCount);
 
         if (columnCount == 1) {
             // A scalar load avoids one arraycopy per source cell.
             int src = 0;
 
-            for (int i = 0; i < rowLen; i++) {
-                final short[] dstRow = c[i];
+            for (int i = 0; i < dataRows; i++) {
+                final short[] dstRow = new short[newColumnCount];
                 final int limit = Math.min(newColumnCount, rowCount - src);
 
                 for (int j = 0; j < limit; j++) {
                     dstRow[j] = a[src++][0];
                 }
+
+                c[i] = dstRow;
             }
         } else if (rowCount == 1) {
-            final short[] srcRow0 = a[0];
+            final short[] srcRow = a[0];
 
-            for (int i = 0; i < rowLen; i++) {
-                final short[] dstRow = c[i];
-                System.arraycopy(srcRow0, i * newColumnCount, dstRow, 0, (int) Math.min(newColumnCount, elementCount - (long) i * newColumnCount));
+            for (int i = 0; i < dataRows; i++) {
+                final int offset = i * newColumnCount;
+                final short[] dstRow = new short[newColumnCount];
+                System.arraycopy(srcRow, offset, dstRow, 0, Math.min(newColumnCount, columnCount - offset));
+                c[i] = dstRow;
             }
         } else {
-            // Both sides advance in row-major order, so the relayout is a sequence of
-            // contiguous-run copies tracked by a (srcRow, srcColumn) cursor.
+            // Copy contiguous runs and finish each destination row while it is still hot.
             int srcRow = 0;
             int srcColumn = 0;
-            short[] currentSrcRow = a[0];
 
-            for (int i = 0; i < rowLen; i++) {
-                final short[] dstRow = c[i];
+            for (int i = 0; i < dataRows; i++) {
+                final short[] dstRow = new short[newColumnCount];
                 final int rowLength = (int) Math.min(newColumnCount, elementCount - (long) i * newColumnCount);
                 int copied = 0;
 
                 while (copied < rowLength) {
                     final int chunk = Math.min(columnCount - srcColumn, rowLength - copied);
-                    System.arraycopy(currentSrcRow, srcColumn, dstRow, copied, chunk);
+                    System.arraycopy(a[srcRow], srcColumn, dstRow, copied, chunk);
                     copied += chunk;
                     srcColumn += chunk;
 
                     if (srcColumn == columnCount) {
                         srcColumn = 0;
                         srcRow++;
-
-                        if (srcRow < rowCount) {
-                            currentSrcRow = a[srcRow];
-                        }
                     }
                 }
+
+                c[i] = dstRow;
             }
+        }
+
+        for (int i = dataRows; i < newRowCount; i++) {
+            c[i] = new short[newColumnCount];
         }
 
         return wrapResult(c, newColumnCount);
@@ -4136,12 +4146,33 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
     /** Checks the first dot product before allocating the result table or packing a reusable right column. */
     private static ShortMatrix multiplyExactVectorSequential(final short[][] left, final short[][] right, final int rowCount, final int innerCount)
             throws ArithmeticException {
+        if (rowCount == 3 && innerCount <= MATRIX_VECTOR_PACK_CHUNK) {
+            // Read the column once. Check the completed sums in row order before allocating the result.
+            final short[] firstRow = left[0];
+            final short[] secondRow = left[1];
+            final short[] thirdRow = left[2];
+            long firstSum = 0;
+            long secondSum = 0;
+            long thirdSum = 0;
+
+            for (int k = 0; k < innerCount; k++) {
+                final int factor = right[k][0];
+                firstSum += firstRow[k] * factor;
+                secondSum += secondRow[k] * factor;
+                thirdSum += thirdRow[k] * factor;
+            }
+
+            final short first = toShortExact(firstSum);
+            final short second = toShortExact(secondSum);
+            final short third = toShortExact(thirdSum);
+            return wrapResult(new short[][] { { first }, { second }, { third } }, 1);
+        }
+
         final short first = toShortExact(dotProduct(left[0], right));
         final short[][] result = new short[rowCount][];
         result[0] = new short[] { first };
 
-        // Packing only saves repeated row lookups when at least two rows still need the column.
-        if (rowCount > 2 && innerCount <= MATRIX_VECTOR_PACK_CHUNK) {
+        if (rowCount > 3 && innerCount <= MATRIX_VECTOR_PACK_CHUNK) {
             final short[] rhs = new short[innerCount];
             for (int k = 0; k < innerCount; k++) {
                 rhs[k] = right[k][0];
@@ -4172,9 +4203,19 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
         final short[][] result = new short[rowCount][];
         result[0] = new short[] { first };
         final short[] column = packColumn(right);
+
+        if (!inParallel) {
+            for (int i = 1; i < rowCount; i++) {
+                final long sum = column == null ? dotProduct(left[i], right) : longDotProduct(left[i], column);
+                result[i] = new short[] { toShortExact(sum) };
+            }
+
+            return wrapResult(result, 1);
+        }
+
         final AtomicBoolean failed = new AtomicBoolean();
 
-        Matrices.matrixMultiplyExactInBands(inParallel, rowCount, 1, Short.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol, toCol) -> {
+        Matrices.matrixMultiplyExactInParallel(rowCount, 1, Short.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol, toCol) -> {
             try {
                 for (int i = Math.max(1, fromRow); i < toRow && !failed.get(); i++) {
                     final long sum = column == null ? dotProduct(left[i], right) : longDotProduct(left[i], column);

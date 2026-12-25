@@ -792,7 +792,7 @@ public final class Matrices {
         private final IntFunction<? extends S> newScratch;
         private final ExactBandKernel<S> kernel;
         private final AtomicLong nextUnit = new AtomicLong();
-        /** The finished bands of each row block in the window, at index {@code rowBlock % windowBlocks}. */
+        /** Finished bands by window slot, or {@code null} when all blocks fit in the initial window. */
         private final AtomicIntegerArray finishedBands;
         /** Every row block before this one is finished; blocks from it on, up to the window, may run. */
         private volatile int oldestUnfinishedRowBlock;
@@ -817,7 +817,9 @@ public final class Matrices {
             windowBlocks = Math.max(1, windowRows / blockRows);
             unitTotal = (long) rowBlockCount * bandCount;
             chunkWidth = Math.min(MATRIX_MULTIPLY_EXACT_CHUNK_WIDTH, (resultColumnCount - 1) / bandCount + 1);
-            finishedBands = new AtomicIntegerArray(windowBlocks);
+            // Only a sliding window needs completion counters. If every block is already eligible,
+            // the workers can take units independently without synchronizing after each block.
+            finishedBands = rowBlockCount > windowBlocks ? new AtomicIntegerArray(windowBlocks) : null;
         }
 
         /** Takes and computes blocks until none is left or a worker has failed. */
@@ -852,7 +854,9 @@ public final class Matrices {
                     final int fromRowIndex = (int) ((long) rowBlock * blockRows);
                     kernel.multiply(scratch, fromRowIndex, (int) Math.min(rowCount, (long) fromRowIndex + blockRows),
                             (int) (band * resultColumnCount / bandCount), (int) ((band + 1) * resultColumnCount / bandCount));
-                    finishBand(rowBlock);
+                    if (finishedBands != null) {
+                        finishBand(rowBlock);
+                    }
                 } catch (final Throwable e) {
                     // Even an undeclared checked failure must release every parked worker.
                     synchronized (this) {
@@ -1417,10 +1421,6 @@ public final class Matrices {
     /** The outer array is always an Object[], including when its rows hold primitive values. */
     private static Object[] allocateRows(final int rowCount, final int columnCount, final Class<?> eleType) {
         if (eleType == Object.class) {
-            if (rowCount <= 8) {
-                return new Object[rowCount][columnCount];
-            }
-
             final Object[][] result = new Object[rowCount][];
 
             for (int i = 0; i < rowCount; i++) {
@@ -1450,15 +1450,8 @@ public final class Matrices {
             }
         }
 
-        if (rowCount <= 8) {
-            // Array.newInstance(eleType, rowCount, columnCount) always allocates a fresh outer array even when
-            // rowCount == 0 (unlike N.newArray which can return a cached shared empty array), creates identity-distinct
-            // rows even when columnCount == 0, and skips inner allocations when rowCount == 0.
-            return (Object[]) java.lang.reflect.Array.newInstance(eleType, rowCount, columnCount);
-        }
-
-        // Above a handful of rows, the multi-dimensional native call allocates each row on a C++ slow path,
-        // measuring up to 7x slower than one intrinsified one-dimensional allocation per row.
+        // One-dimensional allocations avoid a temporary int[] for the dimensions and the native
+        // multidimensional allocation path. Even zero-length rows must have independent identities.
         final Object[] result = (Object[]) java.lang.reflect.Array.newInstance(eleType.arrayType(), rowCount);
 
         for (int i = 0; i < rowCount; i++) {
@@ -1576,7 +1569,11 @@ public final class Matrices {
         try {
             action.run();
         } finally {
-            Matrices.setParallelMode(original);
+            // Even a same-mode callback can change the mode. Leave an unchanged default alone
+            // so the next lookup can reuse the ThreadLocal entry with its null value.
+            if (parallelMode != original || getParallelMode() != original) {
+                setParallelMode(original);
+            }
         }
     }
 
@@ -1618,7 +1615,9 @@ public final class Matrices {
         try {
             return supplier.get();
         } finally {
-            Matrices.setParallelMode(original);
+            if (parallelMode != original || getParallelMode() != original) {
+                setParallelMode(original);
+            }
         }
     }
 
@@ -3704,15 +3703,10 @@ public final class Matrices {
                         return table;
                     }
 
-                    if (hoist) {
-                        for (int k = 0; k < size; k++) {
-                            rows[k] = matrices[k].a[i];
-                        }
-                    }
-
                     final byte[] firstTmp = taskShared == null ? new byte[size] : taskShared;
                     if (hoist) {
                         for (int k = 0; k < size; k++) {
+                            rows[k] = matrices[k].a[i];
                             firstTmp[k] = rows[k][fromCol];
                         }
                     } else {
@@ -3913,15 +3907,10 @@ public final class Matrices {
                         return table;
                     }
 
-                    if (hoist) {
-                        for (int k = 0; k < size; k++) {
-                            rows[k] = matrices[k].a[i];
-                        }
-                    }
-
                     final byte[] firstTmp = taskShared == null ? new byte[size] : taskShared;
                     if (hoist) {
                         for (int k = 0; k < size; k++) {
+                            rows[k] = matrices[k].a[i];
                             firstTmp[k] = rows[k][fromCol];
                         }
                     } else {
@@ -4539,15 +4528,10 @@ public final class Matrices {
                         return table;
                     }
 
-                    if (hoist) {
-                        for (int k = 0; k < size; k++) {
-                            rows[k] = matrices[k].a[i];
-                        }
-                    }
-
                     final int[] firstTmp = taskShared == null ? new int[size] : taskShared;
                     if (hoist) {
                         for (int k = 0; k < size; k++) {
+                            rows[k] = matrices[k].a[i];
                             firstTmp[k] = rows[k][fromCol];
                         }
                     } else {
@@ -4916,15 +4900,10 @@ public final class Matrices {
                         return table;
                     }
 
-                    if (hoist) {
-                        for (int k = 0; k < size; k++) {
-                            rows[k] = matrices[k].a[i];
-                        }
-                    }
-
                     final int[] firstTmp = taskShared == null ? new int[size] : taskShared;
                     if (hoist) {
                         for (int k = 0; k < size; k++) {
+                            rows[k] = matrices[k].a[i];
                             firstTmp[k] = rows[k][fromCol];
                         }
                     } else {
@@ -5122,15 +5101,10 @@ public final class Matrices {
                         return table;
                     }
 
-                    if (hoist) {
-                        for (int k = 0; k < size; k++) {
-                            rows[k] = matrices[k].a[i];
-                        }
-                    }
-
                     final int[] firstTmp = taskShared == null ? new int[size] : taskShared;
                     if (hoist) {
                         for (int k = 0; k < size; k++) {
+                            rows[k] = matrices[k].a[i];
                             firstTmp[k] = rows[k][fromCol];
                         }
                     } else {
@@ -5742,15 +5716,10 @@ public final class Matrices {
                         return table;
                     }
 
-                    if (hoist) {
-                        for (int k = 0; k < size; k++) {
-                            rows[k] = matrices[k].a[i];
-                        }
-                    }
-
                     final long[] firstTmp = taskShared == null ? new long[size] : taskShared;
                     if (hoist) {
                         for (int k = 0; k < size; k++) {
+                            rows[k] = matrices[k].a[i];
                             firstTmp[k] = rows[k][fromCol];
                         }
                     } else {
@@ -5949,15 +5918,10 @@ public final class Matrices {
                         return table;
                     }
 
-                    if (hoist) {
-                        for (int k = 0; k < size; k++) {
-                            rows[k] = matrices[k].a[i];
-                        }
-                    }
-
                     final long[] firstTmp = taskShared == null ? new long[size] : taskShared;
                     if (hoist) {
                         for (int k = 0; k < size; k++) {
+                            rows[k] = matrices[k].a[i];
                             firstTmp[k] = rows[k][fromCol];
                         }
                     } else {
@@ -6393,15 +6357,10 @@ public final class Matrices {
                         return table;
                     }
 
-                    if (hoist) {
-                        for (int k = 0; k < size; k++) {
-                            rows[k] = matrices[k].a[i];
-                        }
-                    }
-
                     final double[] firstTmp = taskShared == null ? new double[size] : taskShared;
                     if (hoist) {
                         for (int k = 0; k < size; k++) {
+                            rows[k] = matrices[k].a[i];
                             firstTmp[k] = rows[k][fromCol];
                         }
                     } else {
@@ -7233,15 +7192,10 @@ public final class Matrices {
                         return table;
                     }
 
-                    if (hoist) {
-                        for (int k = 0; k < size; k++) {
-                            rows[k] = matrices[k].a[i];
-                        }
-                    }
-
                     final T[] firstTmp = taskShared == null ? Matrix.newIndependentRow(normalizedInputType, size) : taskShared;
                     if (hoist) {
                         for (int k = 0; k < size; k++) {
+                            rows[k] = matrices[k].a[i];
                             firstTmp[k] = rows[k][fromCol];
                         }
                     } else {
@@ -7408,10 +7362,10 @@ public final class Matrices {
             throw new IllegalArgumentException(cs.matrices + "[0] is null");
         }
 
-        // Defer the set until there are three distinct types. A repeated pair can use
-        // the same allocation-free assignability and sibling checks as a two-way stack.
+        // A repeated pair or triple needs no set. Only distinct types affect the ranking.
         final Class<?> firstType = first.elementType;
         Class<?> secondType = null;
+        Class<?> thirdType = null;
         Set<Class<?>> distinctTypes = null;
 
         for (int i = 1; i < matrices.length; i++) {
@@ -7422,27 +7376,31 @@ public final class Matrices {
 
             final Class<?> type = matrix.elementType;
 
-            if (type == firstType || type == secondType) {
+            if (type == firstType || type == secondType || type == thirdType) {
                 continue;
             }
 
             if (secondType == null) {
                 secondType = type;
+            } else if (thirdType == null) {
+                thirdType = type;
             } else {
                 if (distinctTypes == null) {
                     distinctTypes = new LinkedHashSet<>();
                     distinctTypes.add(firstType);
                     distinctTypes.add(secondType);
+                    distinctTypes.add(thirdType);
                 }
                 distinctTypes.add(type);
             }
         }
 
-        if (distinctTypes == null) {
+        if (thirdType == null) {
             return (Class<T>) (secondType == null ? firstType : resolveCommonAssignableType(firstType, secondType));
         }
 
-        return (Class<T>) resolveCommonType(distinctTypes.toArray(new Class<?>[distinctTypes.size()]));
+        return (Class<T>) resolveCommonType(
+                distinctTypes == null ? new Class<?>[] { firstType, secondType, thirdType } : distinctTypes.toArray(new Class<?>[distinctTypes.size()]));
     }
 
     /**
@@ -7518,6 +7476,31 @@ public final class Matrices {
 
     /** Intersects the supertypes of distinct inputs and ranks the common candidates by total distance. */
     private static Class<?> rankCommonTypes(final Class<?>[] types) {
+        // The callers have already ruled out a common input type and a shared direct
+        // non-Object superclass. An interface declared directly by every input therefore
+        // has the best possible total distance. Intersect short lists before building
+        // any inheritance graphs, bounding the number of comparisons per interface.
+        final Class<?>[] direct = types[0].getInterfaces();
+        if (direct.length > 0 && direct.length <= 8) {
+            int common = direct.length;
+            for (int i = 1; i < types.length && common > 0; i++) {
+                final Class<?>[] interfaces = types[i].getInterfaces();
+                int kept = 0;
+                for (int j = 0; j < common; j++) {
+                    for (final Class<?> candidate : interfaces) {
+                        if (candidate == direct[j]) {
+                            direct[kept++] = candidate;
+                            break;
+                        }
+                    }
+                }
+                common = kept;
+            }
+            if (common != 0) {
+                return common == 1 ? direct[0] : rankInterfaces(direct, common, new long[common]);
+            }
+        }
+
         final Map<Class<?>, Integer> first = collectTypeDistances(types[0]);
         final Class<?>[] candidates = first.keySet().toArray(Class<?>[]::new);
         final long[] totals = new long[candidates.length];
@@ -7571,16 +7554,20 @@ public final class Matrices {
             return interfaceCount == 0 ? Object.class : candidates[0];
         }
 
+        return rankInterfaces(candidates, interfaceCount, totals);
+    }
+
+    private static Class<?> rankInterfaces(final Class<?>[] candidates, final int interfaceCount, final long[] methodCounts) {
         // getMethods() resolves the classes in method signatures. An optional library may be
         // absent even though the matrix element classes themselves loaded successfully. In
         // that case break the entire tie by specificity and name so input order cannot matter.
-        // Reuse the distance buffer for method counts. Leave the candidates intact
-        // until all lookups have succeeded, so the fallback still sees every tie.
+        // Leave the candidates intact until all lookups have succeeded, so the fallback
+        // still sees every tie.
         int bestMethodCount = -1;
         for (int i = 0; i < interfaceCount; i++) {
             try {
                 final int methodCount = candidates[i].getMethods().length;
-                totals[i] = methodCount;
+                methodCounts[i] = methodCount;
                 bestMethodCount = Math.max(bestMethodCount, methodCount);
             } catch (final LinkageError missingSignatureType) {
                 return selectMostSpecificCommonType(candidates, interfaceCount);
@@ -7589,7 +7576,7 @@ public final class Matrices {
 
         int richest = 0;
         for (int i = 0; i < interfaceCount; i++) {
-            if (totals[i] == bestMethodCount) {
+            if (methodCounts[i] == bestMethodCount) {
                 candidates[richest++] = candidates[i];
             }
         }

@@ -2209,8 +2209,14 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
         final byte[][] c = new byte[newRowCount][];
 
-        for (int i = fromRowIndex; i < toRowIndex; i++) {
-            c[i - fromRowIndex] = java.util.Arrays.copyOfRange(a[i], fromColumnIndex, toColumnIndex);
+        if (newColumnCount == 1) {
+            for (int i = fromRowIndex; i < toRowIndex; i++) {
+                c[i - fromRowIndex] = new byte[] { a[i][fromColumnIndex] };
+            }
+        } else {
+            for (int i = fromRowIndex; i < toRowIndex; i++) {
+                c[i - fromRowIndex] = java.util.Arrays.copyOfRange(a[i], fromColumnIndex, toColumnIndex);
+            }
         }
 
         return wrapResult(c, newColumnCount);
@@ -2825,51 +2831,60 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
             return wrapResult(c, 1);
         }
 
-        final byte[][] c = newRows(newRowCount, newColumnCount);
-        final int rowLen = (int) Math.ceilDiv(elementCount, newColumnCount);
+        final byte[][] c = new byte[newRowCount][];
+        final int dataRows = (int) Math.ceilDiv(elementCount, newColumnCount);
 
         if (columnCount == 1) {
             // A scalar load avoids one arraycopy per source cell.
             int src = 0;
 
-            for (int i = 0; i < rowLen; i++) {
-                final byte[] dstRow = c[i];
+            for (int i = 0; i < dataRows; i++) {
+                final byte[] dstRow = new byte[newColumnCount];
                 final int limit = Math.min(newColumnCount, rowCount - src);
 
                 for (int j = 0; j < limit; j++) {
                     dstRow[j] = a[src++][0];
                 }
+
+                c[i] = dstRow;
             }
         } else if (rowCount == 1) {
-            final byte[] firstRow = a[0];
+            final byte[] srcRow = a[0];
 
-            for (int i = 0; i < rowLen; i++) {
-                System.arraycopy(firstRow, i * newColumnCount, c[i], 0, (int) N.min(newColumnCount, elementCount - (long) i * newColumnCount));
+            for (int i = 0; i < dataRows; i++) {
+                final int offset = i * newColumnCount;
+                final byte[] dstRow = new byte[newColumnCount];
+                System.arraycopy(srcRow, offset, dstRow, 0, Math.min(newColumnCount, columnCount - offset));
+                c[i] = dstRow;
             }
         } else {
-            // Both sides advance in row-major order, so the relayout is a sequence of
-            // contiguous-run copies tracked by a (srcRow, srcColumn) cursor.
+            // Copy contiguous runs and finish each destination row while it is still hot.
             int srcRow = 0;
             int srcColumn = 0;
-            byte[] src = a[0];
 
-            for (int i = 0; i < rowLen; i++) {
-                final byte[] destRow = c[i];
-                final int rowLength = (int) N.min(newColumnCount, elementCount - (long) i * newColumnCount);
+            for (int i = 0; i < dataRows; i++) {
+                final byte[] dstRow = new byte[newColumnCount];
+                final int rowLength = (int) Math.min(newColumnCount, elementCount - (long) i * newColumnCount);
                 int copied = 0;
 
                 while (copied < rowLength) {
-                    final int chunk = N.min(columnCount - srcColumn, rowLength - copied);
-                    System.arraycopy(src, srcColumn, destRow, copied, chunk);
+                    final int chunk = Math.min(columnCount - srcColumn, rowLength - copied);
+                    System.arraycopy(a[srcRow], srcColumn, dstRow, copied, chunk);
                     copied += chunk;
                     srcColumn += chunk;
 
                     if (srcColumn == columnCount) {
                         srcColumn = 0;
-                        src = ++srcRow < rowCount ? a[srcRow] : null;
+                        srcRow++;
                     }
                 }
+
+                c[i] = dstRow;
             }
+        }
+
+        for (int i = dataRows; i < newRowCount; i++) {
+            c[i] = new byte[newColumnCount];
         }
 
         return wrapResult(c, newColumnCount);
@@ -4215,12 +4230,34 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
     /** Checks the first dot product before allocating the result table or packing a reusable right column. */
     private static ByteMatrix multiplyExactVectorSequential(final byte[][] left, final byte[][] right, final int rowCount, final int innerCount)
             throws ArithmeticException {
+        if (rowCount == 3 && innerCount <= MATRIX_VECTOR_PACK_CHUNK) {
+            // Read the column once. Check the completed sums in row order before allocating the result.
+            // The chunk limit bounds the magnitude by 4096 * 128 * 128, well within int range.
+            final byte[] firstRow = left[0];
+            final byte[] secondRow = left[1];
+            final byte[] thirdRow = left[2];
+            int firstSum = 0;
+            int secondSum = 0;
+            int thirdSum = 0;
+
+            for (int k = 0; k < innerCount; k++) {
+                final int factor = right[k][0];
+                firstSum += firstRow[k] * factor;
+                secondSum += secondRow[k] * factor;
+                thirdSum += thirdRow[k] * factor;
+            }
+
+            final byte first = toByteExact(firstSum);
+            final byte second = toByteExact(secondSum);
+            final byte third = toByteExact(thirdSum);
+            return wrapResult(new byte[][] { { first }, { second }, { third } }, 1);
+        }
+
         final byte first = toByteExact(dotProduct(left[0], right));
         final byte[][] result = new byte[rowCount][];
         result[0] = new byte[] { first };
 
-        // Packing only saves repeated row lookups when at least two rows still need the column.
-        if (rowCount > 2 && innerCount <= MATRIX_VECTOR_PACK_CHUNK) {
+        if (rowCount > 3 && innerCount <= MATRIX_VECTOR_PACK_CHUNK) {
             final byte[] rhs = new byte[innerCount];
             for (int k = 0; k < innerCount; k++) {
                 rhs[k] = right[k][0];
@@ -4251,9 +4288,19 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
         final byte[][] result = new byte[rowCount][];
         result[0] = new byte[] { first };
         final byte[] column = packColumn(right);
+
+        if (!inParallel) {
+            for (int i = 1; i < rowCount; i++) {
+                final long sum = column == null ? dotProduct(left[i], right) : longDotProduct(left[i], column);
+                result[i] = new byte[] { toByteExact(sum) };
+            }
+
+            return wrapResult(result, 1);
+        }
+
         final AtomicBoolean failed = new AtomicBoolean();
 
-        Matrices.matrixMultiplyExactInBands(inParallel, rowCount, 1, Byte.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol, toCol) -> {
+        Matrices.matrixMultiplyExactInParallel(rowCount, 1, Byte.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol, toCol) -> {
             try {
                 for (int i = Math.max(1, fromRow); i < toRow && !failed.get(); i++) {
                     final long sum = column == null ? dotProduct(left[i], right) : longDotProduct(left[i], column);

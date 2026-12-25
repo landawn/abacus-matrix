@@ -2179,8 +2179,14 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
 
         final char[][] c = new char[newRowCount][];
 
-        for (int i = fromRowIndex; i < toRowIndex; i++) {
-            c[i - fromRowIndex] = java.util.Arrays.copyOfRange(a[i], fromColumnIndex, toColumnIndex);
+        if (newColumnCount == 1) {
+            for (int i = fromRowIndex; i < toRowIndex; i++) {
+                c[i - fromRowIndex] = new char[] { a[i][fromColumnIndex] };
+            }
+        } else {
+            for (int i = fromRowIndex; i < toRowIndex; i++) {
+                c[i - fromRowIndex] = java.util.Arrays.copyOfRange(a[i], fromColumnIndex, toColumnIndex);
+            }
         }
 
         return wrapResult(c, newColumnCount);
@@ -2817,50 +2823,60 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
             return wrapResult(c, 1);
         }
 
-        final char[][] c = newRows(newRowCount, newColumnCount);
-        final int rowLen = (int) Math.ceilDiv(elementCount, newColumnCount);
+        final char[][] c = new char[newRowCount][];
+        final int dataRows = (int) Math.ceilDiv(elementCount, newColumnCount);
 
         if (columnCount == 1) {
+            // A scalar load avoids one arraycopy per source cell.
             int src = 0;
 
-            for (int i = 0; i < rowLen; i++) {
-                final char[] dstRow = c[i];
+            for (int i = 0; i < dataRows; i++) {
+                final char[] dstRow = new char[newColumnCount];
                 final int limit = Math.min(newColumnCount, rowCount - src);
 
                 for (int j = 0; j < limit; j++) {
                     dstRow[j] = a[src++][0];
                 }
+
+                c[i] = dstRow;
             }
         } else if (rowCount == 1) {
-            final char[] srcRow0 = a[0];
+            final char[] srcRow = a[0];
 
-            for (int i = 0; i < rowLen; i++) {
-                System.arraycopy(srcRow0, i * newColumnCount, c[i], 0, (int) Math.min(newColumnCount, elementCount - (long) i * newColumnCount));
+            for (int i = 0; i < dataRows; i++) {
+                final int offset = i * newColumnCount;
+                final char[] dstRow = new char[newColumnCount];
+                System.arraycopy(srcRow, offset, dstRow, 0, Math.min(newColumnCount, columnCount - offset));
+                c[i] = dstRow;
             }
         } else {
-            // Both sides advance in row-major order, so the relayout is a sequence of
-            // contiguous-run copies tracked by a (srcRow, srcColumn) cursor.
+            // Copy contiguous runs and finish each destination row while it is still hot.
             int srcRow = 0;
             int srcColumn = 0;
-            char[] src = a[0];
 
-            for (int i = 0; i < rowLen; i++) {
-                final char[] dstRow = c[i];
+            for (int i = 0; i < dataRows; i++) {
+                final char[] dstRow = new char[newColumnCount];
                 final int rowLength = (int) Math.min(newColumnCount, elementCount - (long) i * newColumnCount);
                 int copied = 0;
 
                 while (copied < rowLength) {
                     final int chunk = Math.min(columnCount - srcColumn, rowLength - copied);
-                    System.arraycopy(src, srcColumn, dstRow, copied, chunk);
+                    System.arraycopy(a[srcRow], srcColumn, dstRow, copied, chunk);
                     copied += chunk;
                     srcColumn += chunk;
 
                     if (srcColumn == columnCount) {
                         srcColumn = 0;
-                        src = ++srcRow < rowCount ? a[srcRow] : null;
+                        srcRow++;
                     }
                 }
+
+                c[i] = dstRow;
             }
+        }
+
+        for (int i = dataRows; i < newRowCount; i++) {
+            c[i] = new char[newColumnCount];
         }
 
         return wrapResult(c, newColumnCount);
@@ -4195,15 +4211,36 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         }
     }
 
-    /** Pack a short right-hand column only when at least two remaining rows can share it. */
+    /** Checks the first dot product before allocating the result table or packing a reusable right column. */
     private static CharMatrix multiplyExactVectorSequential(final char[][] left, final char[][] right, final int rowCount, final int innerCount)
             throws ArithmeticException {
-        // Validate the first row before allocating either the result table or a packed column.
+        if (rowCount == 3 && innerCount <= MATRIX_VECTOR_PACK_CHUNK) {
+            // Read the column once. Check the completed sums in row order before allocating the result.
+            final char[] firstRow = left[0];
+            final char[] secondRow = left[1];
+            final char[] thirdRow = left[2];
+            long firstSum = 0;
+            long secondSum = 0;
+            long thirdSum = 0;
+
+            for (int k = 0; k < innerCount; k++) {
+                final long factor = right[k][0];
+                firstSum += firstRow[k] * factor;
+                secondSum += secondRow[k] * factor;
+                thirdSum += thirdRow[k] * factor;
+            }
+
+            final char first = toCharExact(firstSum);
+            final char second = toCharExact(secondSum);
+            final char third = toCharExact(thirdSum);
+            return wrapResult(new char[][] { { first }, { second }, { third } }, 1);
+        }
+
         final char first = toCharExact(dotProduct(left[0], right));
         final char[][] result = new char[rowCount][];
         result[0] = new char[] { first };
 
-        if (innerCount <= MATRIX_VECTOR_PACK_CHUNK && rowCount > 2) {
+        if (rowCount > 3 && innerCount <= MATRIX_VECTOR_PACK_CHUNK) {
             final char[] rhs = new char[innerCount];
             for (int k = 0; k < innerCount; k++) {
                 rhs[k] = right[k][0];
@@ -4234,9 +4271,19 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         final char[][] result = new char[rowCount][];
         result[0] = new char[] { first };
         final char[] column = packColumn(right);
+
+        if (!inParallel) {
+            for (int i = 1; i < rowCount; i++) {
+                final long sum = column == null ? dotProduct(left[i], right) : longDotProduct(left[i], column);
+                result[i] = new char[] { toCharExact(sum) };
+            }
+
+            return wrapResult(result, 1);
+        }
+
         final AtomicBoolean failed = new AtomicBoolean();
 
-        Matrices.matrixMultiplyExactInBands(inParallel, rowCount, 1, Character.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol, toCol) -> {
+        Matrices.matrixMultiplyExactInParallel(rowCount, 1, Character.BYTES, chunkWidth -> null, (noScratch, fromRow, toRow, fromCol, toCol) -> {
             try {
                 for (int i = Math.max(1, fromRow); i < toRow && !failed.get(); i++) {
                     final long sum = column == null ? dotProduct(left[i], right) : longDotProduct(left[i], column);

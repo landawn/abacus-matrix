@@ -85,7 +85,12 @@ abstract class IndexedStreamIterator<R, S> extends ObjIteratorEx<S> {
     }
 
     static <T> Stream<T> row(final T[] row) {
-        return row.length == 0 ? Stream.empty() : Stream.of(new IndexedStreamIterator<T[], T>(row, 0, row.length) {
+        return row(row, 0, row.length);
+    }
+
+    /** Reads a validated slice of a physical row, releasing the array on exhaustion. */
+    static <T> Stream<T> row(final T[] row, final int start, final int end) {
+        return start == end ? Stream.empty() : Stream.of(new IndexedStreamIterator<T[], T>(row, start, end) {
             @Override
             T valueAt(final T[] values, final int index) {
                 return values[index];
@@ -107,7 +112,7 @@ abstract class IndexedStreamIterator<R, S> extends ObjIteratorEx<S> {
 
             @Override
             List<T> readList(final T[] values, final int from, final int to) {
-                if (from == 0) {
+                if (from == 0 && to == values.length) {
                     return Matrix.copyRowToList(values);
                 }
 

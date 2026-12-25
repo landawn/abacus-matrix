@@ -16,6 +16,7 @@ package com.landawn.abacus.matrix;
 
 import java.io.IOException;
 import java.io.PrintStream;
+import java.io.StringWriter;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Formattable;
@@ -667,6 +668,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             rotateRowCycles(a, start, column, rows, null, shift);
             return true;
         }
+        if (first == 0 && shift == rows - 1 && source[rows - 1] == a[start] && copyReversedRows(source, start, column, rows, columns)) {
+            return true;
+        }
         if (lastIndexOfRow(source, a[start + first], first + 1, rows) < 0) {
             return false;
         }
@@ -690,6 +694,37 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             }
         }
         return balance == 0 && copyMovedRows(source, start, column, rows, first, moved);
+    }
+
+    // A reversal needs neither an identity index nor a cycle table. Check every pair
+    // before writing, including the runtime row types so stores are safe in either order.
+    private boolean copyReversedRows(final A[] source, final int start, final int column, final int rows, final int columns) {
+        final int last = start + rows - 1;
+        for (int i = 0; i < rows; i++) {
+            if (source[i] != a[last - i] || a[start + i].getClass() != a[last - i].getClass()) {
+                return false;
+            }
+        }
+
+        // Use the private outer array after validation. The caller's table can itself be a destination row.
+        final int chunkSize = Math.min(columns, MAX_ROW_COPY_CHUNK);
+        final Object scratch = java.lang.reflect.Array.newInstance(elementType, chunkSize);
+        for (int top = start, bottom = last; top < bottom; top++, bottom--) {
+            // A positive column offset can overwrite the next chunk. Start at the right.
+            for (int end = columns; end > 0;) {
+                final int count = Math.min(end, chunkSize);
+                final int from = end - count;
+                System.arraycopy(a[top], from, scratch, 0, count);
+                System.arraycopy(a[bottom], from, a[top], column + from, count);
+                System.arraycopy(scratch, 0, a[bottom], column + from, count);
+                end = from;
+            }
+        }
+        if ((rows & 1) != 0 && column != 0) {
+            final A middle = a[start + rows / 2];
+            System.arraycopy(middle, 0, middle, column, columns);
+        }
+        return true;
     }
 
     /**
@@ -3790,9 +3825,12 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
                 // cell and separator (each synchronized on a StringWriter or PrintStream) made a 1000 x 1000 matrix
                 // about 1.8-1.9x slower to append to a StringWriter, and 12-24x slower to a PrintStream.
                 final StringBuilder chunk = new StringBuilder(Math.min(APPEND_CHUNK_CHARS + 64, estimateStringCapacity(rowCount, elementCount, 8)));
-                appendPrimitiveRows(chunk, ARRAY_PRINT_SEPARATOR, output);
+                // StringWriter.append converts a mutable sequence to a String before copying
+                // it into its buffer. Only an exact StringWriter has no overriding callbacks.
+                final Appendable sink = output.getClass() == StringWriter.class ? ((StringWriter) output).getBuffer() : output;
+                appendPrimitiveRows(chunk, ARRAY_PRINT_SEPARATOR, sink);
                 if (!chunk.isEmpty()) {
-                    output.append(chunk.toString());
+                    appendChunk(chunk, sink);
                 }
             }
         } catch (final IOException e) {
@@ -4128,14 +4166,18 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
 
     private static void flushIfFull(final StringBuilder chunk, final Appendable sink) {
         if (sink != null && chunk.length() >= APPEND_CHUNK_CHARS) {
-            // An Appendable can keep the CharSequence, so hand it an immutable copy.
             try {
-                sink.append(chunk.toString());
+                appendChunk(chunk, sink);
             } catch (final IOException e) {
                 throw new UncheckedIOException(e);
             }
             chunk.setLength(0);
         }
+    }
+
+    private static void appendChunk(final StringBuilder chunk, final Appendable sink) throws IOException {
+        // StringBuffer copies the characters immediately. Other destinations may keep the sequence.
+        sink.append(sink instanceof StringBuffer ? chunk : chunk.toString());
     }
 
     /**

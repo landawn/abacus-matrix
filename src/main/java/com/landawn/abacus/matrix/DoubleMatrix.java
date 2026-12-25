@@ -390,18 +390,21 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
         } else {
             result = new double[rowCount][];
             for (int i = 0; i < rowCount; i++) {
-                final int[] sourceRow = rows[i];
-                final double[] targetRow = new double[columnCount];
-
-                for (int j = 0; j < columnCount; j++) {
-                    targetRow[j] = sourceRow[j]; // NOSONAR
-                }
-
-                result[i] = targetRow;
+                result[i] = widenRow(rows[i]);
             }
         }
 
         return wrapResult(result, columnCount);
+    }
+
+    private static double[] widenRow(final int[] sourceRow) {
+        final double[] targetRow = new double[sourceRow.length];
+
+        for (int j = 0; j < sourceRow.length; j++) {
+            targetRow[j] = sourceRow[j]; // NOSONAR
+        }
+
+        return targetRow;
     }
 
     /**
@@ -488,18 +491,21 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
         } else {
             result = new double[rowCount][];
             for (int i = 0; i < rowCount; i++) {
-                final long[] sourceRow = rows[i];
-                final double[] targetRow = new double[columnCount];
-
-                for (int j = 0; j < columnCount; j++) {
-                    targetRow[j] = sourceRow[j]; // NOSONAR
-                }
-
-                result[i] = targetRow;
+                result[i] = widenRow(rows[i]);
             }
         }
 
         return wrapResult(result, columnCount);
+    }
+
+    private static double[] widenRow(final long[] sourceRow) {
+        final double[] targetRow = new double[sourceRow.length];
+
+        for (int j = 0; j < sourceRow.length; j++) {
+            targetRow[j] = sourceRow[j]; // NOSONAR
+        }
+
+        return targetRow;
     }
 
     /**
@@ -585,18 +591,21 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
         } else {
             result = new double[rowCount][];
             for (int i = 0; i < rowCount; i++) {
-                final float[] sourceRow = rows[i];
-                final double[] targetRow = new double[columnCount];
-
-                for (int j = 0; j < columnCount; j++) {
-                    targetRow[j] = sourceRow[j]; // NOSONAR
-                }
-
-                result[i] = targetRow;
+                result[i] = widenRow(rows[i]);
             }
         }
 
         return wrapResult(result, columnCount);
+    }
+
+    private static double[] widenRow(final float[] sourceRow) {
+        final double[] targetRow = new double[sourceRow.length];
+
+        for (int j = 0; j < sourceRow.length; j++) {
+            targetRow[j] = sourceRow[j]; // NOSONAR
+        }
+
+        return targetRow;
     }
 
     /**
@@ -677,18 +686,21 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
         } else {
             result = new double[rowCount][];
             for (int i = 0; i < rowCount; i++) {
-                final byte[] sourceRow = rows[i];
-                final double[] targetRow = new double[columnCount];
-
-                for (int j = 0; j < columnCount; j++) {
-                    targetRow[j] = sourceRow[j]; // NOSONAR
-                }
-
-                result[i] = targetRow;
+                result[i] = widenRow(rows[i]);
             }
         }
 
         return wrapResult(result, columnCount);
+    }
+
+    private static double[] widenRow(final byte[] sourceRow) {
+        final double[] targetRow = new double[sourceRow.length];
+
+        for (int j = 0; j < sourceRow.length; j++) {
+            targetRow[j] = sourceRow[j]; // NOSONAR
+        }
+
+        return targetRow;
     }
 
     /**
@@ -769,18 +781,21 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
         } else {
             result = new double[rowCount][];
             for (int i = 0; i < rowCount; i++) {
-                final short[] sourceRow = rows[i];
-                final double[] targetRow = new double[columnCount];
-
-                for (int j = 0; j < columnCount; j++) {
-                    targetRow[j] = sourceRow[j]; // NOSONAR
-                }
-
-                result[i] = targetRow;
+                result[i] = widenRow(rows[i]);
             }
         }
 
         return wrapResult(result, columnCount);
+    }
+
+    private static double[] widenRow(final short[] sourceRow) {
+        final double[] targetRow = new double[sourceRow.length];
+
+        for (int j = 0; j < sourceRow.length; j++) {
+            targetRow[j] = sourceRow[j]; // NOSONAR
+        }
+
+        return targetRow;
     }
 
     /**
@@ -861,18 +876,21 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
         } else {
             result = new double[rowCount][];
             for (int i = 0; i < rowCount; i++) {
-                final char[] sourceRow = rows[i];
-                final double[] targetRow = new double[columnCount];
-
-                for (int j = 0; j < columnCount; j++) {
-                    targetRow[j] = sourceRow[j]; // NOSONAR
-                }
-
-                result[i] = targetRow;
+                result[i] = widenRow(rows[i]);
             }
         }
 
         return wrapResult(result, columnCount);
+    }
+
+    private static double[] widenRow(final char[] sourceRow) {
+        final double[] targetRow = new double[sourceRow.length];
+
+        for (int j = 0; j < sourceRow.length; j++) {
+            targetRow[j] = sourceRow[j]; // NOSONAR
+        }
+
+        return targetRow;
     }
 
     /**
@@ -2728,8 +2746,14 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
 
         final double[][] c = new double[newRowCount][];
 
-        for (int i = fromRowIndex; i < toRowIndex; i++) {
-            c[i - fromRowIndex] = java.util.Arrays.copyOfRange(a[i], fromColumnIndex, toColumnIndex);
+        if (newColumnCount == 1) {
+            for (int i = fromRowIndex; i < toRowIndex; i++) {
+                c[i - fromRowIndex] = new double[] { a[i][fromColumnIndex] };
+            }
+        } else {
+            for (int i = fromRowIndex; i < toRowIndex; i++) {
+                c[i - fromRowIndex] = java.util.Arrays.copyOfRange(a[i], fromColumnIndex, toColumnIndex);
+            }
         }
 
         return wrapResult(c, newColumnCount);
@@ -3370,54 +3394,60 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
             return wrapResult(c, 1);
         }
 
-        final double[][] c = newRows(newRowCount, newColumnCount);
-        final int rowLen = (int) Math.ceilDiv(elementCount, newColumnCount);
+        final double[][] c = new double[newRowCount][];
+        final int dataRows = (int) Math.ceilDiv(elementCount, newColumnCount);
 
         if (columnCount == 1) {
+            // A scalar load avoids one arraycopy per source cell.
             int src = 0;
 
-            for (int i = 0; i < rowLen; i++) {
-                final double[] dstRow = c[i];
+            for (int i = 0; i < dataRows; i++) {
+                final double[] dstRow = new double[newColumnCount];
                 final int limit = Math.min(newColumnCount, rowCount - src);
 
                 for (int j = 0; j < limit; j++) {
                     dstRow[j] = a[src++][0];
                 }
+
+                c[i] = dstRow;
             }
         } else if (rowCount == 1) {
             final double[] srcRow = a[0];
 
-            for (int i = 0; i < rowLen; i++) {
-                System.arraycopy(srcRow, i * newColumnCount, c[i], 0, (int) N.min(newColumnCount, elementCount - (long) i * newColumnCount));
+            for (int i = 0; i < dataRows; i++) {
+                final int offset = i * newColumnCount;
+                final double[] dstRow = new double[newColumnCount];
+                System.arraycopy(srcRow, offset, dstRow, 0, Math.min(newColumnCount, columnCount - offset));
+                c[i] = dstRow;
             }
         } else {
-            // Both sides advance in row-major order, so the relayout is a sequence of
-            // contiguous-run copies tracked by a (srcRowIndex, srcColumn) cursor.
-            int srcRowIndex = 0;
+            // Copy contiguous runs and finish each destination row while it is still hot.
+            int srcRow = 0;
             int srcColumn = 0;
-            double[] srcRow = a[0];
 
-            for (int i = 0; i < rowLen; i++) {
-                final int rowLength = (int) N.min(newColumnCount, elementCount - (long) i * newColumnCount);
-                final double[] dstRow = c[i];
+            for (int i = 0; i < dataRows; i++) {
+                final double[] dstRow = new double[newColumnCount];
+                final int rowLength = (int) Math.min(newColumnCount, elementCount - (long) i * newColumnCount);
                 int copied = 0;
 
                 while (copied < rowLength) {
-                    final int chunk = N.min(columnCount - srcColumn, rowLength - copied);
-                    System.arraycopy(srcRow, srcColumn, dstRow, copied, chunk);
+                    final int chunk = Math.min(columnCount - srcColumn, rowLength - copied);
+                    System.arraycopy(a[srcRow], srcColumn, dstRow, copied, chunk);
                     copied += chunk;
                     srcColumn += chunk;
 
                     if (srcColumn == columnCount) {
                         srcColumn = 0;
-                        srcRowIndex++;
-
-                        if (srcRowIndex < rowCount) {
-                            srcRow = a[srcRowIndex];
-                        }
+                        srcRow++;
                     }
                 }
+
+                c[i] = dstRow;
             }
+        }
+
+        for (int i = dataRows; i < newRowCount; i++) {
+            c[i] = new double[newColumnCount];
         }
 
         return wrapResult(c, newColumnCount);
