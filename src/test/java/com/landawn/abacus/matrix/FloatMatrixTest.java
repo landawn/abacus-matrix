@@ -14,8 +14,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Random;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -30,7 +32,6 @@ import com.landawn.abacus.util.FloatList;
 import com.landawn.abacus.util.Sheet;
 import com.landawn.abacus.util.Sheet.Point;
 import com.landawn.abacus.util.Throwables;
-import com.landawn.abacus.util.u;
 import com.landawn.abacus.util.u.OptionalDouble;
 import com.landawn.abacus.util.u.OptionalFloat;
 import com.landawn.abacus.util.stream.FloatIteratorEx;
@@ -52,30 +53,38 @@ class FloatMatrixTest extends MatrixTestSupport {
         emptyMatrix = FloatMatrix.empty();
     }
 
+    private static <T> T under(final ParallelMode mode, final Supplier<T> supplier) {
+        return Matrices.callWithParallelMode(mode, supplier::get);
+    }
+
+    private static void assertDoubleMatricesEqualByLongBits(final DoubleMatrix expected, final DoubleMatrix actual) {
+        assertEquals(expected.rowCount(), actual.rowCount());
+        assertEquals(expected.columnCount(), actual.columnCount());
+        for (int i = 0; i < expected.rowCount(); i++) {
+            for (int j = 0; j < expected.columnCount(); j++) {
+                final double e = expected.get(i, j);
+                final double a = actual.get(i, j);
+                if (Double.isNaN(e)) {
+                    assertTrue(Double.isNaN(a), "Expected NaN at (" + i + "," + j + "), got " + a);
+                } else {
+                    assertEquals(Double.doubleToRawLongBits(e), Double.doubleToRawLongBits(a),
+                            "Bit mismatch at (" + i + "," + j + "): expected " + e + " got " + a);
+                }
+            }
+        }
+    }
+
     @Nested
     class ConstructorTests {
 
         @Test
         public void testConstructor() {
-            // Test with valid array
             float[][] arr = { { 1.0f, 2.0f }, { 3.0f, 4.0f } };
             FloatMatrix m = new FloatMatrix(arr);
             assertEquals(2, m.rowCount());
             assertEquals(2, m.columnCount());
-            assertEquals(1.0f, m.get(0, 0), DELTA);
-
-            // Test with null array
-            assertThrows(IllegalArgumentException.class, () -> new FloatMatrix(null));
-        }
-
-        @Test
-        public void testConstructor_WithValidArray() {
-            float[][] arr = { { 1.0f, 2.0f }, { 3.0f, 4.0f } };
-            FloatMatrix m = new FloatMatrix(arr);
-            assertEquals(2, m.rowCount());
-            assertEquals(2, m.columnCount());
-            assertEquals(1.0f, m.get(0, 0), DELTA);
-            assertEquals(4.0f, m.get(1, 1), DELTA);
+            assertEquals(1.0f, m.get(0, 0), 0.0f);
+            assertEquals(4.0f, m.get(1, 1), 0.0f);
         }
 
         @Test
@@ -89,16 +98,6 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testConstructor_WithValidArray_Values() {
-            float[][] arr = { { 1.0f, 2.0f }, { 3.0f, 4.0f } };
-            FloatMatrix m = new FloatMatrix(arr);
-            assertEquals(2, m.rowCount());
-            assertEquals(2, m.columnCount());
-            assertEquals(1.0f, m.get(0, 0));
-            assertEquals(4.0f, m.get(1, 1));
-        }
-
-        @Test
         public void testConstructor_WithLargerMatrix() {
             float[][] arr = { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } };
             FloatMatrix m = new FloatMatrix(arr);
@@ -108,29 +107,11 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testConstructor_WithValidArray_Values_DimensionsAndCornerValues() {
-            float[][] arr = { { 1.0f, 2.0f }, { 3.0f, 4.0f } };
-            FloatMatrix m = new FloatMatrix(arr);
-            assertEquals(2, m.rowCount());
-            assertEquals(2, m.columnCount());
-            assertEquals(1.0f, m.get(0, 0), 0.0f);
-            assertEquals(4.0f, m.get(1, 1), 0.0f);
-        }
-
-        @Test
         public void testConstructor_WithSingleElement() {
             FloatMatrix m = new FloatMatrix(new float[][] { { 42.5f } });
             assertEquals(1, m.rowCount());
             assertEquals(1, m.columnCount());
-            assertEquals(42.5f, m.get(0, 0), DELTA);
-        }
-
-        @Test
-        public void testConstructor_WithSingleElement_Shape1By1() {
-            FloatMatrix m = new FloatMatrix(new float[][] { { 42.5f } });
-            assertEquals(1, m.rowCount());
-            assertEquals(1, m.columnCount());
-            assertEquals(42.5f, m.get(0, 0));
+            assertEquals(42.5f, m.get(0, 0), 0.0f);
         }
 
         @Test
@@ -144,14 +125,6 @@ class FloatMatrixTest extends MatrixTestSupport {
             assertEquals(0, m.rowCount());
             assertEquals(0, m.columnCount());
             assertTrue(m.isEmpty());
-        }
-
-        @Test
-        public void testConstructor_WithSingleElement_Shape1By1_DimensionsAndValue() {
-            FloatMatrix m = new FloatMatrix(new float[][] { { 42.5f } });
-            assertEquals(1, m.rowCount());
-            assertEquals(1, m.columnCount());
-            assertEquals(42.5f, m.get(0, 0), 0.0f);
         }
     }
 
@@ -183,45 +156,18 @@ class FloatMatrixTest extends MatrixTestSupport {
             assertEquals(2, extended.columnCount());
             assertEquals(5.5f, extended.get(0, 0), DELTA);
         }
-
-        @Test
-        public void testRange_ZeroLength_IsOneByZero() {
-            // FloatMatrix doesn't have range, but let's verify equivalent behavior via repeat/reshape.
-            // This was a quick sanity check covered in LongMatrix tests; the FloatMatrix equivalent
-            // is implicit in reshape and resize edge cases.
-            FloatMatrix empty = FloatMatrix.empty();
-            assertTrue(empty.isEmpty());
-            assertEquals(0, empty.rowCount());
-            assertEquals(0, empty.columnCount());
-        }
     }
 
     @Nested
     class WrapTests {
 
-        // Test with valid array
         @Test
         public void testWrap() {
-            // Test with valid array
             float[][] arr = { { 1.0f, 2.0f }, { 3.0f, 4.0f } };
             FloatMatrix m = FloatMatrix.wrap(arr);
             assertEquals(2, m.rowCount());
             assertEquals(2, m.columnCount());
-
-            // Test with null/empty
-            assertThrows(IllegalArgumentException.class, () -> FloatMatrix.wrap((float[][]) null));
-
-            FloatMatrix empty2 = FloatMatrix.wrap(new float[0][0]);
-            assertTrue(empty2.isEmpty());
-        }
-
-        @Test
-        public void testWrap_withValidArray() {
-            float[][] arr = { { 1.0f, 2.0f }, { 3.0f, 4.0f } };
-            FloatMatrix m = FloatMatrix.wrap(arr);
-            assertEquals(2, m.rowCount());
-            assertEquals(2, m.columnCount());
-            assertEquals(1.0f, m.get(0, 0), DELTA);
+            assertEquals(1.0f, m.get(0, 0), 0.0f);
         }
 
         @Test
@@ -245,24 +191,6 @@ class FloatMatrixTest extends MatrixTestSupport {
             // Values near the limit of float precision
             assertTrue(m.get(1, 0) > 0);
             assertTrue(m.get(1, 1) >= 0); // May underflow to 0
-        }
-
-        @Test
-        public void testWrap_WithValidArray_Values() {
-            float[][] arr = { { 1.0f, 2.0f }, { 3.0f, 4.0f } };
-            FloatMatrix m = FloatMatrix.wrap(arr);
-            assertEquals(2, m.rowCount());
-            assertEquals(2, m.columnCount());
-            assertEquals(1.0f, m.get(0, 0));
-        }
-
-        @Test
-        public void testWrap_WithValidArray() {
-            float[][] arr = { { 1.0f, 2.0f }, { 3.0f, 4.0f } };
-            FloatMatrix m = FloatMatrix.wrap(arr);
-            assertEquals(2, m.rowCount());
-            assertEquals(2, m.columnCount());
-            assertEquals(1.0f, m.get(0, 0), 0.0f);
         }
 
         @Test
@@ -308,6 +236,30 @@ class FloatMatrixTest extends MatrixTestSupport {
             source[0][0] = 5.0f;
             assertEquals(1.0f, copied.get(0, 0));
             assertNotSame(source[0], copied.rowView(0));
+        }
+
+        @Test
+        public void testDuplicateBackingRowsAreRejectedAtConstruction() {
+            // One array cannot back two independently addressable logical rows, so wrap() rejects it.
+            final float[] sharedRow = { 1.0f, 2.0f, 3.0f };
+            final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> FloatMatrix.wrap(new float[][] { sharedRow, sharedRow }));
+            assertTrue(ex.getMessage().contains("independent storage"));
+
+            // copyOf() clones each row, so the same values are accepted and stay independent.
+            final FloatMatrix matrix = FloatMatrix.copyOf(new float[][] { sharedRow, sharedRow });
+            matrix.updateColumn(0, value -> value + 1.0f);
+            assertArrayEquals(new float[] { 2.0f, 2.0f, 3.0f }, matrix.rowCopy(0));
+            assertArrayEquals(new float[] { 2.0f, 2.0f, 3.0f }, matrix.rowCopy(1));
+            assertArrayEquals(new float[] { 1.0f, 2.0f, 3.0f }, sharedRow);
+            assertNotSame(matrix.rowView(0), matrix.rowView(1));
+
+            // Forced-parallel mutation still visits each of the six cells exactly once.
+            final AtomicInteger calls = new AtomicInteger();
+            Matrices.runWithParallelMode(ParallelMode.FORCE_ON, () -> matrix.updateAll(value -> {
+                calls.incrementAndGet();
+                return value;
+            }));
+            assertEquals(6, calls.get());
         }
 
         @Test
@@ -407,36 +359,15 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testFrom_Values_ConvertsIntArrayAndDimensions() {
-            int[][] ints = { { 1, 2 }, { 3, 4 } };
-            FloatMatrix m = FloatMatrix.from(ints);
-            assertEquals(2, m.rowCount());
-            assertEquals(2, m.columnCount());
-            assertEquals(1.0f, m.get(0, 0));
-            assertEquals(4.0f, m.get(1, 1));
-        }
-
-        @Test
         public void testFromFromIntArray() {
             int[][] ints = { { 1, 2 }, { 3, 4 } };
             FloatMatrix m = FloatMatrix.from(ints);
-            assertEquals(1.0f, m.get(0, 0), DELTA);
-            assertEquals(2.0f, m.get(0, 1), DELTA);
-            assertEquals(3.0f, m.get(1, 0), DELTA);
-            assertEquals(4.0f, m.get(1, 1), DELTA);
-
-            // Test with null/empty
-            assertThrows(IllegalArgumentException.class, () -> FloatMatrix.from((int[][]) null));
-        }
-
-        @Test
-        public void testFromFromIntArray_Values() {
-            int[][] ints = { { 1, 2 }, { 3, 4 } };
-            FloatMatrix m = FloatMatrix.from(ints);
             assertEquals(2, m.rowCount());
             assertEquals(2, m.columnCount());
-            assertEquals(1.0f, m.get(0, 0), DELTA);
-            assertEquals(4.0f, m.get(1, 1), DELTA);
+            assertEquals(1.0f, m.get(0, 0), 0.0f);
+            assertEquals(2.0f, m.get(0, 1), 0.0f);
+            assertEquals(3.0f, m.get(1, 0), 0.0f);
+            assertEquals(4.0f, m.get(1, 1), 0.0f);
         }
 
         @Test
@@ -473,28 +404,63 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testFrom_FromIntArray() {
-            int[][] ints = { { 1, 2 }, { 3, 4 } };
-            FloatMatrix m = FloatMatrix.from(ints);
-            assertEquals(2, m.rowCount());
-            assertEquals(2, m.columnCount());
-            assertEquals(1.0f, m.get(0, 0), 0.0f);
-            assertEquals(4.0f, m.get(1, 1), 0.0f);
-        }
-
-        @Test
         public void testFrom_FromIntArray_DifferentRowLengths() {
             int[][] ints = { { 1, 2 }, { 3 } };
             assertThrows(IllegalArgumentException.class, () -> FloatMatrix.from(ints));
         }
 
         @Test
-        public void testFloatMatrixFromInt() {
-            // FloatMatrix.java: FloatMatrix matrix = FloatMatrix.from(new int[][] {{1, 2}, {3, 4}});
-            // Creates a matrix with values {{1.0f, 2.0f}, {3.0f, 4.0f}}
-            // assert matrix.get(1, 0) == 3.0f;
-            FloatMatrix matrix = FloatMatrix.from(new int[][] { { 1, 2 }, { 3, 4 } });
-            assertEquals(3.0f, matrix.get(1, 0));
+        public void testFromIntArrayOwnsFreshStorageForEveryShape() {
+            final int[][] single = { { 1, 2, 3 } };
+            final FloatMatrix fromSingle = FloatMatrix.from(single);
+            single[0][0] = 9;
+            assertEquals(1.0f, fromSingle.get(0, 0));
+
+            final int[][] multi = { { 1, 2 }, { 3, 4 } };
+            final FloatMatrix fromMulti = FloatMatrix.from(multi);
+            multi[1][1] = 9;
+            multi[1] = new int[] { 7, 7 };
+            assertEquals(4.0f, fromMulti.get(1, 1));
+            assertEquals(3.0f, fromMulti.get(1, 0));
+
+            final FloatMatrix rowsOnly = FloatMatrix.from(new int[3][0]);
+            assertEquals(3, rowsOnly.rowCount());
+            assertEquals(0, rowsOnly.columnCount());
+            assertNotSame(rowsOnly.rowView(0), rowsOnly.rowView(1));
+        }
+
+        @Test
+        public void testWidenedIntRangeIsExactOnlyUpToTwoToThe24() {
+            assertArrayEquals(new float[] { -16_777_216f, -16_777_215f, -1f, 0f, 16_777_215f, 16_777_216f },
+                    IntMatrix.wrap(new int[][] { { -16_777_216, -16_777_215, -1, 0, 16_777_215, 16_777_216 } }).toFloatMatrix().rowCopy(0));
+
+            final float[] beyond = IntMatrix.range(16_777_216, 16_777_220).toFloatMatrix().rowCopy(0);
+
+            assertArrayEquals(new float[] { 1.6777216E7f, 1.6777216E7f, 1.6777218E7f, 1.677722E7f }, beyond);
+        }
+
+        @Test
+        public void testFromCharArrayWidensCharacterMaxValueExactly() {
+            final FloatMatrix matrix = FloatMatrix.from(new char[][] { { 'A', 'B' }, { '0', Character.MAX_VALUE } });
+
+            assertEquals(65.0f, matrix.get(0, 0));
+            assertEquals(48.0f, matrix.get(1, 0));
+            assertEquals(65535.0f, matrix.get(1, 1));
+        }
+
+        @Test
+        public void testFrom_WideningByteShortCharLongAndEmptySingletons() {
+            assertEquals(FloatMatrix.wrap(new float[][] { { -128.0f, 0.0f, 127.0f } }),
+                    FloatMatrix.from(new byte[][] { { Byte.MIN_VALUE, 0, Byte.MAX_VALUE } }));
+            assertEquals(FloatMatrix.wrap(new float[][] { { -32_768.0f, 0.0f, 32_767.0f } }),
+                    FloatMatrix.from(new short[][] { { Short.MIN_VALUE, 0, Short.MAX_VALUE } }));
+            assertEquals(FloatMatrix.wrap(new float[][] { { 0.0f, 65.0f, 65_535.0f } }), FloatMatrix.from(new char[][] { { '\0', 'A', '\uFFFF' } }));
+            assertEquals(FloatMatrix.wrap(new float[][] { { -1_000_000_000_000L, Long.MAX_VALUE } }),
+                    under(ParallelMode.FORCE_ON, () -> FloatMatrix.from(new long[][] { { -1_000_000_000_000L, Long.MAX_VALUE } })));
+            assertSame(FloatMatrix.empty(), FloatMatrix.from(new long[0][0]));
+            assertSame(FloatMatrix.empty(), FloatMatrix.from(new byte[0][0]));
+            assertSame(FloatMatrix.empty(), FloatMatrix.from(new short[0][0]));
+            assertSame(FloatMatrix.empty(), FloatMatrix.from(new char[0][0]));
         }
     }
 
@@ -517,13 +483,6 @@ class FloatMatrixTest extends MatrixTestSupport {
             FloatMatrix m = FloatMatrix.randomRow(100);
             assertEquals(1, m.rowCount());
             assertEquals(100, m.columnCount());
-        }
-
-        @Test
-        public void testRandom_Values() {
-            FloatMatrix m = FloatMatrix.randomRow(5);
-            assertEquals(1, m.rowCount());
-            assertEquals(5, m.columnCount());
         }
 
         @Test
@@ -575,18 +534,6 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testDiagonalLU2RD() {
-            FloatMatrix m = FloatMatrix.ofMainDiagonal(new float[] { 1.0f, 2.0f, 3.0f });
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals(1.0f, m.get(0, 0), DELTA);
-            assertEquals(2.0f, m.get(1, 1), DELTA);
-            assertEquals(3.0f, m.get(2, 2), DELTA);
-            assertEquals(0.0f, m.get(0, 1), DELTA);
-            assertEquals(0.0f, m.get(1, 0), DELTA);
-        }
-
-        @Test
         public void testDiagonalLU2RD_Values() {
             FloatMatrix m = FloatMatrix.ofMainDiagonal(new float[] { 1.5f, 2.5f, 3.5f });
             assertEquals(3, m.rowCount());
@@ -601,18 +548,6 @@ class FloatMatrixTest extends MatrixTestSupport {
         @Test
         public void testOfMainDiagonal_Null() {
             assertThrows(IllegalArgumentException.class, () -> FloatMatrix.ofMainDiagonal(null));
-        }
-
-        @Test
-        public void testOfMainDiagonal_Values_ZeroFillsOffDiagonal() {
-            FloatMatrix m = FloatMatrix.ofMainDiagonal(new float[] { 1.0f, 2.0f, 3.0f });
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals(1.0f, m.get(0, 0));
-            assertEquals(2.0f, m.get(1, 1));
-            assertEquals(3.0f, m.get(2, 2));
-            assertEquals(0.0f, m.get(0, 1));
-            assertEquals(0.0f, m.get(1, 0));
         }
 
         @Test
@@ -635,18 +570,7 @@ class FloatMatrixTest extends MatrixTestSupport {
             assertEquals(2.0f, m.get(1, 1), 0.0f);
             assertEquals(3.0f, m.get(2, 0), 0.0f);
             assertEquals(0.0f, m.get(0, 0), 0.0f);
-        }
-
-        @Test
-        public void testDiagonalRU2LD() {
-            FloatMatrix m = FloatMatrix.ofAntiDiagonal(new float[] { 1.0f, 2.0f, 3.0f });
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals(1.0f, m.get(0, 2), DELTA);
-            assertEquals(2.0f, m.get(1, 1), DELTA);
-            assertEquals(3.0f, m.get(2, 0), DELTA);
-            assertEquals(0.0f, m.get(0, 0), DELTA);
-            assertEquals(0.0f, m.get(2, 2), DELTA);
+            assertEquals(0.0f, m.get(2, 2), 0.0f);
         }
 
         @Test
@@ -665,18 +589,6 @@ class FloatMatrixTest extends MatrixTestSupport {
         public void testOfAntiDiagonal_Null() {
             assertThrows(IllegalArgumentException.class, () -> FloatMatrix.ofAntiDiagonal(null));
         }
-
-        @Test
-        public void testOfAntiDiagonal_Values_ZeroFillsOffDiagonal() {
-            FloatMatrix m = FloatMatrix.ofAntiDiagonal(new float[] { 1.0f, 2.0f, 3.0f });
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals(1.0f, m.get(0, 2));
-            assertEquals(2.0f, m.get(1, 1));
-            assertEquals(3.0f, m.get(2, 0));
-            assertEquals(0.0f, m.get(0, 0));
-            assertEquals(0.0f, m.get(2, 2));
-        }
     }
 
     @Nested
@@ -685,60 +597,17 @@ class FloatMatrixTest extends MatrixTestSupport {
         @Test
         public void testOfDiagonals() {
             FloatMatrix matrix = FloatMatrix.ofDiagonals(new float[] { 1.0f, 2.0f, 3.0f }, new float[] { 4.0f, 5.0f, 6.0f });
-            assertEquals(1.0f, matrix.get(0, 0));
-            assertEquals(0.0f, matrix.get(0, 1));
-            assertEquals(4.0f, matrix.get(0, 2));
-            assertEquals(0.0f, matrix.get(1, 0));
-            assertEquals(2.0f, matrix.get(1, 1));
-            assertEquals(0.0f, matrix.get(1, 2));
-            assertEquals(6.0f, matrix.get(2, 0));
-            assertEquals(0.0f, matrix.get(2, 1));
-            assertEquals(3.0f, matrix.get(2, 2));
-        }
-
-        // Test with both diagonals
-        @Test
-        public void testDiagonal() {
-            // Test with both diagonals
-            FloatMatrix m = FloatMatrix.ofDiagonals(new float[] { 1.0f, 2.0f, 3.0f }, new float[] { 4.0f, 5.0f, 6.0f });
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals(1.0f, m.get(0, 0), DELTA);
-            assertEquals(2.0f, m.get(1, 1), DELTA);
-            assertEquals(3.0f, m.get(2, 2), DELTA);
-            assertEquals(4.0f, m.get(0, 2), DELTA);
-            assertEquals(2.0f, m.get(1, 1), DELTA); // Overwritten
-            assertEquals(6.0f, m.get(2, 0), DELTA);
-
-            // Test with only main diagonal
-            FloatMatrix m2 = FloatMatrix.ofDiagonals(new float[] { 1.0f, 2.0f, 3.0f }, null);
-            assertEquals(1.0f, m2.get(0, 0), DELTA);
-            assertEquals(2.0f, m2.get(1, 1), DELTA);
-            assertEquals(3.0f, m2.get(2, 2), DELTA);
-
-            // Test with only anti-diagonal
-            FloatMatrix m3 = FloatMatrix.ofDiagonals(null, new float[] { 4.0f, 5.0f, 6.0f });
-            assertEquals(4.0f, m3.get(0, 2), DELTA);
-            assertEquals(5.0f, m3.get(1, 1), DELTA);
-            assertEquals(6.0f, m3.get(2, 0), DELTA);
-
-            // Test with both null
-            assertThrows(IllegalArgumentException.class, () -> FloatMatrix.ofDiagonals(null, null));
-
-            // Test illegal argument
-            assertThrows(IllegalArgumentException.class, () -> FloatMatrix.ofDiagonals(new float[] { 1.0f, 2.0f }, new float[] { 3.0f, 4.0f, 5.0f }));
-        }
-
-        @Test
-        public void testDiagonal_WithBothDiagonals() {
-            FloatMatrix m = FloatMatrix.ofDiagonals(new float[] { 1.0f, 2.0f, 3.0f }, new float[] { 4.0f, 5.0f, 6.0f });
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals(1.0f, m.get(0, 0), DELTA);
-            assertEquals(2.0f, m.get(1, 1), DELTA);
-            assertEquals(3.0f, m.get(2, 2), DELTA);
-            assertEquals(4.0f, m.get(0, 2), DELTA);
-            assertEquals(6.0f, m.get(2, 0), DELTA);
+            assertEquals(3, matrix.rowCount());
+            assertEquals(3, matrix.columnCount());
+            assertEquals(1.0f, matrix.get(0, 0), 0.0f);
+            assertEquals(0.0f, matrix.get(0, 1), 0.0f);
+            assertEquals(4.0f, matrix.get(0, 2), 0.0f);
+            assertEquals(0.0f, matrix.get(1, 0), 0.0f);
+            assertEquals(2.0f, matrix.get(1, 1), 0.0f);
+            assertEquals(0.0f, matrix.get(1, 2), 0.0f);
+            assertEquals(6.0f, matrix.get(2, 0), 0.0f);
+            assertEquals(0.0f, matrix.get(2, 1), 0.0f);
+            assertEquals(3.0f, matrix.get(2, 2), 0.0f);
         }
 
         @Test
@@ -746,9 +615,9 @@ class FloatMatrixTest extends MatrixTestSupport {
             FloatMatrix m = FloatMatrix.ofDiagonals(new float[] { 1.0f, 2.0f, 3.0f }, null);
             assertEquals(3, m.rowCount());
             assertEquals(3, m.columnCount());
-            assertEquals(1.0f, m.get(0, 0), DELTA);
-            assertEquals(2.0f, m.get(1, 1), DELTA);
-            assertEquals(3.0f, m.get(2, 2), DELTA);
+            assertEquals(1.0f, m.get(0, 0), 0.0f);
+            assertEquals(2.0f, m.get(1, 1), 0.0f);
+            assertEquals(3.0f, m.get(2, 2), 0.0f);
         }
 
         @Test
@@ -756,9 +625,9 @@ class FloatMatrixTest extends MatrixTestSupport {
             FloatMatrix m = FloatMatrix.ofDiagonals(null, new float[] { 4.0f, 5.0f, 6.0f });
             assertEquals(3, m.rowCount());
             assertEquals(3, m.columnCount());
-            assertEquals(4.0f, m.get(0, 2), DELTA);
-            assertEquals(5.0f, m.get(1, 1), DELTA);
-            assertEquals(6.0f, m.get(2, 0), DELTA);
+            assertEquals(4.0f, m.get(0, 2), 0.0f);
+            assertEquals(5.0f, m.get(1, 1), 0.0f);
+            assertEquals(6.0f, m.get(2, 0), 0.0f);
         }
 
         @Test
@@ -775,52 +644,6 @@ class FloatMatrixTest extends MatrixTestSupport {
             assertEquals(2.0f, m.get(0, 1));
             assertEquals(3.0f, m.get(1, 0));
             assertEquals(4.0f, m.get(1, 1));
-        }
-
-        @Test
-        public void testDiagonal_WithDifferentLengths_Validation() {
-            assertThrows(IllegalArgumentException.class, () -> FloatMatrix.ofDiagonals(new float[] { 1.0f, 2.0f }, new float[] { 1.0f, 2.0f, 3.0f }));
-        }
-
-        @Test
-        public void testDiagonal_Both() {
-            float[] lu2rd = { 1.0f, 2.0f, 3.0f };
-            float[] ru2ld = { 4.0f, 5.0f, 6.0f };
-            FloatMatrix m = FloatMatrix.ofDiagonals(lu2rd, ru2ld);
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals(1.0f, m.get(0, 0), 0.0f);
-            assertEquals(2.0f, m.get(1, 1), 0.0f);
-            assertEquals(3.0f, m.get(2, 2), 0.0f);
-            assertEquals(4.0f, m.get(0, 2), 0.0f);
-            assertEquals(6.0f, m.get(2, 0), 0.0f);
-        }
-
-        @Test
-        public void testDiagonal_DifferentLengths() {
-            float[] lu2rd = { 1.0f, 2.0f };
-            float[] ru2ld = { 4.0f, 5.0f, 6.0f };
-            assertThrows(IllegalArgumentException.class, () -> FloatMatrix.ofDiagonals(lu2rd, ru2ld));
-        }
-
-        @Test
-        public void testDiagonal_WithOnlyMainDiagonal_NullInput() {
-            FloatMatrix m = FloatMatrix.ofDiagonals(new float[] { 1.0f, 2.0f, 3.0f }, null);
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals(1.0f, m.get(0, 0));
-            assertEquals(2.0f, m.get(1, 1));
-            assertEquals(3.0f, m.get(2, 2));
-        }
-
-        @Test
-        public void testDiagonal_WithOnlyAntiDiagonal_NullInput() {
-            FloatMatrix m = FloatMatrix.ofDiagonals(null, new float[] { 1.0f, 2.0f, 3.0f });
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals(1.0f, m.get(0, 2));
-            assertEquals(2.0f, m.get(1, 1));
-            assertEquals(3.0f, m.get(2, 0));
         }
 
         @Test
@@ -852,41 +675,12 @@ class FloatMatrixTest extends MatrixTestSupport {
             Float[][] boxed = { { 1.0f, 2.0f }, { 3.0f, 4.0f } };
             Matrix<Float> boxedMatrix = Matrix.wrap(boxed);
             FloatMatrix unboxed = FloatMatrix.unbox(boxedMatrix);
-            assertEquals(1.0f, unboxed.get(0, 0), DELTA);
-            assertEquals(2.0f, unboxed.get(0, 1), DELTA);
-            assertEquals(3.0f, unboxed.get(1, 0), DELTA);
-            assertEquals(4.0f, unboxed.get(1, 1), DELTA);
-        }
-
-        @Test
-        public void testUnbox_Values() {
-            Float[][] boxed = { { 1.0f, 2.0f }, { 3.0f, 4.0f } };
-            Matrix<Float> boxedMatrix = Matrix.wrap(boxed);
-            FloatMatrix unboxed = FloatMatrix.unbox(boxedMatrix);
             assertEquals(2, unboxed.rowCount());
             assertEquals(2, unboxed.columnCount());
-            assertEquals(1.0f, unboxed.get(0, 0), DELTA);
-            assertEquals(4.0f, unboxed.get(1, 1), DELTA);
-        }
-
-        @Test
-        public void testUnbox_Shape2By2() {
-            Matrix<Float> boxed = Matrix.wrap(new Float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix m = FloatMatrix.unbox(boxed);
-            assertEquals(2, m.rowCount());
-            assertEquals(2, m.columnCount());
-            assertEquals(1.0f, m.get(0, 0));
-            assertEquals(4.0f, m.get(1, 1));
-        }
-
-        @Test
-        public void testUnbox_Shape2By2_DimensionsAndCornerValues() {
-            Matrix<Float> boxed = Matrix.wrap(new Float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix m = FloatMatrix.unbox(boxed);
-            assertEquals(2, m.rowCount());
-            assertEquals(2, m.columnCount());
-            assertEquals(1.0f, m.get(0, 0), 0.0f);
-            assertEquals(4.0f, m.get(1, 1), 0.0f);
+            assertEquals(1.0f, unboxed.get(0, 0), 0.0f);
+            assertEquals(2.0f, unboxed.get(0, 1), 0.0f);
+            assertEquals(3.0f, unboxed.get(1, 0), 0.0f);
+            assertEquals(4.0f, unboxed.get(1, 1), 0.0f);
         }
 
         @Test
@@ -894,34 +688,12 @@ class FloatMatrixTest extends MatrixTestSupport {
             Float[][] boxed = { { 1.0f, null }, { null, 4.0f } };
             Matrix<Float> boxedMatrix = Matrix.wrap(boxed);
             FloatMatrix unboxed = FloatMatrix.unbox(boxedMatrix);
-            assertEquals(1.0f, unboxed.get(0, 0), DELTA);
-            assertEquals(0.0f, unboxed.get(0, 1), DELTA); // null -> 0.0f
-            assertEquals(0.0f, unboxed.get(1, 0), DELTA); // null -> 0.0f
-            assertEquals(4.0f, unboxed.get(1, 1), DELTA);
-        }
-
-        @Test
-        public void testUnbox_WithNullValues_Shape2By2_NullInput() {
-            Matrix<Float> boxed = Matrix.wrap(new Float[][] { { 1.0f, null }, { null, 4.0f } });
-            FloatMatrix m = FloatMatrix.unbox(boxed);
-            assertEquals(2, m.rowCount());
-            assertEquals(2, m.columnCount());
-            assertEquals(1.0f, m.get(0, 0));
-            assertEquals(0.0f, m.get(0, 1));
-            assertEquals(0.0f, m.get(1, 0));
-            assertEquals(4.0f, m.get(1, 1));
-        }
-
-        @Test
-        public void testUnbox_WithNulls() {
-            Matrix<Float> boxed = Matrix.wrap(new Float[][] { { 1.0f, null }, { null, 4.0f } });
-            FloatMatrix m = FloatMatrix.unbox(boxed);
-            assertEquals(2, m.rowCount());
-            assertEquals(2, m.columnCount());
-            assertEquals(1.0f, m.get(0, 0), 0.0f);
-            assertEquals(0.0f, m.get(0, 1), 0.0f);
-            assertEquals(0.0f, m.get(1, 0), 0.0f);
-            assertEquals(4.0f, m.get(1, 1), 0.0f);
+            assertEquals(2, unboxed.rowCount());
+            assertEquals(2, unboxed.columnCount());
+            assertEquals(1.0f, unboxed.get(0, 0), 0.0f);
+            assertEquals(0.0f, unboxed.get(0, 1), 0.0f); // null -> 0.0f
+            assertEquals(0.0f, unboxed.get(1, 0), 0.0f); // null -> 0.0f
+            assertEquals(4.0f, unboxed.get(1, 1), 0.0f);
         }
 
         @Test
@@ -943,6 +715,13 @@ class FloatMatrixTest extends MatrixTestSupport {
             Matrix<Float> typeNeutralExpanded = Matrix.empty(Float.class).resize(2, 2);
             typeNeutralExpanded.set(0, 1, 7f);
             assertEquals(FloatMatrix.wrap(new float[][] { { 0f, 7f }, { 0f, 0f } }), FloatMatrix.unbox(typeNeutralExpanded));
+        }
+
+        @Test
+        public void testUnbox_WithNullsUnderForceOn() {
+            final Matrix<Float> boxedWithNulls = Matrix.wrap(Float.class, new Float[][] { { 1.5f, null }, { null, -2.5f } });
+            assertEquals(FloatMatrix.wrap(new float[][] { { 1.5f, 0f }, { 0f, -2.5f } }),
+                    under(ParallelMode.FORCE_ON, () -> FloatMatrix.unbox(boxedWithNulls)));
         }
     }
 
@@ -983,31 +762,7 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testGetWithPoint_Shape2By2() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            assertEquals(1.0f, m.get(Point.of(0, 0)), DELTA);
-            assertEquals(4.0f, m.get(Point.of(1, 1)), DELTA);
-            assertEquals(2.0f, m.get(Point.of(0, 1)), DELTA);
-        }
-
-        @Test
         public void testGet_Shape2By2() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            assertEquals(1.0f, m.get(0, 0));
-            assertEquals(2.0f, m.get(0, 1));
-            assertEquals(3.0f, m.get(1, 0));
-            assertEquals(4.0f, m.get(1, 1));
-        }
-
-        @Test
-        public void testGet_WithPoint() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            assertEquals(2.0f, m.get(Point.of(0, 1)));
-            assertEquals(3.0f, m.get(Point.of(1, 0)));
-        }
-
-        @Test
-        public void testGet_ByIndices() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             assertEquals(1.0f, m.get(0, 0), 0.0f);
             assertEquals(2.0f, m.get(0, 1), 0.0f);
@@ -1016,19 +771,19 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testGet_ByPoint() {
+        public void testGet_WithPoint() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            Point p = Point.of(0, 1);
-            assertEquals(2.0f, m.get(p), 0.0f);
+            assertEquals(1.0f, m.get(Point.of(0, 0)), 0.0f);
+            assertEquals(2.0f, m.get(Point.of(0, 1)), 0.0f);
+            assertEquals(3.0f, m.get(Point.of(1, 0)), 0.0f);
+            assertEquals(4.0f, m.get(Point.of(1, 1)), 0.0f);
         }
 
-        @Test
-        public void testGet_OutOfBounds() {
+        @ParameterizedTest
+        @CsvSource({ "-1, 0", "2, 0", "0, -1", "0, 2" })
+        public void testGet_OutOfBounds(final int rowIndex, final int columnIndex) {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            assertThrows(ArrayIndexOutOfBoundsException.class, () -> m.get(-1, 0));
-            assertThrows(ArrayIndexOutOfBoundsException.class, () -> m.get(2, 0));
-            assertThrows(ArrayIndexOutOfBoundsException.class, () -> m.get(0, -1));
-            assertThrows(ArrayIndexOutOfBoundsException.class, () -> m.get(0, 2));
+            assertThrows(ArrayIndexOutOfBoundsException.class, () -> m.get(rowIndex, columnIndex));
         }
     }
 
@@ -1091,26 +846,14 @@ class FloatMatrixTest extends MatrixTestSupport {
         public void testSet_Shape2By2_ChangesFirstRowSecondColumn() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             m.set(0, 1, 9.0f);
-            assertEquals(9.0f, m.get(0, 1));
+            assertEquals(9.0f, m.get(0, 1), 0.0f);
         }
 
         @Test
         public void testSet_WithPoint() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             m.set(Point.of(0, 1), 9.0f);
-            assertEquals(9.0f, m.get(0, 1));
-        }
-
-        @Test
-        public void testSet_ByIndices() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            m.set(0, 1, 9.0f);
             assertEquals(9.0f, m.get(0, 1), 0.0f);
-        }
-
-        @Test
-        public void testSet_ByPoint() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             Point p = Point.of(1, 1);
             m.set(p, 9.0f);
             assertEquals(9.0f, m.get(p), 0.0f);
@@ -1134,7 +877,6 @@ class FloatMatrixTest extends MatrixTestSupport {
     @Nested
     class ValueAboveTests {
 
-        // Test top row
         @Test
         public void testValueAbove() {
             OptionalFloat up = matrix.valueAbove(1, 1);
@@ -1152,50 +894,17 @@ class FloatMatrixTest extends MatrixTestSupport {
 
             OptionalFloat up = m.valueAbove(1, 0);
             assertTrue(up.isPresent());
-            assertEquals(1.0f, up.get(), DELTA);
+            assertEquals(1.0f, up.get(), 0.0f);
 
             // Top row has no element above
             OptionalFloat empty = m.valueAbove(0, 0);
             assertFalse(empty.isPresent());
-        }
-
-        @Test
-        public void testValueAbove_Shape2By2_PresentNeighborValue() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            OptionalFloat up = m.valueAbove(1, 0);
-            assertTrue(up.isPresent());
-            assertEquals(1.0f, up.get());
-        }
-
-        @Test
-        public void testValueAbove_FirstRow() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            OptionalFloat up = m.valueAbove(0, 0);
-            assertFalse(up.isPresent());
-        }
-
-        @Test
-        public void testAbove() {
-            FloatMatrix matrix = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            u.OptionalFloat value = matrix.valueAbove(1, 0);
-            assertEquals(1.0f, value.get());
-            u.OptionalFloat empty = matrix.valueAbove(0, 0);
-            assertFalse(empty.isPresent());
-        }
-
-        @Test
-        public void testValueAbove_RowOneColumnZero() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            OptionalFloat up = m.valueAbove(1, 0);
-            assertTrue(up.isPresent());
-            assertEquals(1.0f, up.get(), 0.0f);
         }
     }
 
     @Nested
     class ValueBelowTests {
 
-        // Test bottom row
         @Test
         public void testValueBelow() {
             OptionalFloat down = matrix.valueBelow(1, 1);
@@ -1213,43 +922,11 @@ class FloatMatrixTest extends MatrixTestSupport {
 
             OptionalFloat down = m.valueBelow(0, 0);
             assertTrue(down.isPresent());
-            assertEquals(3.0f, down.get(), DELTA);
+            assertEquals(3.0f, down.get(), 0.0f);
 
             // Bottom row has no element below
             OptionalFloat empty = m.valueBelow(1, 0);
             assertFalse(empty.isPresent());
-        }
-
-        @Test
-        public void testValueBelow_Shape2By2_PresentNeighborValue() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            OptionalFloat down = m.valueBelow(0, 0);
-            assertTrue(down.isPresent());
-            assertEquals(3.0f, down.get());
-        }
-
-        @Test
-        public void testValueBelow_LastRow() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            OptionalFloat down = m.valueBelow(1, 0);
-            assertFalse(down.isPresent());
-        }
-
-        @Test
-        public void testBelow() {
-            FloatMatrix matrix = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            u.OptionalFloat value = matrix.valueBelow(0, 0);
-            assertEquals(3.0f, value.get());
-            u.OptionalFloat empty = matrix.valueBelow(1, 0);
-            assertFalse(empty.isPresent());
-        }
-
-        @Test
-        public void testValueBelow_RowZeroColumnZero() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            OptionalFloat down = m.valueBelow(0, 0);
-            assertTrue(down.isPresent());
-            assertEquals(3.0f, down.get(), 0.0f);
         }
     }
 
@@ -1273,34 +950,11 @@ class FloatMatrixTest extends MatrixTestSupport {
 
             OptionalFloat left = m.valueLeft(0, 1);
             assertTrue(left.isPresent());
-            assertEquals(1.0f, left.get(), DELTA);
+            assertEquals(1.0f, left.get(), 0.0f);
 
             // Leftmost column has no element to the left
             OptionalFloat empty = m.valueLeft(0, 0);
             assertFalse(empty.isPresent());
-        }
-
-        @Test
-        public void testValueLeft_Shape2By2_PresentNeighborValue() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            OptionalFloat left = m.valueLeft(0, 1);
-            assertTrue(left.isPresent());
-            assertEquals(1.0f, left.get());
-        }
-
-        @Test
-        public void testValueLeft_FirstColumn() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            OptionalFloat left = m.valueLeft(0, 0);
-            assertFalse(left.isPresent());
-        }
-
-        @Test
-        public void testValueLeft_RowZeroColumnOne() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            OptionalFloat left = m.valueLeft(0, 1);
-            assertTrue(left.isPresent());
-            assertEquals(1.0f, left.get(), 0.0f);
         }
     }
 
@@ -1324,34 +978,11 @@ class FloatMatrixTest extends MatrixTestSupport {
 
             OptionalFloat right = m.valueRight(0, 0);
             assertTrue(right.isPresent());
-            assertEquals(2.0f, right.get(), DELTA);
+            assertEquals(2.0f, right.get(), 0.0f);
 
             // Rightmost column has no element to the right
             OptionalFloat empty = m.valueRight(0, 1);
             assertFalse(empty.isPresent());
-        }
-
-        @Test
-        public void testValueRight_Shape2By2_PresentNeighborValue() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            OptionalFloat right = m.valueRight(0, 0);
-            assertTrue(right.isPresent());
-            assertEquals(2.0f, right.get());
-        }
-
-        @Test
-        public void testValueRight_LastColumn() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            OptionalFloat right = m.valueRight(0, 1);
-            assertFalse(right.isPresent());
-        }
-
-        @Test
-        public void testValueRight_RowZeroColumnZero() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            OptionalFloat right = m.valueRight(0, 0);
-            assertTrue(right.isPresent());
-            assertEquals(2.0f, right.get(), 0.0f);
         }
     }
 
@@ -1374,15 +1005,8 @@ class FloatMatrixTest extends MatrixTestSupport {
         @Test
         public void testRowView_Shape2By3_ArrayValues() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f } });
-            assertArrayEquals(new float[] { 1.0f, 2.0f, 3.0f }, m.rowView(0), DELTA);
-            assertArrayEquals(new float[] { 4.0f, 5.0f, 6.0f }, m.rowView(1), DELTA);
-        }
-
-        @Test
-        public void testRowView_Shape2By3_ArrayValues_FirstRowView() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f } });
-            float[] row = m.rowView(0);
-            assertArrayEquals(new float[] { 1.0f, 2.0f, 3.0f }, row);
+            assertArrayEquals(new float[] { 1.0f, 2.0f, 3.0f }, m.rowView(0), 0.0f);
+            assertArrayEquals(new float[] { 4.0f, 5.0f, 6.0f }, m.rowView(1), 0.0f);
         }
 
         @Test
@@ -1429,7 +1053,6 @@ class FloatMatrixTest extends MatrixTestSupport {
     @Nested
     class ColumnCopyTests {
 
-        // Test bounds
         @Test
         public void testColumnCopy() {
             float[] col0 = matrix.columnCopy(0);
@@ -1446,16 +1069,9 @@ class FloatMatrixTest extends MatrixTestSupport {
         @Test
         public void testColumnCopy_Shape2By3_ArrayValues() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f } });
-            assertArrayEquals(new float[] { 1.0f, 4.0f }, m.columnCopy(0), DELTA);
-            assertArrayEquals(new float[] { 2.0f, 5.0f }, m.columnCopy(1), DELTA);
-            assertArrayEquals(new float[] { 3.0f, 6.0f }, m.columnCopy(2), DELTA);
-        }
-
-        @Test
-        public void testColumnCopy_Shape2By3_ArrayValues_FirstColumnSnapshot() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f } });
-            float[] col = m.columnCopy(0);
-            assertArrayEquals(new float[] { 1.0f, 4.0f }, col);
+            assertArrayEquals(new float[] { 1.0f, 4.0f }, m.columnCopy(0), 0.0f);
+            assertArrayEquals(new float[] { 2.0f, 5.0f }, m.columnCopy(1), 0.0f);
+            assertArrayEquals(new float[] { 3.0f, 6.0f }, m.columnCopy(2), 0.0f);
         }
 
         @Test
@@ -1482,7 +1098,6 @@ class FloatMatrixTest extends MatrixTestSupport {
     @Nested
     class SetRowTests {
 
-        // Test wrong size
         @Test
         public void testSetRow() {
             FloatMatrix m = matrix.copy();
@@ -1498,8 +1113,8 @@ class FloatMatrixTest extends MatrixTestSupport {
         public void testSetRow_Shape2By2_ArrayValues() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             m.setRow(0, new float[] { 10.5f, 20.5f });
-            assertArrayEquals(new float[] { 10.5f, 20.5f }, m.rowView(0), DELTA);
-            assertArrayEquals(new float[] { 3.0f, 4.0f }, m.rowView(1), DELTA); // unchanged
+            assertArrayEquals(new float[] { 10.5f, 20.5f }, m.rowView(0), 0.0f);
+            assertArrayEquals(new float[] { 3.0f, 4.0f }, m.rowView(1), 0.0f); // unchanged
         }
 
         @Test
@@ -1510,43 +1125,15 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testSetRow_Shape2By2() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            m.setRow(0, new float[] { 7.0f, 8.0f });
-            assertEquals(7.0f, m.get(0, 0));
-            assertEquals(8.0f, m.get(0, 1));
-        }
-
-        @Test
-        public void testSetRow_WrongLength() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            assertThrows(IllegalArgumentException.class, () -> m.setRow(0, new float[] { 7.0f }));
-        }
-
-        @Test
-        public void testSetRow_Shape2By2_ArrayValues_ReplacesFirstRow() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            m.setRow(0, new float[] { 9.0f, 8.0f });
-            assertArrayEquals(new float[] { 9.0f, 8.0f }, m.rowView(0), 0.0f);
-        }
-
-        @Test
         public void testSetRow_InvalidRowIndex() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
             assertThrows(IndexOutOfBoundsException.class, () -> m.setRow(5, new float[] { 1.0f, 2.0f }));
-        }
-
-        @Test
-        public void testSetRow_InvalidLength() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
-            assertThrows(IllegalArgumentException.class, () -> m.setRow(0, new float[] { 1.0f }));
         }
     }
 
     @Nested
     class SetColumnTests {
 
-        // Test wrong size
         @Test
         public void testSetColumn() {
             FloatMatrix m = matrix.copy();
@@ -1562,8 +1149,8 @@ class FloatMatrixTest extends MatrixTestSupport {
         public void testSetColumn_Shape2By2_ArrayValues() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             m.setColumn(0, new float[] { 10.5f, 20.5f });
-            assertArrayEquals(new float[] { 10.5f, 20.5f }, m.columnCopy(0), DELTA);
-            assertArrayEquals(new float[] { 2.0f, 4.0f }, m.columnCopy(1), DELTA); // unchanged
+            assertArrayEquals(new float[] { 10.5f, 20.5f }, m.columnCopy(0), 0.0f);
+            assertArrayEquals(new float[] { 2.0f, 4.0f }, m.columnCopy(1), 0.0f); // unchanged
         }
 
         @Test
@@ -1571,27 +1158,6 @@ class FloatMatrixTest extends MatrixTestSupport {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             assertThrows(IllegalArgumentException.class, () -> m.setColumn(0, new float[] { 1.0f }));
             assertThrows(IllegalArgumentException.class, () -> m.setColumn(0, new float[] { 1.0f, 2.0f, 3.0f }));
-        }
-
-        @Test
-        public void testSetColumn_Shape2By2() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            m.setColumn(0, new float[] { 7.0f, 8.0f });
-            assertEquals(7.0f, m.get(0, 0));
-            assertEquals(8.0f, m.get(1, 0));
-        }
-
-        @Test
-        public void testSetColumn_WrongLength() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            assertThrows(IllegalArgumentException.class, () -> m.setColumn(0, new float[] { 7.0f }));
-        }
-
-        @Test
-        public void testSetColumn_Shape2By2_ArrayValues_ReplacesFirstColumn() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            m.setColumn(0, new float[] { 9.0f, 8.0f });
-            assertArrayEquals(new float[] { 9.0f, 8.0f }, m.columnCopy(0), 0.0f);
         }
 
         @Test
@@ -1615,12 +1181,6 @@ class FloatMatrixTest extends MatrixTestSupport {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
             assertThrows(IndexOutOfBoundsException.class, () -> m.setColumn(5, new float[] { 1.0f }));
         }
-
-        @Test
-        public void testSetColumn_InvalidLength() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            assertThrows(IllegalArgumentException.class, () -> m.setColumn(0, new float[] { 1.0f }));
-        }
     }
 
     @Nested
@@ -1637,24 +1197,8 @@ class FloatMatrixTest extends MatrixTestSupport {
         public void testUpdateRow_Shape2By2_ArrayValues() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             m.updateRow(0, x -> x * 2.0f);
-            assertArrayEquals(new float[] { 2.0f, 4.0f }, m.rowView(0), DELTA);
-            assertArrayEquals(new float[] { 3.0f, 4.0f }, m.rowView(1), DELTA); // unchanged
-        }
-
-        @Test
-        public void testUpdateRow_Shape2By2() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            m.updateRow(0, x -> x * 2);
-            assertEquals(2.0f, m.get(0, 0));
-            assertEquals(4.0f, m.get(0, 1));
-        }
-
-        @Test
-        public void testUpdateRow_Shape2By2_ArrayValues_PreservesOtherRow() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            m.updateRow(0, x -> x * 2);
             assertArrayEquals(new float[] { 2.0f, 4.0f }, m.rowView(0), 0.0f);
-            assertArrayEquals(new float[] { 3.0f, 4.0f }, m.rowView(1), 0.0f);
+            assertArrayEquals(new float[] { 3.0f, 4.0f }, m.rowView(1), 0.0f); // unchanged
         }
 
         @Test
@@ -1714,16 +1258,8 @@ class FloatMatrixTest extends MatrixTestSupport {
         public void testUpdateColumn_Shape2By2_ArrayValues() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             m.updateColumn(0, x -> x + 10.0f);
-            assertArrayEquals(new float[] { 11.0f, 13.0f }, m.columnCopy(0), DELTA);
-            assertArrayEquals(new float[] { 2.0f, 4.0f }, m.columnCopy(1), DELTA); // unchanged
-        }
-
-        @Test
-        public void testUpdateColumn_Shape2By2() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            m.updateColumn(0, x -> x + 10);
-            assertEquals(11.0f, m.get(0, 0));
-            assertEquals(13.0f, m.get(1, 0));
+            assertArrayEquals(new float[] { 11.0f, 13.0f }, m.columnCopy(0), 0.0f);
+            assertArrayEquals(new float[] { 2.0f, 4.0f }, m.columnCopy(1), 0.0f); // unchanged
         }
 
         @Test
@@ -1733,30 +1269,6 @@ class FloatMatrixTest extends MatrixTestSupport {
             assertArrayEquals(new float[] { 2.0f, 6.0f }, m.columnCopy(0), 0.0f);
             assertArrayEquals(new float[] { 2.0f, 4.0f }, m.columnCopy(1), 0.0f);
         }
-
-        @Test
-        public void testDuplicateBackingRowsAreRejectedAtConstruction() {
-            // One array cannot back two independently addressable logical rows, so wrap() rejects it.
-            final float[] sharedRow = { 1.0f, 2.0f, 3.0f };
-            final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> FloatMatrix.wrap(new float[][] { sharedRow, sharedRow }));
-            assertTrue(ex.getMessage().contains("independent storage"));
-
-            // copyOf() clones each row, so the same values are accepted and stay independent.
-            final FloatMatrix matrix = FloatMatrix.copyOf(new float[][] { sharedRow, sharedRow });
-            matrix.updateColumn(0, value -> value + 1.0f);
-            assertArrayEquals(new float[] { 2.0f, 2.0f, 3.0f }, matrix.rowCopy(0));
-            assertArrayEquals(new float[] { 2.0f, 2.0f, 3.0f }, matrix.rowCopy(1));
-            assertArrayEquals(new float[] { 1.0f, 2.0f, 3.0f }, sharedRow);
-            assertNotSame(matrix.rowView(0), matrix.rowView(1));
-
-            // Forced-parallel mutation still visits each of the four cells exactly once.
-            final AtomicInteger calls = new AtomicInteger();
-            Matrices.runWithParallelMode(ParallelMode.FORCE_ON, () -> matrix.updateAll(value -> {
-                calls.incrementAndGet();
-                return value;
-            }));
-            assertEquals(6, calls.get());
-        }
     }
 
     @Nested
@@ -1765,37 +1277,11 @@ class FloatMatrixTest extends MatrixTestSupport {
         @Test
         public void testGetLU2RD() {
             float[] diagonal = matrix.mainDiagonalCopy();
-            assertArrayEquals(new float[] { 1.0f, 5.0f, 9.0f }, diagonal, DELTA);
+            assertArrayEquals(new float[] { 1.0f, 5.0f, 9.0f }, diagonal, 0.0f);
 
             // Test non-square matrix
             FloatMatrix nonSquare = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
-            assertArrayEquals(new float[] { 1.0f }, nonSquare.mainDiagonalCopy(), DELTA);
-        }
-
-        @Test
-        public void testMainDiagonalCopy_Shape3By3_ArrayValues() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
-            assertArrayEquals(new float[] { 1.0f, 5.0f, 9.0f }, m.mainDiagonalCopy(), DELTA);
-        }
-
-        @Test
-        public void testGetLU2RD_nonSquare() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
-            assertArrayEquals(new float[] { 1.0f }, m.mainDiagonalCopy(), DELTA);
-        }
-
-        @Test
-        public void testMainDiagonalCopy_Shape3By3_ArrayValues_DiagonalArrayValues() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
-            float[] diagonal = m.mainDiagonalCopy();
-            assertArrayEquals(new float[] { 1.0f, 5.0f, 9.0f }, diagonal);
-        }
-
-        @Test
-        public void testMainDiagonalCopy() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
-            float[] diag = m.mainDiagonalCopy();
-            assertArrayEquals(new float[] { 1.0f, 5.0f, 9.0f }, diag, 0.0f);
+            assertArrayEquals(new float[] { 1.0f }, nonSquare.mainDiagonalCopy(), 0.0f);
         }
 
         @Test
@@ -1808,7 +1294,6 @@ class FloatMatrixTest extends MatrixTestSupport {
     @Nested
     class SetMainDiagonalTests {
 
-        // Test non-square matrix
         @Test
         public void testSetLU2RD() {
             FloatMatrix m = matrix.copy();
@@ -1835,42 +1320,16 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testSetLU2RD_nonSquare() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
-            Assertions.assertDoesNotThrow(() -> m.setMainDiagonal(new float[] { 1.0f }));
-        }
-
-        @Test
-        public void testSetMainDiagonal_ArrayTooShort() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
-            assertThrows(IllegalArgumentException.class, () -> m.setMainDiagonal(new float[] { 1.0f, 2.0f }));
-        }
-
-        @Test
         public void testSetMainDiagonal_Shape2By2() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            m.setMainDiagonal(new float[] { 9.0f, 8.0f });
-            assertEquals(9.0f, m.get(0, 0));
-            assertEquals(8.0f, m.get(1, 1));
-        }
-
-        @Test
-        public void testSetMainDiagonal_NonSquare_Shape3By2() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f }, { 5.0f, 6.0f } });
-            Assertions.assertDoesNotThrow(() -> m.setMainDiagonal(new float[] { 9.0f, 8.0f }));
-        }
-
-        @Test
-        public void testSetMainDiagonal() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             m.setMainDiagonal(new float[] { 9.0f, 8.0f });
             assertArrayEquals(new float[] { 9.0f, 8.0f }, m.mainDiagonalCopy(), 0.0f);
         }
 
         @Test
-        public void testSetMainDiagonal_NonSquare() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
-            Assertions.assertDoesNotThrow(() -> m.setMainDiagonal(new float[] { 9.0f }));
+        public void testSetMainDiagonal_NonSquare_Shape3By2() {
+            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f }, { 5.0f, 6.0f } });
+            Assertions.assertDoesNotThrow(() -> m.setMainDiagonal(new float[] { 9.0f, 8.0f }));
         }
 
         @Test
@@ -1891,26 +1350,13 @@ class FloatMatrixTest extends MatrixTestSupport {
     class UpdateMainDiagonalTests {
 
         @Test
-        public void testUpdateLU2RD() {
-            FloatMatrix m = matrix.copy();
-            m.updateMainDiagonal(x -> x * 10.0f);
-            assertEquals(10.0f, m.get(0, 0), DELTA);
-            assertEquals(50.0f, m.get(1, 1), DELTA);
-            assertEquals(90.0f, m.get(2, 2), DELTA);
-
-            // Test non-square matrix
-            FloatMatrix nonSquare = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
-            Assertions.assertDoesNotThrow(() -> nonSquare.updateMainDiagonal(x -> x * 2.0f));
-        }
-
-        @Test
         public void testUpdateMainDiagonal_Shape3By3() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
             m.updateMainDiagonal(x -> x * 10.0f);
-            assertEquals(10.0f, m.get(0, 0), DELTA);
-            assertEquals(50.0f, m.get(1, 1), DELTA);
-            assertEquals(90.0f, m.get(2, 2), DELTA);
-            assertEquals(2.0f, m.get(0, 1), DELTA); // unchanged
+            assertEquals(10.0f, m.get(0, 0), 0.0f);
+            assertEquals(50.0f, m.get(1, 1), 0.0f);
+            assertEquals(90.0f, m.get(2, 2), 0.0f);
+            assertEquals(2.0f, m.get(0, 1), 0.0f); // unchanged
         }
 
         @Test
@@ -1923,14 +1369,6 @@ class FloatMatrixTest extends MatrixTestSupport {
         public void testUpdateMainDiagonal_Shape2By2() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             m.updateMainDiagonal(x -> x * 2);
-            assertEquals(2.0f, m.get(0, 0));
-            assertEquals(8.0f, m.get(1, 1));
-        }
-
-        @Test
-        public void testUpdateMainDiagonal() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            m.updateMainDiagonal(x -> x * 2);
             assertArrayEquals(new float[] { 2.0f, 8.0f }, m.mainDiagonalCopy(), 0.0f);
         }
     }
@@ -1941,43 +1379,17 @@ class FloatMatrixTest extends MatrixTestSupport {
         @Test
         public void testGetRU2LD() {
             float[] antiDiagonal = matrix.antiDiagonalCopy();
-            assertArrayEquals(new float[] { 3.0f, 5.0f, 7.0f }, antiDiagonal, DELTA);
+            assertArrayEquals(new float[] { 3.0f, 5.0f, 7.0f }, antiDiagonal, 0.0f);
 
             // Test non-square matrix
             FloatMatrix nonSquare = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
-            assertArrayEquals(new float[] { 2.0f }, nonSquare.antiDiagonalCopy(), DELTA);
-        }
-
-        @Test
-        public void testAntiDiagonalCopy_Shape3By3_ArrayValues() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
-            assertArrayEquals(new float[] { 3.0f, 5.0f, 7.0f }, m.antiDiagonalCopy(), DELTA);
-        }
-
-        @Test
-        public void testAntiDiagonalCopy_NonSquare() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
-            assertArrayEquals(new float[] { 2.0f }, m.antiDiagonalCopy(), DELTA);
-        }
-
-        @Test
-        public void testAntiDiagonalCopy_Shape3By3_ArrayValues_AntiDiagonalArrayValues() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
-            float[] diagonal = m.antiDiagonalCopy();
-            assertArrayEquals(new float[] { 3.0f, 5.0f, 7.0f }, diagonal);
+            assertArrayEquals(new float[] { 2.0f }, nonSquare.antiDiagonalCopy(), 0.0f);
         }
 
         @Test
         public void testAntiDiagonalCopy_NonSquare_Shape3By2_ArrayValues() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f }, { 5.0f, 6.0f } });
-            assertArrayEquals(new float[] { 2.0f, 3.0f }, m.antiDiagonalCopy(), DELTA);
-        }
-
-        @Test
-        public void testAntiDiagonalCopy() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
-            float[] diag = m.antiDiagonalCopy();
-            assertArrayEquals(new float[] { 3.0f, 5.0f, 7.0f }, diag, 0.0f);
+            assertArrayEquals(new float[] { 2.0f, 3.0f }, m.antiDiagonalCopy(), 0.0f);
         }
     }
 
@@ -2007,12 +1419,6 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testSetAntiDiagonal_NonSquare() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
-            Assertions.assertDoesNotThrow(() -> m.setAntiDiagonal(new float[] { 1.0f }));
-        }
-
-        @Test
         public void testSetAntiDiagonal_ArrayTooShort() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
             assertThrows(IllegalArgumentException.class, () -> m.setAntiDiagonal(new float[] { 1.0f, 2.0f }));
@@ -2020,14 +1426,6 @@ class FloatMatrixTest extends MatrixTestSupport {
 
         @Test
         public void testSetAntiDiagonal_Shape2By2() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            m.setAntiDiagonal(new float[] { 9.0f, 8.0f });
-            assertEquals(9.0f, m.get(0, 1));
-            assertEquals(8.0f, m.get(1, 0));
-        }
-
-        @Test
-        public void testSetAntiDiagonal() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             m.setAntiDiagonal(new float[] { 9.0f, 8.0f });
             assertArrayEquals(new float[] { 9.0f, 8.0f }, m.antiDiagonalCopy(), 0.0f);
@@ -2038,26 +1436,13 @@ class FloatMatrixTest extends MatrixTestSupport {
     class UpdateAntiDiagonalTests {
 
         @Test
-        public void testUpdateRU2LD() {
-            FloatMatrix m = matrix.copy();
-            m.updateAntiDiagonal(x -> x * 10.0f);
-            assertEquals(30.0f, m.get(0, 2), DELTA);
-            assertEquals(50.0f, m.get(1, 1), DELTA);
-            assertEquals(70.0f, m.get(2, 0), DELTA);
-
-            // Test non-square matrix
-            FloatMatrix nonSquare = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
-            Assertions.assertDoesNotThrow(() -> nonSquare.updateAntiDiagonal(x -> x * 2.0f));
-        }
-
-        @Test
         public void testUpdateAntiDiagonal_Shape3By3() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
             m.updateAntiDiagonal(x -> x * 10.0f);
-            assertEquals(30.0f, m.get(0, 2), DELTA);
-            assertEquals(50.0f, m.get(1, 1), DELTA);
-            assertEquals(70.0f, m.get(2, 0), DELTA);
-            assertEquals(2.0f, m.get(0, 1), DELTA); // unchanged
+            assertEquals(30.0f, m.get(0, 2), 0.0f);
+            assertEquals(50.0f, m.get(1, 1), 0.0f);
+            assertEquals(70.0f, m.get(2, 0), 0.0f);
+            assertEquals(2.0f, m.get(0, 1), 0.0f); // unchanged
         }
 
         @Test
@@ -2112,40 +1497,20 @@ class FloatMatrixTest extends MatrixTestSupport {
         public void testUpdateAllWithIndices() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 0.0f, 0.0f }, { 0.0f, 0.0f } });
             m.updateAll((i, j) -> i * 10.0f + j);
-            assertEquals(0.0f, m.get(0, 0), DELTA);
-            assertEquals(1.0f, m.get(0, 1), DELTA);
-            assertEquals(10.0f, m.get(1, 0), DELTA);
-            assertEquals(11.0f, m.get(1, 1), DELTA);
+            assertEquals(0.0f, m.get(0, 0), 0.0f);
+            assertEquals(1.0f, m.get(0, 1), 0.0f);
+            assertEquals(10.0f, m.get(1, 0), 0.0f);
+            assertEquals(11.0f, m.get(1, 1), 0.0f);
         }
 
         @Test
         public void testUpdateAll_Shape2By2() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             m.updateAll(x -> x * 2.0f);
-            assertEquals(2.0f, m.get(0, 0), DELTA);
-            assertEquals(4.0f, m.get(0, 1), DELTA);
-            assertEquals(6.0f, m.get(1, 0), DELTA);
-            assertEquals(8.0f, m.get(1, 1), DELTA);
-        }
-
-        @Test
-        public void testUpdateAll_WithIndices() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 0.0f, 0.0f }, { 0.0f, 0.0f } });
-            m.updateAll((i, j) -> (float) (i * 10 + j));
-            assertEquals(0.0f, m.get(0, 0), DELTA);
-            assertEquals(1.0f, m.get(0, 1), DELTA);
-            assertEquals(10.0f, m.get(1, 0), DELTA);
-            assertEquals(11.0f, m.get(1, 1), DELTA);
-        }
-
-        @Test
-        public void testUpdateAll_UnaryOperator() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            m.updateAll(x -> x * 2);
-            assertEquals(2.0f, m.get(0, 0));
-            assertEquals(4.0f, m.get(0, 1));
-            assertEquals(6.0f, m.get(1, 0));
-            assertEquals(8.0f, m.get(1, 1));
+            assertEquals(2.0f, m.get(0, 0), 0.0f);
+            assertEquals(4.0f, m.get(0, 1), 0.0f);
+            assertEquals(6.0f, m.get(1, 0), 0.0f);
+            assertEquals(8.0f, m.get(1, 1), 0.0f);
         }
 
         @Test
@@ -2156,16 +1521,6 @@ class FloatMatrixTest extends MatrixTestSupport {
             assertEquals(1.0f, m.get(0, 1));
             assertEquals(1.0f, m.get(1, 0));
             assertEquals(2.0f, m.get(1, 1));
-        }
-
-        @Test
-        public void testUpdateAll_UnaryOperator_Shape2By2() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            m.updateAll(x -> x * 2);
-            assertEquals(2.0f, m.get(0, 0), 0.0f);
-            assertEquals(4.0f, m.get(0, 1), 0.0f);
-            assertEquals(6.0f, m.get(1, 0), 0.0f);
-            assertEquals(8.0f, m.get(1, 1), 0.0f);
         }
 
         @Test
@@ -2255,16 +1610,6 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testReplaceIf_WithIndices() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
-            m.replaceIf((i, j) -> i == j, 0.0f); // Replace diagonal
-            assertEquals(0.0f, m.get(0, 0), DELTA);
-            assertEquals(0.0f, m.get(1, 1), DELTA);
-            assertEquals(0.0f, m.get(2, 2), DELTA);
-            assertEquals(2.0f, m.get(0, 1), DELTA); // unchanged
-        }
-
-        @Test
         public void testReplaceIf_Predicate() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             m.replaceIf(x -> x > 2, 0.0f);
@@ -2349,13 +1694,13 @@ class FloatMatrixTest extends MatrixTestSupport {
         public void testMap_Shape2By2() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             FloatMatrix result = m.map(x -> x * 2.0f);
-            assertEquals(2.0f, result.get(0, 0), DELTA);
-            assertEquals(4.0f, result.get(0, 1), DELTA);
-            assertEquals(6.0f, result.get(1, 0), DELTA);
-            assertEquals(8.0f, result.get(1, 1), DELTA);
+            assertEquals(2.0f, result.get(0, 0), 0.0f);
+            assertEquals(4.0f, result.get(0, 1), 0.0f);
+            assertEquals(6.0f, result.get(1, 0), 0.0f);
+            assertEquals(8.0f, result.get(1, 1), 0.0f);
 
             // Original unchanged
-            assertEquals(1.0f, m.get(0, 0), DELTA);
+            assertEquals(1.0f, m.get(0, 0), 0.0f);
         }
 
         @Test
@@ -2375,45 +1720,11 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testMap_Shape2By2_ScalesAllCellsAndPreservesSource() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix result = m.map(x -> x * 2);
-            assertEquals(2.0f, result.get(0, 0));
-            assertEquals(4.0f, result.get(0, 1));
-            assertEquals(6.0f, result.get(1, 0));
-            assertEquals(8.0f, result.get(1, 1));
-            assertEquals(1.0f, m.get(0, 0));
-        }
-
-        @Test
-        public void testMap_DoublesValuesAndPreservesSource() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix result = m.map(x -> x * 2);
-            assertEquals(2.0f, result.get(0, 0), 0.0f);
-            assertEquals(4.0f, result.get(0, 1), 0.0f);
-            assertEquals(6.0f, result.get(1, 0), 0.0f);
-            assertEquals(8.0f, result.get(1, 1), 0.0f);
-            // Original should be unchanged
-            assertEquals(1.0f, m.get(0, 0), 0.0f);
-        }
-
-        @Test
         public void testMapNullMapper() {
             FloatMatrix matrix = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
 
             assertThrows(IllegalArgumentException.class, () -> matrix.map((Throwables.FloatUnaryOperator<RuntimeException>) null));
             assertThrows(IllegalArgumentException.class, () -> matrix.mapToObj((Throwables.FloatFunction<String, RuntimeException>) null, String.class));
-        }
-
-        @Test
-        public void testFloatMatrixRowsForZeroColumnMatrix() {
-            final FloatMatrix matrix = FloatMatrix.wrap(new float[][] { {}, {}, {} });
-            final List<float[]> rows = matrix.rowStreams().map(FloatStream::toArray).toList();
-
-            assertEquals(3, rows.size());
-            assertArrayEquals(new float[0], rows.get(0));
-            assertArrayEquals(new float[0], rows.get(1));
-            assertArrayEquals(new float[0], rows.get(2));
         }
     }
 
@@ -2594,16 +1905,6 @@ class FloatMatrixTest extends MatrixTestSupport {
                 }
             }
         }
-
-        @Test
-        public void testFill_SingleValue() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            m.fill(9.0f);
-            assertEquals(9.0f, m.get(0, 0));
-            assertEquals(9.0f, m.get(0, 1));
-            assertEquals(9.0f, m.get(1, 0));
-            assertEquals(9.0f, m.get(1, 1));
-        }
     }
 
     @Nested
@@ -2712,13 +2013,6 @@ class FloatMatrixTest extends MatrixTestSupport {
             assertEquals(8.0f, m.get(0, 1), 0.0f); // Only copies what fits
         }
 
-        @Test
-        public void testCopyFrom_OutOfBounds() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            float[][] patch = { { 1.0f, 2.0f }, { 3.0f, 4.0f } };
-            assertThrows(IndexOutOfBoundsException.class, () -> m.copyFrom(-1, 0, patch));
-        }
-
         @ParameterizedTest
         @CsvSource({ "-1, 0", "3, 0", "0, -1", "0, 3" })
         public void testCopyFrom_RejectsOffsetsOutsideDestination(final int row, final int column) {
@@ -2750,43 +2044,13 @@ class FloatMatrixTest extends MatrixTestSupport {
             FloatMatrix copy = m.copy();
             assertEquals(m.rowCount(), copy.rowCount());
             assertEquals(m.columnCount(), copy.columnCount());
-            assertEquals(1.0f, copy.get(0, 0), DELTA);
+            assertEquals(1.0f, copy.get(0, 0), 0.0f);
+            assertEquals(4.0f, copy.get(1, 1), 0.0f);
 
             // Modify copy shouldn't affect original
             copy.set(0, 0, 99.5f);
-            assertEquals(1.0f, m.get(0, 0), DELTA);
-            assertEquals(99.5f, copy.get(0, 0), DELTA);
-        }
-
-        @Test
-        public void testCopy_Shape2By2_CornerValuesAndIndependentStorage() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix copy = m.copy();
-            assertEquals(1.0f, copy.get(0, 0));
-            assertEquals(4.0f, copy.get(1, 1));
-            copy.set(0, 0, 99.0f);
-            assertEquals(1.0f, m.get(0, 0));
-        }
-
-        @Test
-        public void testCopy_Shape2By2_DimensionsAndIndependentStorage() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix copy = m.copy();
-            assertEquals(m.rowCount(), copy.rowCount());
-            assertEquals(m.columnCount(), copy.columnCount());
-            assertEquals(1.0f, copy.get(0, 0), 0.0f);
-            copy.set(0, 0, 99.0f);
-            assertEquals(1.0f, m.get(0, 0), 0.0f); // Original unchanged
-        }
-
-        @Test
-        public void testCopy_ModificationsAreIndependent() {
-            // Verify that copy() returns a fully independent matrix (no shared row arrays).
-            FloatMatrix orig = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix copy = orig.copy();
-            copy.set(0, 0, 99.0f);
-            assertEquals(1.0f, orig.get(0, 0), DELTA);
-            assertEquals(99.0f, copy.get(0, 0), DELTA);
+            assertEquals(1.0f, m.get(0, 0), 0.0f);
+            assertEquals(99.5f, copy.get(0, 0), 0.0f);
         }
     }
 
@@ -2800,6 +2064,7 @@ class FloatMatrixTest extends MatrixTestSupport {
             assertEquals(3, subset.columnCount());
             assertEquals(4.0f, subset.get(0, 0), DELTA);
             assertEquals(7.0f, subset.get(1, 0), DELTA);
+            assertEquals(9.0f, subset.get(1, 2), DELTA);
 
             // Test bounds
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.copyRows(-1, 2));
@@ -2808,27 +2073,7 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testCopyRows_Shape3By3() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
-            FloatMatrix subset = m.copyRows(1, 3);
-            assertEquals(2, subset.rowCount());
-            assertEquals(3, subset.columnCount());
-            assertEquals(4.0f, subset.get(0, 0), DELTA);
-            assertEquals(9.0f, subset.get(1, 2), DELTA);
-        }
-
-        @Test
         public void testCopyRows_Shape3By2() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f }, { 5.0f, 6.0f } });
-            FloatMatrix copy = m.copyRows(1, 3);
-            assertEquals(2, copy.rowCount());
-            assertEquals(2, copy.columnCount());
-            assertEquals(3.0f, copy.get(0, 0));
-            assertEquals(6.0f, copy.get(1, 1));
-        }
-
-        @Test
-        public void testCopyRows_Shape3By2_DimensionsAndRowValues() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f }, { 5.0f, 6.0f } });
             FloatMatrix copy = m.copyRows(1, 3);
             assertEquals(2, copy.rowCount());
@@ -2877,34 +2122,14 @@ class FloatMatrixTest extends MatrixTestSupport {
             FloatMatrix submatrix = matrix.copyRegion(0, 2, 1, 3);
             assertEquals(2, submatrix.rowCount());
             assertEquals(2, submatrix.columnCount());
-            assertEquals(2.0f, submatrix.get(0, 0), DELTA);
-            assertEquals(3.0f, submatrix.get(0, 1), DELTA);
-            assertEquals(5.0f, submatrix.get(1, 0), DELTA);
-            assertEquals(6.0f, submatrix.get(1, 1), DELTA);
+            assertEquals(2.0f, submatrix.get(0, 0), 0.0f);
+            assertEquals(3.0f, submatrix.get(0, 1), 0.0f);
+            assertEquals(5.0f, submatrix.get(1, 0), 0.0f);
+            assertEquals(6.0f, submatrix.get(1, 1), 0.0f);
 
             // Test bounds
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.copyRegion(0, 2, -1, 2));
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.copyRegion(0, 2, 0, 4));
-        }
-
-        @Test
-        public void testCopyRegion_Shape3By3() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
-            FloatMatrix submatrix = m.copyRegion(0, 2, 1, 3);
-            assertEquals(2, submatrix.rowCount());
-            assertEquals(2, submatrix.columnCount());
-            assertEquals(2.0f, submatrix.get(0, 0), DELTA);
-            assertEquals(6.0f, submatrix.get(1, 1), DELTA);
-        }
-
-        @Test
-        public void testCopyRegion_Shape3By3_UpperRightRegion() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
-            FloatMatrix copy = m.copyRegion(1, 3, 1, 3);
-            assertEquals(2, copy.rowCount());
-            assertEquals(2, copy.columnCount());
-            assertEquals(5.0f, copy.get(0, 0));
-            assertEquals(9.0f, copy.get(1, 1));
         }
 
         @Test
@@ -3019,16 +2244,6 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testResize_Shape2By2() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix extended = m.resize(3, 3);
-            assertEquals(3, extended.rowCount());
-            assertEquals(3, extended.columnCount());
-            assertEquals(1.0f, extended.get(0, 0), 0.0f);
-            assertEquals(0.0f, extended.get(2, 2), 0.0f);
-        }
-
-        @Test
         public void testResize_WithDefaultValue_Shape1By2() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
             FloatMatrix extended = m.resize(2, 3, 99.0f);
@@ -3084,6 +2299,18 @@ class FloatMatrixTest extends MatrixTestSupport {
             assertThrows(IllegalArgumentException.class, () -> m.resize(-1, 3, 0.0f));
             assertThrows(IllegalArgumentException.class, () -> m.resize(3, -1, 0.0f));
         }
+
+        @Test
+        public void testResize_SpecialDefaultNegativeZeroAndNaN() {
+            final FloatMatrix fResized = FloatMatrix.wrap(new float[][] { { 1.0f } }).resize(2, 2, -0.0f);
+            assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(fResized.get(0, 1)));
+            assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(fResized.get(1, 0)));
+            assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(fResized.get(1, 1)));
+
+            final FloatMatrix fResizedNan = FloatMatrix.wrap(new float[][] { { 1.0f } }).resize(2, 2, Float.NaN);
+            assertTrue(Float.isNaN(fResizedNan.get(0, 1)));
+            assertTrue(Float.isNaN(fResizedNan.get(1, 1)));
+        }
     }
 
     @Nested
@@ -3118,21 +2345,6 @@ class FloatMatrixTest extends MatrixTestSupport {
 
             // Test negative values
             assertThrows(IllegalArgumentException.class, () -> matrix.pad(-1, 1, 1, 1, 0.0f));
-        }
-
-        @Test
-        public void testPad_Directional() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
-            FloatMatrix extended = m.pad(1, 1, 2, 2);
-            assertEquals(5, extended.rowCount()); // 1 + 3 + 1
-            assertEquals(7, extended.columnCount()); // 2 + 3 + 2
-
-            // Original values at offset position
-            assertEquals(1.0f, extended.get(1, 2), DELTA);
-            assertEquals(5.0f, extended.get(2, 3), DELTA);
-
-            // New cells are 0.0f
-            assertEquals(0.0f, extended.get(0, 0), DELTA);
         }
 
         @Test
@@ -3251,18 +2463,20 @@ class FloatMatrixTest extends MatrixTestSupport {
             assertNotSame(matrix, copy);
         }
 
-        @Test
-        public void testPad_DirectionalWithNegativeValues() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            assertThrows(IllegalArgumentException.class, () -> m.pad(-1, 1, 1, 1, 0.0f));
-        }
-
         @ParameterizedTest
         @CsvSource({ "-1, 0, 0, 0", "0, -1, 0, 0", "0, 0, -1, 0", "0, 0, 0, -1", "2147483647, 0, 0, 0", "0, 0, 0, 2147483647" })
         public void testPad_RejectsNegativeOrOverflowingDimensions(final int top, final int bottom, final int left, final int right) {
             final var matrix = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             assertThrows(IllegalArgumentException.class, () -> matrix.pad(top, bottom, left, right));
             assertEquals(FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } }), matrix);
+        }
+
+        @Test
+        public void testPad_WithNegativeZeroPreservesSignBit() {
+            final FloatMatrix fPadded = FloatMatrix.wrap(new float[][] { { 2.0f } }).pad(1, 1, 1, 1, -0.0f);
+            assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(fPadded.get(0, 0)));
+            assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(fPadded.get(2, 2)));
+            assertEquals(2.0f, fPadded.get(1, 1));
         }
     }
 
@@ -3273,12 +2487,12 @@ class FloatMatrixTest extends MatrixTestSupport {
         public void testReverseH() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f } });
             m.flipHorizontallyInPlace();
-            assertEquals(3.0f, m.get(0, 0), DELTA);
-            assertEquals(2.0f, m.get(0, 1), DELTA);
-            assertEquals(1.0f, m.get(0, 2), DELTA);
-            assertEquals(6.0f, m.get(1, 0), DELTA);
-            assertEquals(5.0f, m.get(1, 1), DELTA);
-            assertEquals(4.0f, m.get(1, 2), DELTA);
+            assertEquals(3.0f, m.get(0, 0), 0.0f);
+            assertEquals(2.0f, m.get(0, 1), 0.0f);
+            assertEquals(1.0f, m.get(0, 2), 0.0f);
+            assertEquals(6.0f, m.get(1, 0), 0.0f);
+            assertEquals(5.0f, m.get(1, 1), 0.0f);
+            assertEquals(4.0f, m.get(1, 2), 0.0f);
         }
 
         @Test
@@ -3289,15 +2503,6 @@ class FloatMatrixTest extends MatrixTestSupport {
             assertEquals(1.0f, m.get(0, 1));
             assertEquals(4.0f, m.get(1, 0));
             assertEquals(3.0f, m.get(1, 1));
-        }
-
-        @Test
-        public void testFlipHorizontallyInPlace() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f } });
-            m.flipHorizontallyInPlace();
-            assertEquals(3.0f, m.get(0, 0), 0.0f);
-            assertEquals(2.0f, m.get(0, 1), 0.0f);
-            assertEquals(1.0f, m.get(0, 2), 0.0f);
         }
 
         @Test
@@ -3312,52 +2517,8 @@ class FloatMatrixTest extends MatrixTestSupport {
     }
 
     @Nested
-    class FlipVerticallyInPlaceTests {
-
-        @Test
-        public void testReverseV() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f }, { 5.0f, 6.0f } });
-            m.flipVerticallyInPlace();
-            assertEquals(5.0f, m.get(0, 0), DELTA);
-            assertEquals(6.0f, m.get(0, 1), DELTA);
-            assertEquals(3.0f, m.get(1, 0), DELTA);
-            assertEquals(4.0f, m.get(1, 1), DELTA);
-            assertEquals(1.0f, m.get(2, 0), DELTA);
-            assertEquals(2.0f, m.get(2, 1), DELTA);
-        }
-
-        @Test
-        public void testFlipVerticallyInPlace_Shape2By2() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            m.flipVerticallyInPlace();
-            assertEquals(3.0f, m.get(0, 0));
-            assertEquals(4.0f, m.get(0, 1));
-            assertEquals(1.0f, m.get(1, 0));
-            assertEquals(2.0f, m.get(1, 1));
-        }
-
-        @Test
-        public void testFlipVerticallyInPlace() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f }, { 5.0f, 6.0f } });
-            m.flipVerticallyInPlace();
-            assertEquals(5.0f, m.get(0, 0), 0.0f);
-            assertEquals(3.0f, m.get(1, 0), 0.0f);
-            assertEquals(1.0f, m.get(2, 0), 0.0f);
-        }
-
-        @Test
-        public void testFlipVerticallyInPlace_SingleRow_IsNoOp() {
-            // Edge case: 1xN matrix should be unchanged by vertical flip.
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f } });
-            m.flipVerticallyInPlace();
-            assertArrayEquals(new float[] { 1.0f, 2.0f, 3.0f }, m.rowCopy(0), DELTA);
-        }
-    }
-
-    @Nested
     class FlipHorizontallyTests {
 
-        // Original should be unchanged
         @Test
         public void testFlipH() {
             FloatMatrix flipped = matrix.flipHorizontally();
@@ -3373,12 +2534,12 @@ class FloatMatrixTest extends MatrixTestSupport {
         public void testFlipHorizontally_Shape2By3() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f } });
             FloatMatrix flipped = m.flipHorizontally();
-            assertEquals(3.0f, flipped.get(0, 0), DELTA);
-            assertEquals(2.0f, flipped.get(0, 1), DELTA);
-            assertEquals(1.0f, flipped.get(0, 2), DELTA);
+            assertEquals(3.0f, flipped.get(0, 0), 0.0f);
+            assertEquals(2.0f, flipped.get(0, 1), 0.0f);
+            assertEquals(1.0f, flipped.get(0, 2), 0.0f);
 
             // Original unchanged
-            assertEquals(1.0f, m.get(0, 0), DELTA);
+            assertEquals(1.0f, m.get(0, 0), 0.0f);
         }
 
         @Test
@@ -3388,18 +2549,6 @@ class FloatMatrixTest extends MatrixTestSupport {
             assertEquals(2.0f, flipped.get(0, 0));
             assertEquals(1.0f, flipped.get(0, 1));
             assertEquals(1.0f, m.get(0, 0));
-        }
-
-        // Original elements
-        @Test
-        public void testFlipHorizontally() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f } });
-            FloatMatrix flipped = m.flipHorizontally();
-            assertEquals(3.0f, flipped.get(0, 0), 0.0f);
-            assertEquals(2.0f, flipped.get(0, 1), 0.0f);
-            assertEquals(1.0f, flipped.get(0, 2), 0.0f);
-            // Original unchanged
-            assertEquals(1.0f, m.get(0, 0), 0.0f);
         }
     }
 
@@ -3421,12 +2570,12 @@ class FloatMatrixTest extends MatrixTestSupport {
         public void testFlipVertically_Shape3By2() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f }, { 5.0f, 6.0f } });
             FloatMatrix flipped = m.flipVertically();
-            assertEquals(5.0f, flipped.get(0, 0), DELTA);
-            assertEquals(3.0f, flipped.get(1, 0), DELTA);
-            assertEquals(1.0f, flipped.get(2, 0), DELTA);
+            assertEquals(5.0f, flipped.get(0, 0), 0.0f);
+            assertEquals(3.0f, flipped.get(1, 0), 0.0f);
+            assertEquals(1.0f, flipped.get(2, 0), 0.0f);
 
             // Original unchanged
-            assertEquals(1.0f, m.get(0, 0), DELTA);
+            assertEquals(1.0f, m.get(0, 0), 0.0f);
         }
 
         @Test
@@ -3436,17 +2585,6 @@ class FloatMatrixTest extends MatrixTestSupport {
             assertEquals(3.0f, flipped.get(0, 0));
             assertEquals(4.0f, flipped.get(0, 1));
             assertEquals(1.0f, m.get(0, 0));
-        }
-
-        @Test
-        public void testFlipVertically() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f }, { 5.0f, 6.0f } });
-            FloatMatrix flipped = m.flipVertically();
-            assertEquals(5.0f, flipped.get(0, 0), 0.0f);
-            assertEquals(3.0f, flipped.get(1, 0), 0.0f);
-            assertEquals(1.0f, flipped.get(2, 0), 0.0f);
-            // Original unchanged
-            assertEquals(1.0f, m.get(0, 0), 0.0f);
         }
     }
 
@@ -3459,10 +2597,10 @@ class FloatMatrixTest extends MatrixTestSupport {
             FloatMatrix rotated = m.rotate90();
             assertEquals(2, rotated.rowCount());
             assertEquals(2, rotated.columnCount());
-            assertEquals(3.0f, rotated.get(0, 0), DELTA);
-            assertEquals(1.0f, rotated.get(0, 1), DELTA);
-            assertEquals(4.0f, rotated.get(1, 0), DELTA);
-            assertEquals(2.0f, rotated.get(1, 1), DELTA);
+            assertEquals(3.0f, rotated.get(0, 0), 0.0f);
+            assertEquals(1.0f, rotated.get(0, 1), 0.0f);
+            assertEquals(4.0f, rotated.get(1, 0), 0.0f);
+            assertEquals(2.0f, rotated.get(1, 1), 0.0f);
         }
 
         @Test
@@ -3476,50 +2614,14 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRotate90_MoreRowsThanCols() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f }, { 5.0f, 6.0f } });
-            FloatMatrix rotated = m.rotate90();
-            assertEquals(2, rotated.rowCount());
-            assertEquals(3, rotated.columnCount());
-            assertEquals(5.0f, rotated.get(0, 0), DELTA);
-            assertEquals(3.0f, rotated.get(0, 1), DELTA);
-            assertEquals(1.0f, rotated.get(0, 2), DELTA);
-        }
-
-        @Test
-        public void testRotate90_Shape2By2() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix rotated = m.rotate90();
-            assertEquals(2, rotated.rowCount());
-            assertEquals(2, rotated.columnCount());
-            assertEquals(3.0f, rotated.get(0, 0));
-            assertEquals(1.0f, rotated.get(0, 1));
-            assertEquals(4.0f, rotated.get(1, 0));
-            assertEquals(2.0f, rotated.get(1, 1));
-        }
-
-        @Test
-        public void testRotate90_Shape2By2_DimensionsAndEveryCellValue() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix rotated = m.rotate90();
-            assertEquals(2, rotated.rowCount());
-            assertEquals(2, rotated.columnCount());
-            assertEquals(3.0f, rotated.get(0, 0), 0.0f);
-            assertEquals(1.0f, rotated.get(0, 1), 0.0f);
-            assertEquals(4.0f, rotated.get(1, 0), 0.0f);
-            assertEquals(2.0f, rotated.get(1, 1), 0.0f);
-        }
-
-        // Verify that copy() returns a fully independent matrix (no shared row arrays).
-        @Test
         public void testRotate90_NonSquare_3x2() {
             // 3x2 rotated 90° CW must yield a 2x3 with first column = last row reading upward.
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f }, { 5.0f, 6.0f } });
             FloatMatrix rotated = m.rotate90();
             assertEquals(2, rotated.rowCount());
             assertEquals(3, rotated.columnCount());
-            assertArrayEquals(new float[] { 5.0f, 3.0f, 1.0f }, rotated.rowCopy(0), DELTA);
-            assertArrayEquals(new float[] { 6.0f, 4.0f, 2.0f }, rotated.rowCopy(1), DELTA);
+            assertArrayEquals(new float[] { 5.0f, 3.0f, 1.0f }, rotated.rowCopy(0), 0.0f);
+            assertArrayEquals(new float[] { 6.0f, 4.0f, 2.0f }, rotated.rowCopy(1), 0.0f);
         }
     }
 
@@ -3532,26 +2634,6 @@ class FloatMatrixTest extends MatrixTestSupport {
             FloatMatrix rotated = m.rotate180();
             assertEquals(2, rotated.rowCount());
             assertEquals(2, rotated.columnCount());
-            assertEquals(4.0f, rotated.get(0, 0), DELTA);
-            assertEquals(3.0f, rotated.get(0, 1), DELTA);
-            assertEquals(2.0f, rotated.get(1, 0), DELTA);
-            assertEquals(1.0f, rotated.get(1, 1), DELTA);
-        }
-
-        @Test
-        public void testRotate180_Shape2By2() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix rotated = m.rotate180();
-            assertEquals(4.0f, rotated.get(0, 0));
-            assertEquals(3.0f, rotated.get(0, 1));
-            assertEquals(2.0f, rotated.get(1, 0));
-            assertEquals(1.0f, rotated.get(1, 1));
-        }
-
-        @Test
-        public void testRotate180_Shape2By2_EveryCellValue() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix rotated = m.rotate180();
             assertEquals(4.0f, rotated.get(0, 0), 0.0f);
             assertEquals(3.0f, rotated.get(0, 1), 0.0f);
             assertEquals(2.0f, rotated.get(1, 0), 0.0f);
@@ -3583,10 +2665,10 @@ class FloatMatrixTest extends MatrixTestSupport {
             FloatMatrix rotated = m.rotate270();
             assertEquals(2, rotated.rowCount());
             assertEquals(2, rotated.columnCount());
-            assertEquals(2.0f, rotated.get(0, 0), DELTA);
-            assertEquals(4.0f, rotated.get(0, 1), DELTA);
-            assertEquals(1.0f, rotated.get(1, 0), DELTA);
-            assertEquals(3.0f, rotated.get(1, 1), DELTA);
+            assertEquals(2.0f, rotated.get(0, 0), 0.0f);
+            assertEquals(4.0f, rotated.get(0, 1), 0.0f);
+            assertEquals(1.0f, rotated.get(1, 0), 0.0f);
+            assertEquals(3.0f, rotated.get(1, 1), 0.0f);
         }
 
         @Test
@@ -3600,47 +2682,14 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRotate270_MoreRowsThanCols() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f }, { 5.0f, 6.0f } });
-            FloatMatrix rotated = m.rotate270();
-            assertEquals(2, rotated.rowCount());
-            assertEquals(3, rotated.columnCount());
-            assertEquals(2.0f, rotated.get(0, 0), DELTA);
-            assertEquals(4.0f, rotated.get(0, 1), DELTA);
-            assertEquals(6.0f, rotated.get(0, 2), DELTA);
-        }
-
-        @Test
-        public void testRotate270_Shape2By2() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix rotated = m.rotate270();
-            assertEquals(2.0f, rotated.get(0, 0));
-            assertEquals(4.0f, rotated.get(0, 1));
-            assertEquals(1.0f, rotated.get(1, 0));
-            assertEquals(3.0f, rotated.get(1, 1));
-        }
-
-        @Test
-        public void testRotate270_Shape2By2_DimensionsAndEveryCellValue() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix rotated = m.rotate270();
-            assertEquals(2, rotated.rowCount());
-            assertEquals(2, rotated.columnCount());
-            assertEquals(2.0f, rotated.get(0, 0), 0.0f);
-            assertEquals(4.0f, rotated.get(0, 1), 0.0f);
-            assertEquals(1.0f, rotated.get(1, 0), 0.0f);
-            assertEquals(3.0f, rotated.get(1, 1), 0.0f);
-        }
-
-        @Test
         public void testRotate270_NonSquare_3x2() {
             // 3x2 rotated 270° CW (= 90° CCW) must yield a 2x3 with first row = original column 1.
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f }, { 5.0f, 6.0f } });
             FloatMatrix rotated = m.rotate270();
             assertEquals(2, rotated.rowCount());
             assertEquals(3, rotated.columnCount());
-            assertArrayEquals(new float[] { 2.0f, 4.0f, 6.0f }, rotated.rowCopy(0), DELTA);
-            assertArrayEquals(new float[] { 1.0f, 3.0f, 5.0f }, rotated.rowCopy(1), DELTA);
+            assertArrayEquals(new float[] { 2.0f, 4.0f, 6.0f }, rotated.rowCopy(0), 0.0f);
+            assertArrayEquals(new float[] { 1.0f, 3.0f, 5.0f }, rotated.rowCopy(1), 0.0f);
         }
     }
 
@@ -3653,12 +2702,12 @@ class FloatMatrixTest extends MatrixTestSupport {
             FloatMatrix transposed = m.transpose();
             assertEquals(3, transposed.rowCount());
             assertEquals(2, transposed.columnCount());
-            assertEquals(1.0f, transposed.get(0, 0), DELTA);
-            assertEquals(4.0f, transposed.get(0, 1), DELTA);
-            assertEquals(2.0f, transposed.get(1, 0), DELTA);
-            assertEquals(5.0f, transposed.get(1, 1), DELTA);
-            assertEquals(3.0f, transposed.get(2, 0), DELTA);
-            assertEquals(6.0f, transposed.get(2, 1), DELTA);
+            assertEquals(1.0f, transposed.get(0, 0), 0.0f);
+            assertEquals(4.0f, transposed.get(0, 1), 0.0f);
+            assertEquals(2.0f, transposed.get(1, 0), 0.0f);
+            assertEquals(5.0f, transposed.get(1, 1), 0.0f);
+            assertEquals(3.0f, transposed.get(2, 0), 0.0f);
+            assertEquals(6.0f, transposed.get(2, 1), 0.0f);
         }
 
         @Test
@@ -3667,10 +2716,10 @@ class FloatMatrixTest extends MatrixTestSupport {
             FloatMatrix transposed = m.transpose();
             assertEquals(2, transposed.rowCount());
             assertEquals(2, transposed.columnCount());
-            assertEquals(1.0f, transposed.get(0, 0), DELTA);
-            assertEquals(3.0f, transposed.get(0, 1), DELTA);
-            assertEquals(2.0f, transposed.get(1, 0), DELTA);
-            assertEquals(4.0f, transposed.get(1, 1), DELTA);
+            assertEquals(1.0f, transposed.get(0, 0), 0.0f);
+            assertEquals(3.0f, transposed.get(0, 1), 0.0f);
+            assertEquals(2.0f, transposed.get(1, 0), 0.0f);
+            assertEquals(4.0f, transposed.get(1, 1), 0.0f);
         }
 
         @Test
@@ -3679,77 +2728,34 @@ class FloatMatrixTest extends MatrixTestSupport {
             FloatMatrix transposed = m.transpose();
             assertEquals(2, transposed.rowCount());
             assertEquals(3, transposed.columnCount());
-            assertEquals(1.0f, transposed.get(0, 0), DELTA);
-            assertEquals(3.0f, transposed.get(0, 1), DELTA);
-            assertEquals(5.0f, transposed.get(0, 2), DELTA);
-            assertEquals(2.0f, transposed.get(1, 0), DELTA);
-            assertEquals(4.0f, transposed.get(1, 1), DELTA);
-            assertEquals(6.0f, transposed.get(1, 2), DELTA);
+            assertArrayEquals(new float[] { 1.0f, 3.0f, 5.0f }, transposed.rowCopy(0), 0.0f);
+            assertArrayEquals(new float[] { 2.0f, 4.0f, 6.0f }, transposed.rowCopy(1), 0.0f);
         }
 
-        @Test
-        public void testTranspose_Shape2By3_SwapsDimensionsAndCornerValues() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f } });
-            FloatMatrix transposed = m.transpose();
-            assertEquals(3, transposed.rowCount());
-            assertEquals(2, transposed.columnCount());
-            assertEquals(1.0f, transposed.get(0, 0));
-            assertEquals(4.0f, transposed.get(0, 1));
-            assertEquals(3.0f, transposed.get(2, 0));
-            assertEquals(6.0f, transposed.get(2, 1));
-        }
-
-        @Test
-        public void testTranspose_Square_Shape2By2() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix transposed = m.transpose();
-            assertEquals(1.0f, transposed.get(0, 0));
-            assertEquals(3.0f, transposed.get(0, 1));
-            assertEquals(2.0f, transposed.get(1, 0));
-            assertEquals(4.0f, transposed.get(1, 1));
-        }
-
-        @Test
-        public void testTranspose_RectangularCellPositions() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f } });
-            FloatMatrix transposed = m.transpose();
-            assertEquals(3, transposed.rowCount());
-            assertEquals(2, transposed.columnCount());
-            assertEquals(1.0f, transposed.get(0, 0), 0.0f);
-            assertEquals(4.0f, transposed.get(0, 1), 0.0f);
-            assertEquals(2.0f, transposed.get(1, 0), 0.0f);
-            assertEquals(5.0f, transposed.get(1, 1), 0.0f);
-        }
-
-        @Test
-        public void testTranspose_Square_Shape2By2_EveryCellValue() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix transposed = m.transpose();
-            assertEquals(2, transposed.rowCount());
-            assertEquals(2, transposed.columnCount());
-            assertEquals(1.0f, transposed.get(0, 0), 0.0f);
-            assertEquals(3.0f, transposed.get(0, 1), 0.0f);
-        }
-
-        @Test
-        public void testTranspose_NonSquare_3x2() {
-            // Verify transpose for the rowCount > columnCount branch.
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f }, { 5.0f, 6.0f } });
-            FloatMatrix t = m.transpose();
-            assertEquals(2, t.rowCount());
-            assertEquals(3, t.columnCount());
-            assertArrayEquals(new float[] { 1.0f, 3.0f, 5.0f }, t.rowCopy(0), DELTA);
-            assertArrayEquals(new float[] { 2.0f, 4.0f, 6.0f }, t.rowCopy(1), DELTA);
-        }
-
-        // IteratorEx.count() is terminal: it consumes the remainder and exhausts the iterator, so every
-        // remaining-size assertion below uses its own freshly positioned iterator.
         @Test
         public void testTranspose_Nx0_PreservesTransposedShape() {
             // An N x 0 matrix transposes to 0 x N: no elements, but the column count survives.
             FloatMatrix t = FloatMatrix.wrap(new float[3][0]).transpose();
             assertEquals(0, t.rowCount());
             assertEquals(3, t.columnCount());
+        }
+
+        @Test
+        public void testTransposeAndRotations_AdaptiveOuterTileLoopOnTallAndWideMatrices() {
+            for (final int[] shape : new int[][] { { 96, 12 }, { 12, 96 } }) {
+                final int r = shape[0];
+                final int c = shape[1];
+                final Random random = new Random(101);
+                final List<AbstractMatrix<?, ?, ?, ?, ?>> samples = List.of(BooleanMatrix.random(r, c, random), ByteMatrix.random(r, c, random),
+                        CharMatrix.random(r, c, random), ShortMatrix.random(r, c, random), IntMatrix.random(r, c, random), LongMatrix.random(r, c, random),
+                        FloatMatrix.random(r, c, random), DoubleMatrix.random(r, c, random), IntMatrix.random(r, c, random).boxed());
+
+                for (final AbstractMatrix<?, ?, ?, ?, ?> m : samples) {
+                    assertEquals(m, m.transpose().transpose(), m.getClass().getSimpleName());
+                    assertEquals(m, m.rotate90().rotate270(), m.getClass().getSimpleName());
+                    assertEquals(m.rotate180(), m.rotate90().rotate90(), m.getClass().getSimpleName());
+                }
+            }
         }
     }
 
@@ -3830,20 +2836,6 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRepeatElements_Shape2By2() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix result = m.repeatElements(2, 2);
-            assertEquals(4, result.rowCount());
-            assertEquals(4, result.columnCount());
-            assertEquals(1.0f, result.get(0, 0));
-            assertEquals(1.0f, result.get(0, 1));
-            assertEquals(1.0f, result.get(1, 0));
-            assertEquals(1.0f, result.get(1, 1));
-            assertEquals(4.0f, result.get(2, 2));
-            assertEquals(4.0f, result.get(3, 3));
-        }
-
-        @Test
         public void testRepeatElements_Shape2By2_RepeatedBlockAndAdjacentValue() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             FloatMatrix result = m.repeatElements(2, 2);
@@ -3854,15 +2846,8 @@ class FloatMatrixTest extends MatrixTestSupport {
             assertEquals(1.0f, result.get(1, 0), 0.0f);
             assertEquals(1.0f, result.get(1, 1), 0.0f);
             assertEquals(2.0f, result.get(0, 2), 0.0f);
-        }
-
-        @Test
-        public void testRepeatElements_RepeatsCellsTwiceVerticallyAndThreeTimesHorizontally() {
-            FloatMatrix matrix = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
-            FloatMatrix repeated = matrix.repeatElements(2, 3);
-            assertEquals(2, repeated.rowCount());
-            assertEquals(6, repeated.columnCount());
-            assertArrayEquals(new float[] { 1.0f, 1.0f, 1.0f, 2.0f, 2.0f, 2.0f }, repeated.rowView(0));
+            assertEquals(4.0f, result.get(2, 2), 0.0f);
+            assertEquals(4.0f, result.get(3, 3), 0.0f);
         }
 
         @Test
@@ -3884,17 +2869,11 @@ class FloatMatrixTest extends MatrixTestSupport {
             assertEquals(1.0f, matrix.get(0, 0));
         }
 
-        @Test
-        public void testRepeatElements_InvalidArguments() {
+        @ParameterizedTest
+        @CsvSource({ "0, 1", "1, 0" })
+        public void testRepeatElements_InvalidArguments(final int rowRepeats, final int columnRepeats) {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
-            assertThrows(IllegalArgumentException.class, () -> m.repeatElements(0, 1));
-            assertThrows(IllegalArgumentException.class, () -> m.repeatElements(1, 0));
-        }
-
-        @Test
-        public void testRepeatElements_InvalidRepeats() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
-            assertThrows(IllegalArgumentException.class, () -> m.repeatElements(0, 1));
+            assertThrows(IllegalArgumentException.class, () -> m.repeatElements(rowRepeats, columnRepeats));
         }
 
         @ParameterizedTest
@@ -3902,6 +2881,19 @@ class FloatMatrixTest extends MatrixTestSupport {
         public void testRepeatElements_RejectsOverflowBeforeAllocation(final int rows, final int columns) {
             final var matrix = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             assertThrows(IllegalArgumentException.class, () -> matrix.repeatElements(rows, columns));
+        }
+
+        @Test
+        public void testRepeatElements_PreservesNegativeZeroAcrossShortAndLongRepeats() {
+            final FloatMatrix signedZeros = FloatMatrix.wrap(new float[][] { { -0.0f, 0.0f, 1.5f } });
+            for (final int rep : new int[] { 3, 16 }) {
+                final FloatMatrix repeated = signedZeros.repeatElements(2, rep);
+                for (int j = 0; j < rep; j++) {
+                    assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(repeated.get(1, j)));
+                    assertEquals(Float.floatToRawIntBits(0.0f), Float.floatToRawIntBits(repeated.get(1, rep + j)));
+                    assertEquals(1.5f, repeated.get(1, 2 * rep + j));
+                }
+            }
         }
     }
 
@@ -3916,23 +2908,14 @@ class FloatMatrixTest extends MatrixTestSupport {
             assertEquals(6, repeated.columnCount());
 
             // Check pattern
-            assertEquals(1.0f, repeated.get(0, 0), DELTA);
-            assertEquals(2.0f, repeated.get(0, 1), DELTA);
-            assertEquals(1.0f, repeated.get(0, 2), DELTA); // repeat starts
-            assertEquals(2.0f, repeated.get(0, 3), DELTA);
-            assertEquals(1.0f, repeated.get(0, 4), DELTA); // another repeat
-            assertEquals(2.0f, repeated.get(0, 5), DELTA);
+            assertArrayEquals(new float[] { 1.0f, 2.0f, 1.0f, 2.0f, 1.0f, 2.0f }, repeated.rowView(0), 0.0f);
 
-            assertEquals(3.0f, repeated.get(1, 0), DELTA);
-            assertEquals(4.0f, repeated.get(1, 1), DELTA);
+            assertEquals(3.0f, repeated.get(1, 0), 0.0f);
+            assertEquals(4.0f, repeated.get(1, 1), 0.0f);
 
             // Check vertical repeat
-            assertEquals(1.0f, repeated.get(2, 0), DELTA); // vertical repeat starts
-            assertEquals(2.0f, repeated.get(2, 1), DELTA);
-
-            // Test invalid arguments
-            assertThrows(IllegalArgumentException.class, () -> m.repeatMatrix(0, 1));
-            assertThrows(IllegalArgumentException.class, () -> m.repeatMatrix(1, 0));
+            assertEquals(1.0f, repeated.get(2, 0), 0.0f); // vertical repeat starts
+            assertEquals(2.0f, repeated.get(2, 1), 0.0f);
         }
 
         @Test
@@ -3958,15 +2941,6 @@ class FloatMatrixTest extends MatrixTestSupport {
             assertEquals(2.0f, result.get(0, 1), 0.0f);
             assertEquals(1.0f, result.get(0, 2), 0.0f);
             assertEquals(2.0f, result.get(0, 3), 0.0f);
-        }
-
-        @Test
-        public void testRepeatMatrix_TilesTwiceVerticallyAndThreeTimesHorizontally() {
-            FloatMatrix matrix = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix repeated = matrix.repeatMatrix(2, 3);
-            assertEquals(4, repeated.rowCount());
-            assertEquals(6, repeated.columnCount());
-            assertArrayEquals(new float[] { 1.0f, 2.0f, 1.0f, 2.0f, 1.0f, 2.0f }, repeated.rowView(0));
         }
 
         @Test
@@ -4013,17 +2987,11 @@ class FloatMatrixTest extends MatrixTestSupport {
             assertEquals(1.0f, matrix.get(0, 0));
         }
 
-        @Test
-        public void testRepeatMatrix_InvalidArguments() {
+        @ParameterizedTest
+        @CsvSource({ "0, 1", "1, 0" })
+        public void testRepeatMatrix_InvalidArguments(final int rowRepeats, final int columnRepeats) {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
-            assertThrows(IllegalArgumentException.class, () -> m.repeatMatrix(0, 1));
-            assertThrows(IllegalArgumentException.class, () -> m.repeatMatrix(1, 0));
-        }
-
-        @Test
-        public void testRepeatMatrix_InvalidRepeats() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
-            assertThrows(IllegalArgumentException.class, () -> m.repeatMatrix(0, 1));
+            assertThrows(IllegalArgumentException.class, () -> m.repeatMatrix(rowRepeats, columnRepeats));
         }
 
         @ParameterizedTest
@@ -4043,17 +3011,7 @@ class FloatMatrixTest extends MatrixTestSupport {
             FloatList flat = matrix.flatten();
             assertEquals(9, flat.size());
             for (int i = 0; i < 9; i++) {
-                assertEquals(i + 1, flat.get(i), DELTA);
-            }
-        }
-
-        @Test
-        public void testFlatten_Shape3By3() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
-            FloatList flat = m.flatten();
-            assertEquals(9, flat.size());
-            for (int i = 0; i < 9; i++) {
-                assertEquals(i + 1, flat.get(i), DELTA);
+                assertEquals(i + 1, flat.get(i), 0.0f);
             }
         }
 
@@ -4061,43 +3019,7 @@ class FloatMatrixTest extends MatrixTestSupport {
         public void testFlatten_Shape2By2() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             FloatList flat = m.flatten();
-            assertEquals(4, flat.size());
-            assertEquals(1.0f, flat.get(0));
-            assertEquals(2.0f, flat.get(1));
-            assertEquals(3.0f, flat.get(2));
-            assertEquals(4.0f, flat.get(3));
-        }
-
-        @Test
-        public void testFlatten_Shape2By2_EveryListElement() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatList flat = m.flatten();
-            assertEquals(4, flat.size());
-            assertEquals(1.0f, flat.get(0), 0.0f);
-            assertEquals(2.0f, flat.get(1), 0.0f);
-            assertEquals(3.0f, flat.get(2), 0.0f);
-            assertEquals(4.0f, flat.get(3), 0.0f);
-        }
-
-        @Test
-        public void testFlatten_SquareRowMajorList() {
-            FloatMatrix matrix = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatList list = matrix.flatten();
-            assertEquals(FloatList.of(1.0f, 2.0f, 3.0f, 4.0f), list);
-        }
-
-        @Test
-        public void testEmptyMatrixOperations() {
-            // Test various operations on empty matrix
-            assertTrue(emptyMatrix.flatten().isEmpty());
-            assertEquals(0, emptyMatrix.copy().rowCount);
-            assertEquals(emptyMatrix, emptyMatrix.transpose());
-            assertEquals(emptyMatrix, emptyMatrix.rotate90());
-
-            FloatMatrix extended = emptyMatrix.resize(2, 2, 5.0f);
-            assertEquals(2, extended.rowCount());
-            assertEquals(2, extended.columnCount());
-            assertEquals(5.0f, extended.get(0, 0), DELTA);
+            assertEquals(FloatList.of(1.0f, 2.0f, 3.0f, 4.0f), flat);
         }
 
         @Test
@@ -4115,21 +3037,6 @@ class FloatMatrixTest extends MatrixTestSupport {
         public void testFlatOp() {
             List<Float> sums = new ArrayList<>();
             matrix.mutateViaFlatArray(row -> {
-                float sum = 0.0f;
-                for (float val : row) {
-                    sum += val;
-                }
-                sums.add(sum);
-            });
-            assertEquals(1, sums.size());
-            assertEquals(45.0f, sums.get(0), DELTA);
-        }
-
-        @Test
-        public void testMutateViaFlatArray_Shape3By3() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
-            List<Float> sums = new ArrayList<>();
-            m.mutateViaFlatArray(row -> {
                 float sum = 0.0f;
                 for (float val : row) {
                     sum += val;
@@ -4182,9 +3089,9 @@ class FloatMatrixTest extends MatrixTestSupport {
 
             assertEquals(4, stacked.rowCount());
             assertEquals(3, stacked.columnCount());
-            assertEquals(1.0f, stacked.get(0, 0), DELTA);
-            assertEquals(7.0f, stacked.get(2, 0), DELTA);
-            assertEquals(12.0f, stacked.get(3, 2), DELTA);
+            assertEquals(1.0f, stacked.get(0, 0), 0.0f);
+            assertEquals(7.0f, stacked.get(2, 0), 0.0f);
+            assertEquals(12.0f, stacked.get(3, 2), 0.0f);
 
             // Test different column counts
             FloatMatrix m3 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
@@ -4192,34 +3099,10 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testStackVertically_Shape2By3() {
-            FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f } });
-            FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 7.0f, 8.0f, 9.0f }, { 10.0f, 11.0f, 12.0f } });
-            FloatMatrix stacked = m1.stackVertically(m2);
-
-            assertEquals(4, stacked.rowCount());
-            assertEquals(3, stacked.columnCount());
-            assertEquals(1.0f, stacked.get(0, 0), DELTA);
-            assertEquals(7.0f, stacked.get(2, 0), DELTA);
-            assertEquals(12.0f, stacked.get(3, 2), DELTA);
-        }
-
-        @Test
         public void testStackVertically_DifferentColumnCounts() {
             FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
             FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f } });
             assertThrows(IllegalArgumentException.class, () -> m1.stackVertically(m2));
-        }
-
-        @Test
-        public void testStackVertically_Shape2By2() {
-            FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 5.0f, 6.0f }, { 7.0f, 8.0f } });
-            FloatMatrix stacked = m1.stackVertically(m2);
-            assertEquals(4, stacked.rowCount());
-            assertEquals(2, stacked.columnCount());
-            assertEquals(1.0f, stacked.get(0, 0));
-            assertEquals(5.0f, stacked.get(2, 0));
         }
 
         @Test
@@ -4241,20 +3124,12 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testStackVertically_IncompatibleCols() {
-            FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
-            FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 3.0f } });
-            assertThrows(IllegalArgumentException.class, () -> m1.stackVertically(m2));
-        }
-
-        // FloatMatrix.java: FloatMatrix result = matrix1.zipWith(matrix2, matrix3, (a, b, c) -> a + b + c);
-        // result is [[6.0f]]
-        @Test
         public void testStackVertically_PreservesEveryAppendedRow() {
             FloatMatrix a = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             FloatMatrix b = FloatMatrix.wrap(new float[][] { { 5.0f, 6.0f }, { 7.0f, 8.0f } });
             FloatMatrix stacked = a.stackVertically(b);
             assertEquals(4, stacked.rowCount());
+            assertEquals(2, stacked.columnCount());
             assertEquals(1.0f, stacked.get(0, 0));
             assertEquals(5.0f, stacked.get(2, 0));
             assertEquals(8.0f, stacked.get(3, 1));
@@ -4299,44 +3174,12 @@ class FloatMatrixTest extends MatrixTestSupport {
 
             assertEquals(2, stacked.rowCount());
             assertEquals(4, stacked.columnCount());
-            assertEquals(1.0f, stacked.get(0, 0), DELTA);
-            assertEquals(5.0f, stacked.get(0, 2), DELTA);
-            assertEquals(8.0f, stacked.get(1, 3), DELTA);
+            assertArrayEquals(new float[] { 1.0f, 2.0f, 5.0f, 6.0f }, stacked.rowView(0), 0.0f);
+            assertArrayEquals(new float[] { 3.0f, 4.0f, 7.0f, 8.0f }, stacked.rowView(1), 0.0f);
 
             // Test different row counts
             FloatMatrix m3 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
             assertThrows(IllegalArgumentException.class, () -> m1.stackHorizontally(m3));
-        }
-
-        @Test
-        public void testStackHorizontally_Shape2By2() {
-            FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 5.0f, 6.0f }, { 7.0f, 8.0f } });
-            FloatMatrix stacked = m1.stackHorizontally(m2);
-
-            assertEquals(2, stacked.rowCount());
-            assertEquals(4, stacked.columnCount());
-            assertEquals(1.0f, stacked.get(0, 0), DELTA);
-            assertEquals(5.0f, stacked.get(0, 2), DELTA);
-            assertEquals(8.0f, stacked.get(1, 3), DELTA);
-        }
-
-        @Test
-        public void testStackHorizontally_DifferentRowCounts() {
-            FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 5.0f, 6.0f } });
-            assertThrows(IllegalArgumentException.class, () -> m1.stackHorizontally(m2));
-        }
-
-        @Test
-        public void testStackHorizontally_Shape2By2_DimensionsAndOuterValues() {
-            FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 5.0f, 6.0f }, { 7.0f, 8.0f } });
-            FloatMatrix stacked = m1.stackHorizontally(m2);
-            assertEquals(2, stacked.rowCount());
-            assertEquals(4, stacked.columnCount());
-            assertEquals(1.0f, stacked.get(0, 0));
-            assertEquals(5.0f, stacked.get(0, 2));
         }
 
         @Test
@@ -4365,17 +3208,6 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testStackHorizontally_PreservesEveryAppendedColumn() {
-            FloatMatrix a = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix b = FloatMatrix.wrap(new float[][] { { 5.0f, 6.0f }, { 7.0f, 8.0f } });
-            FloatMatrix stacked = a.stackHorizontally(b);
-            assertEquals(2, stacked.rowCount());
-            assertEquals(4, stacked.columnCount());
-            assertArrayEquals(new float[] { 1.0f, 2.0f, 5.0f, 6.0f }, stacked.rowView(0));
-            assertArrayEquals(new float[] { 3.0f, 4.0f, 7.0f, 8.0f }, stacked.rowView(1));
-        }
-
-        @Test
         public void testStackHorizontally_RejectsLogicalWidthOverflowWithoutAllocation() {
             final var huge = FloatMatrix.wrap(new float[0][0]).resize(0, Integer.MAX_VALUE);
             final var extra = FloatMatrix.wrap(new float[0][0]).resize(0, 1);
@@ -4384,21 +3216,33 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
     }
 
-    @ParameterizedTest
-    @EnumSource(ParallelMode.class)
-    void widenedSumsAndDifferencesRoundAtDoublePrecision(final ParallelMode mode) {
-        Matrices.setParallelMode(mode);
-        final FloatMatrix left = FloatMatrix.wrap(new float[] { 1, 1, 1 }, new float[] { Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, Float.NaN });
-        final FloatMatrix right = FloatMatrix.wrap(new float[] { 0x1p-52f, 0x1p-53f, 0x1p-54f },
-                new float[] { Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, 1 });
+    private static final int[][] INNER_BLOCK_MULTIPLY_SHAPES = { { 1, 13, 300 }, { 2, 3, 2 }, { 3, 11, 9 }, { 5, 4, 31 }, { 5, 4, 32 }, { 6, 7, 33 },
+            { 7, 3, 40 }, { 70, 9, 129 }, { 6, 1030, 130 }, { 7, 1400, 100 }, { 5, 6, 8192 }, { 2, 21, 9000 } };
 
-        // The double spacing is 2^-52 just above 1 and 2^-53 just below it. Halfway cases round to 1 on both sides.
-        final DoubleMatrix sum = left.addWidened(right);
-        final DoubleMatrix difference = left.subtractWidened(right);
-        assertArrayEquals(new double[] { Math.nextUp(1.0), 1.0, 1.0 }, sum.rowView(0));
-        assertArrayEquals(new double[] { 1.0 - 0x1p-52, Math.nextDown(1.0), 1.0 }, difference.rowView(0));
-        assertArrayEquals(new double[] { Double.NaN, Double.NEGATIVE_INFINITY, Double.NaN }, sum.rowView(1));
-        assertArrayEquals(new double[] { Double.POSITIVE_INFINITY, Double.NaN, Double.NaN }, difference.rowView(1));
+    private static float[][] randomMultiplyRows(final int rowCount, final int columnCount, final Random random, final boolean withSpecialValues) {
+        final float[][] rows = new float[rowCount][columnCount];
+
+        for (final float[] row : rows) {
+            for (int j = 0; j < columnCount; j++) {
+                // Widely spread magnitudes make the rounded sum depend on the order of the terms.
+                row[j] = (float) ((random.nextDouble() - 0.5) * Math.pow(10, random.nextInt(8) - 4));
+
+                if (withSpecialValues) {
+                    switch (random.nextInt(2000)) {
+                        case 0 -> row[j] = Float.NaN;
+                        case 1 -> row[j] = Float.POSITIVE_INFINITY;
+                        case 2 -> row[j] = Float.NEGATIVE_INFINITY;
+                        case 3, 4, 5, 6, 7, 8, 9, 10 -> row[j] = -0.0f;
+                        case 11, 12, 13, 14, 15, 16, 17, 18 -> row[j] = 0.0f;
+                        default -> {
+                            // Keep the random value.
+                        }
+                    }
+                }
+            }
+        }
+
+        return rows;
     }
 
     @Nested
@@ -4410,36 +3254,16 @@ class FloatMatrixTest extends MatrixTestSupport {
             FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 5.0f, 6.0f }, { 7.0f, 8.0f } });
             FloatMatrix sum = m1.add(m2);
 
-            assertEquals(6.0f, sum.get(0, 0), DELTA);
-            assertEquals(8.0f, sum.get(0, 1), DELTA);
-            assertEquals(10.0f, sum.get(1, 0), DELTA);
-            assertEquals(12.0f, sum.get(1, 1), DELTA);
+            assertEquals(6.0f, sum.get(0, 0), 0.0f);
+            assertEquals(8.0f, sum.get(0, 1), 0.0f);
+            assertEquals(10.0f, sum.get(1, 0), 0.0f);
+            assertEquals(12.0f, sum.get(1, 1), 0.0f);
 
             // Test different dimensions
             FloatMatrix m3 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f } });
             assertThrows(IllegalArgumentException.class, () -> m1.add(m3));
         }
 
-        @Test
-        public void testAdd_Shape2By2() {
-            FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 5.0f, 6.0f }, { 7.0f, 8.0f } });
-            FloatMatrix sum = m1.add(m2);
-
-            assertEquals(6.0f, sum.get(0, 0), DELTA);
-            assertEquals(8.0f, sum.get(0, 1), DELTA);
-            assertEquals(10.0f, sum.get(1, 0), DELTA);
-            assertEquals(12.0f, sum.get(1, 1), DELTA);
-        }
-
-        @Test
-        public void testAdd_DifferentDimensions() {
-            FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f } });
-            assertThrows(IllegalArgumentException.class, () -> m1.add(m2));
-        }
-
-        // Test that NaN propagates in arithmetic
         @Test
         public void testArithmeticEdgeCases() {
             // Test with zero matrix
@@ -4482,32 +3306,10 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testAdd_Shape2By2_EveryCellSum() {
-            FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 5.0f, 6.0f }, { 7.0f, 8.0f } });
-            FloatMatrix result = m1.add(m2);
-            assertEquals(6.0f, result.get(0, 0));
-            assertEquals(8.0f, result.get(0, 1));
-            assertEquals(10.0f, result.get(1, 0));
-            assertEquals(12.0f, result.get(1, 1));
-        }
-
-        @Test
         public void testAdd_IncompatibleSize() {
             FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 5.0f } });
             assertThrows(IllegalArgumentException.class, () -> m1.add(m2));
-        }
-
-        @Test
-        public void testAdd_AllFourCellValues() {
-            FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 5.0f, 6.0f }, { 7.0f, 8.0f } });
-            FloatMatrix result = m1.add(m2);
-            assertEquals(6.0f, result.get(0, 0), 0.0f);
-            assertEquals(8.0f, result.get(0, 1), 0.0f);
-            assertEquals(10.0f, result.get(1, 0), 0.0f);
-            assertEquals(12.0f, result.get(1, 1), 0.0f);
         }
 
         @Test
@@ -4563,6 +3365,47 @@ class FloatMatrixTest extends MatrixTestSupport {
     }
 
     @Nested
+    class AddWidenedTests {
+
+        @ParameterizedTest
+        @EnumSource(ParallelMode.class)
+        public void testAddWidened_RoundsAtDoublePrecisionAndPropagatesSpecialValues(final ParallelMode mode) {
+            Matrices.setParallelMode(mode);
+            final FloatMatrix left = FloatMatrix.wrap(new float[] { 1, 1, 1 }, new float[] { Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, Float.NaN });
+            final FloatMatrix right = FloatMatrix.wrap(new float[] { 0x1p-52f, 0x1p-53f, 0x1p-54f },
+                    new float[] { Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, 1 });
+
+            // The double spacing is 2^-52 just above 1; halfway cases round to 1.
+            final DoubleMatrix sum = left.addWidened(right);
+            assertArrayEquals(new double[] { Math.nextUp(1.0), 1.0, 1.0 }, sum.rowView(0));
+            assertArrayEquals(new double[] { Double.NaN, Double.NEGATIVE_INFINITY, Double.NaN }, sum.rowView(1));
+        }
+
+        @Test
+        public void testAddWidened_PrecisionSpecialValuesDegenerateShapesAndValidation() {
+            final FloatMatrix a = FloatMatrix.wrap(new float[][] { { 16_777_216.0f, Float.POSITIVE_INFINITY }, { -0.0f, Float.NaN } });
+            final FloatMatrix b = FloatMatrix.wrap(new float[][] { { 1.0f, Float.NEGATIVE_INFINITY }, { -0.0f, 2.0f } });
+
+            assertSame(DoubleMatrix.empty(), FloatMatrix.empty().addWidened(FloatMatrix.empty()));
+            final FloatMatrix f0x3 = FloatMatrix.empty().resize(0, 3);
+            assertEquals(0, f0x3.addWidened(f0x3).rowCount());
+            assertEquals(3, f0x3.addWidened(f0x3).columnCount());
+
+            for (final ParallelMode mode : new ParallelMode[] { ParallelMode.FORCE_OFF, ParallelMode.FORCE_ON }) {
+                Matrices.runWithParallelMode(mode, () -> {
+                    final DoubleMatrix sum = a.addWidened(b);
+                    final DoubleMatrix refSum = a.toDoubleMatrix().add(b.toDoubleMatrix());
+                    assertEquals(16_777_217.0d, sum.get(0, 0));
+                    assertDoubleMatricesEqualByLongBits(refSum, sum);
+                });
+            }
+
+            assertThrows(IllegalArgumentException.class, () -> a.addWidened(null));
+            assertThrows(IllegalArgumentException.class, () -> a.addWidened(FloatMatrix.wrap(new float[][] { { 1f } })));
+        }
+    }
+
+    @Nested
     class SubtractTests {
 
         @Test
@@ -4571,59 +3414,14 @@ class FloatMatrixTest extends MatrixTestSupport {
             FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             FloatMatrix diff = m1.subtract(m2);
 
-            assertEquals(4.0f, diff.get(0, 0), DELTA);
-            assertEquals(4.0f, diff.get(0, 1), DELTA);
-            assertEquals(4.0f, diff.get(1, 0), DELTA);
-            assertEquals(4.0f, diff.get(1, 1), DELTA);
+            assertEquals(4.0f, diff.get(0, 0), 0.0f);
+            assertEquals(4.0f, diff.get(0, 1), 0.0f);
+            assertEquals(4.0f, diff.get(1, 0), 0.0f);
+            assertEquals(4.0f, diff.get(1, 1), 0.0f);
 
             // Test different dimensions
             FloatMatrix m3 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f } });
             assertThrows(IllegalArgumentException.class, () -> m1.subtract(m3));
-        }
-
-        // Regression: matrixMultiply must build its result via FloatMatrix.wrap(result) (not the raw
-        // constructor) so an empty product yields the shared EMPTY singleton, and must call
-        // checkNonNegativeShape before allocation for consistency with the other
-        // result-allocating methods (resize/reshape/transpose/rotate).
-        @Test
-        public void testSubtract_Shape2By2() {
-            FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 5.0f, 6.0f }, { 7.0f, 8.0f } });
-            FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix diff = m1.subtract(m2);
-
-            assertEquals(4.0f, diff.get(0, 0), DELTA);
-            assertEquals(4.0f, diff.get(0, 1), DELTA);
-            assertEquals(4.0f, diff.get(1, 0), DELTA);
-            assertEquals(4.0f, diff.get(1, 1), DELTA);
-        }
-
-        @Test
-        public void testSubtract_DifferentDimensions() {
-            FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 5.0f, 6.0f }, { 7.0f, 8.0f } });
-            FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f } });
-            assertThrows(IllegalArgumentException.class, () -> m1.subtract(m2));
-        }
-
-        @Test
-        public void testSubtract_Shape2By2_EveryCellDifference() {
-            FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 5.0f, 6.0f }, { 7.0f, 8.0f } });
-            FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix result = m1.subtract(m2);
-            assertEquals(4.0f, result.get(0, 0));
-            assertEquals(4.0f, result.get(0, 1));
-            assertEquals(4.0f, result.get(1, 0));
-            assertEquals(4.0f, result.get(1, 1));
-        }
-
-        @Test
-        public void testSubtract_AllFourCellValues() {
-            FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 5.0f, 6.0f }, { 7.0f, 8.0f } });
-            FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix result = m1.subtract(m2);
-            assertEquals(4.0f, result.get(0, 0), 0.0f);
-            assertEquals(4.0f, result.get(0, 1), 0.0f);
-            assertEquals(4.0f, result.get(1, 0), 0.0f);
-            assertEquals(4.0f, result.get(1, 1), 0.0f);
         }
 
         @Test
@@ -4633,7 +3431,6 @@ class FloatMatrixTest extends MatrixTestSupport {
             assertThrows(IllegalArgumentException.class, () -> m1.subtract(m2));
         }
 
-        // FloatMatrix.java: FloatMatrix matrix = FloatMatrix.from(new int[][] {{1, 2}, {3, 4}});
         @ParameterizedTest
         @EnumSource(value = ParallelMode.class, names = { "FORCE_OFF", "FORCE_ON" })
         public void testSubtract_ExplicitModesPreserveBothOperands(final ParallelMode mode) {
@@ -4652,7 +3449,106 @@ class FloatMatrixTest extends MatrixTestSupport {
     }
 
     @Nested
+    class SubtractWidenedTests {
+
+        @ParameterizedTest
+        @EnumSource(ParallelMode.class)
+        public void testSubtractWidened_RoundsAtDoublePrecisionAndPropagatesSpecialValues(final ParallelMode mode) {
+            Matrices.setParallelMode(mode);
+            final FloatMatrix left = FloatMatrix.wrap(new float[] { 1, 1, 1 }, new float[] { Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, Float.NaN });
+            final FloatMatrix right = FloatMatrix.wrap(new float[] { 0x1p-52f, 0x1p-53f, 0x1p-54f },
+                    new float[] { Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, 1 });
+
+            // The double spacing is 2^-53 just below 1; halfway cases round to 1.
+            final DoubleMatrix difference = left.subtractWidened(right);
+            assertArrayEquals(new double[] { 1.0 - 0x1p-52, Math.nextDown(1.0), 1.0 }, difference.rowView(0));
+            assertArrayEquals(new double[] { Double.POSITIVE_INFINITY, Double.NaN, Double.NaN }, difference.rowView(1));
+        }
+
+        @Test
+        public void testSubtractWidened_PrecisionSpecialValuesDegenerateShapesAndValidation() {
+            final FloatMatrix a = FloatMatrix.wrap(new float[][] { { 16_777_216.0f, Float.POSITIVE_INFINITY }, { -0.0f, Float.NaN } });
+            final FloatMatrix b = FloatMatrix.wrap(new float[][] { { 1.0f, Float.NEGATIVE_INFINITY }, { -0.0f, 2.0f } });
+
+            assertSame(DoubleMatrix.empty(), FloatMatrix.empty().subtractWidened(FloatMatrix.empty()));
+            final FloatMatrix f3x0 = FloatMatrix.empty().resize(3, 0);
+            assertEquals(3, f3x0.subtractWidened(f3x0).rowCount());
+            assertEquals(0, f3x0.subtractWidened(f3x0).columnCount());
+
+            for (final ParallelMode mode : new ParallelMode[] { ParallelMode.FORCE_OFF, ParallelMode.FORCE_ON }) {
+                Matrices.runWithParallelMode(mode, () -> {
+                    final DoubleMatrix diff = a.subtractWidened(b);
+                    final DoubleMatrix refDiff = a.toDoubleMatrix().subtract(b.toDoubleMatrix());
+                    assertEquals(16_777_215.0d, diff.get(0, 0));
+                    assertDoubleMatricesEqualByLongBits(refDiff, diff);
+                });
+            }
+
+            assertThrows(IllegalArgumentException.class, () -> a.subtractWidened(null));
+        }
+    }
+
+    @Nested
     class MatrixMultiplyTests {
+
+        private static float specialFloat(final Random random) {
+            switch (random.nextInt(14)) {
+                case 0:
+                    return 0.0f;
+                case 1:
+                    return -0.0f;
+                case 2:
+                    return Float.NaN;
+                case 3:
+                    return Float.POSITIVE_INFINITY;
+                case 4:
+                    return Float.NEGATIVE_INFINITY;
+                case 5:
+                    return Float.MIN_VALUE;
+                case 6:
+                    return Float.MAX_VALUE;
+                default:
+                    return (float) ((random.nextDouble() - 0.5) * Math.pow(10, random.nextInt(16) - 8));
+            }
+        }
+
+        private static FloatMatrix randomSpecialMatrix(final int rows, final int columns, final Random random) {
+            final float[][] values = new float[rows][columns];
+
+            for (final float[] row : values) {
+                for (int j = 0; j < columns; j++) {
+                    row[j] = specialFloat(random);
+                }
+            }
+
+            return FloatMatrix.wrap(values);
+        }
+
+        private static FloatMatrix runUnderMode(final ParallelMode mode, final Supplier<FloatMatrix> supplier) {
+            final FloatMatrix[] result = new FloatMatrix[1];
+            Matrices.runWithParallelMode(mode, () -> result[0] = supplier.get());
+            return result[0];
+        }
+
+        private static void assertMatchesAscendingDotProduct(final float[][] left, final float[][] right, final ParallelMode mode) {
+            Matrices.setParallelMode(mode);
+            final FloatMatrix product = FloatMatrix.wrap(left).matrixMultiply(FloatMatrix.wrap(right));
+            final int columns = right[0].length;
+
+            for (int i = 0; i < left.length; i++) {
+                for (int j = 0; j < columns; j++) {
+                    float sum = 0.0f;
+
+                    for (int k = 0; k < right.length; k++) {
+                        sum += left[i][k] * right[k][j];
+                    }
+
+                    if (Float.floatToIntBits(sum) != Float.floatToIntBits(product.get(i, j))) {
+                        assertEquals(sum, product.get(i, j), left.length + "x" + right.length + "x" + columns + " cell " + i + ", " + j);
+                    }
+                }
+            }
+        }
 
         @Test
         public void testMultiply() {
@@ -4660,21 +3556,14 @@ class FloatMatrixTest extends MatrixTestSupport {
             FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 5.0f, 6.0f }, { 7.0f, 8.0f } });
             FloatMatrix product = m1.matrixMultiply(m2);
 
-            assertEquals(19.0f, product.get(0, 0), DELTA); // 1*5 + 2*7
-            assertEquals(22.0f, product.get(0, 1), DELTA); // 1*6 + 2*8
-            assertEquals(43.0f, product.get(1, 0), DELTA); // 3*5 + 4*7
-            assertEquals(50.0f, product.get(1, 1), DELTA); // 3*6 + 4*8
+            assertEquals(19.0f, product.get(0, 0), 0.0f); // 1*5 + 2*7
+            assertEquals(22.0f, product.get(0, 1), 0.0f); // 1*6 + 2*8
+            assertEquals(43.0f, product.get(1, 0), 0.0f); // 3*5 + 4*7
+            assertEquals(50.0f, product.get(1, 1), 0.0f); // 3*6 + 4*8
 
             // Test incompatible dimensions
             FloatMatrix m3 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f } });
             assertThrows(IllegalArgumentException.class, () -> m1.matrixMultiply(m3));
-        }
-
-        @Test
-        public void testMultiply_IncompatibleDimensions() {
-            FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f } });
-            assertThrows(IllegalArgumentException.class, () -> m1.matrixMultiply(m2));
         }
 
         @Test
@@ -4693,10 +3582,10 @@ class FloatMatrixTest extends MatrixTestSupport {
             FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 2.0f, 0.0f }, { 1.0f, 2.0f } });
             FloatMatrix result = m1.matrixMultiply(m2);
-            assertEquals(4.0f, result.get(0, 0));
-            assertEquals(4.0f, result.get(0, 1));
-            assertEquals(10.0f, result.get(1, 0));
-            assertEquals(8.0f, result.get(1, 1));
+            assertEquals(4.0f, result.get(0, 0), 0.0f);
+            assertEquals(4.0f, result.get(0, 1), 0.0f);
+            assertEquals(10.0f, result.get(1, 0), 0.0f);
+            assertEquals(8.0f, result.get(1, 1), 0.0f);
         }
 
         @Test
@@ -4707,34 +3596,10 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testMatrixMultiply() {
-            FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 2.0f, 0.0f }, { 1.0f, 2.0f } });
-            FloatMatrix result = m1.matrixMultiply(m2);
-            assertEquals(4.0f, result.get(0, 0), 0.0f);
-            assertEquals(4.0f, result.get(0, 1), 0.0f);
-            assertEquals(10.0f, result.get(1, 0), 0.0f);
-            assertEquals(8.0f, result.get(1, 1), 0.0f);
-        }
-
-        @Test
         public void testMatrixMultiply_IncompatibleDimensions() {
             FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
             FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 3.0f } });
             assertThrows(IllegalArgumentException.class, () -> m1.matrixMultiply(m2));
-        }
-
-        // FloatMatrix.java: FloatMatrix result = matrix1.zipWith(matrix2, (a, b) -> a * b);
-        // result is [[3.0f, 8.0f]]
-        @Test
-        public void testMatrixMultiply_SquareProductChecksEveryCell() {
-            FloatMatrix a = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix b = FloatMatrix.wrap(new float[][] { { 5.0f, 6.0f }, { 7.0f, 8.0f } });
-            FloatMatrix product = a.matrixMultiply(b);
-            assertEquals(19.0f, product.get(0, 0));
-            assertEquals(22.0f, product.get(0, 1));
-            assertEquals(43.0f, product.get(1, 0));
-            assertEquals(50.0f, product.get(1, 1));
         }
 
         @ParameterizedTest
@@ -4763,6 +3628,172 @@ class FloatMatrixTest extends MatrixTestSupport {
             FloatMatrix product = FloatMatrix.empty().matrixMultiply(FloatMatrix.empty());
             assertSame(FloatMatrix.empty(), product);
             assertTrue(product.isEmpty());
+        }
+
+        /**
+         * Pins the documented {@code matrixMultiply} contract: every cell equals a plain {@code +0.0f}-seeded, ascending-k
+         * float dot product without skipped zero terms (so {@code 0.0f * NaN} and {@code 0.0f * Infinity} still yield NaN),
+         * in both modes, across the single-column, 4-row-unrolled, plain-row and wider-than-4096-column kernel paths.
+         */
+        @Test
+        public void testMatrixMultiply_MatchesPlainAscendingDotProductWithSpecialValues() {
+            final Random random = new Random(31);
+            final int[][] shapes = { { 1, 40, 1 }, { 7, 30, 1 }, { 9, 17, 5 }, { 6, 3, 4100 }, { 3, 2, 5000 }, { 33, 12, 70 } };
+
+            for (final int[] shape : shapes) {
+                final FloatMatrix left = randomSpecialMatrix(shape[0], shape[1], random);
+                final FloatMatrix right = randomSpecialMatrix(shape[1], shape[2], random);
+                final FloatMatrix sequential = runUnderMode(ParallelMode.FORCE_OFF, () -> left.matrixMultiply(right));
+                final FloatMatrix parallel = runUnderMode(ParallelMode.FORCE_ON, () -> left.matrixMultiply(right));
+
+                for (int i = 0; i < shape[0]; i++) {
+                    for (int j = 0; j < shape[2]; j++) {
+                        float sum = 0.0f;
+
+                        for (int k = 0; k < shape[1]; k++) {
+                            sum += left.get(i, k) * right.get(k, j);
+                        }
+
+                        final String cell = shape[0] + "x" + shape[1] + "x" + shape[2] + " cell " + i + ", " + j;
+                        assertEquals(Float.floatToIntBits(sum), Float.floatToIntBits(sequential.get(i, j)), "sequential " + cell);
+                        assertEquals(Float.floatToIntBits(sum), Float.floatToIntBits(parallel.get(i, j)), "parallel " + cell);
+                    }
+                }
+            }
+
+            final FloatMatrix zeroTimesNaN = FloatMatrix.wrap(new float[][] { { 0.0f, 1.0f } })
+                    .matrixMultiply(FloatMatrix.wrap(new float[][] { { Float.NaN, Float.POSITIVE_INFINITY }, { 2.0f, 3.0f } }));
+            assertTrue(Float.isNaN(zeroTimesNaN.get(0, 0)));
+            assertTrue(Float.isNaN(zeroTimesNaN.get(0, 1)));
+        }
+
+        @ParameterizedTest
+        @EnumSource(ParallelMode.class)
+        public void testMatrixMultiply_MatchesAscendingDotProductAcrossInnerBlocks(final ParallelMode mode) {
+            final Random random = new Random(32);
+
+            for (final int[] shape : INNER_BLOCK_MULTIPLY_SHAPES) {
+                assertMatchesAscendingDotProduct(randomMultiplyRows(shape[0], shape[1], random, false), randomMultiplyRows(shape[1], shape[2], random, false),
+                        mode);
+                // Sprinkle in signed zeros, infinities and NaN.
+                assertMatchesAscendingDotProduct(randomMultiplyRows(shape[0], shape[1], random, true), randomMultiplyRows(shape[1], shape[2], random, true),
+                        mode);
+            }
+        }
+
+        @ParameterizedTest
+        @EnumSource(ParallelMode.class)
+        public void testMatrixMultiply_ZeroLeftRowsStillPropagateNaNAndInfinity(final ParallelMode mode) {
+            final float[][] right = new float[8][40];
+            right[1][5] = Float.NaN;
+            right[6][7] = Float.POSITIVE_INFINITY;
+
+            assertMatchesAscendingDotProduct(new float[2][8], right, mode);
+            assertEquals(Float.NaN, FloatMatrix.wrap(new float[2][8]).matrixMultiply(FloatMatrix.wrap(right)).get(1, 7));
+        }
+    }
+
+    @Nested
+    class MatrixMultiplyWidenedTests {
+
+        private static void assertMatchesAscendingWidenedDotProduct(final float[][] left, final float[][] right, final ParallelMode mode) {
+            Matrices.setParallelMode(mode);
+            final DoubleMatrix widened = FloatMatrix.wrap(left).matrixMultiplyWidened(FloatMatrix.wrap(right));
+            final int columns = right[0].length;
+
+            for (int i = 0; i < left.length; i++) {
+                for (int j = 0; j < columns; j++) {
+                    double widenedSum = 0.0;
+
+                    for (int k = 0; k < right.length; k++) {
+                        widenedSum += (double) left[i][k] * right[k][j];
+                    }
+
+                    if (Double.doubleToLongBits(widenedSum) != Double.doubleToLongBits(widened.get(i, j))) {
+                        assertEquals(widenedSum, widened.get(i, j), "widened " + left.length + "x" + right.length + "x" + columns + " cell " + i + ", " + j);
+                    }
+                }
+            }
+        }
+
+        @ParameterizedTest
+        @EnumSource(ParallelMode.class)
+        public void testMatrixMultiplyWidened_MatchesAscendingDotProductAcrossInnerBlocks(final ParallelMode mode) {
+            final Random random = new Random(32);
+
+            for (final int[] shape : INNER_BLOCK_MULTIPLY_SHAPES) {
+                assertMatchesAscendingWidenedDotProduct(randomMultiplyRows(shape[0], shape[1], random, false),
+                        randomMultiplyRows(shape[1], shape[2], random, false), mode);
+                // Sprinkle in signed zeros, infinities and NaN.
+                assertMatchesAscendingWidenedDotProduct(randomMultiplyRows(shape[0], shape[1], random, true),
+                        randomMultiplyRows(shape[1], shape[2], random, true), mode);
+            }
+        }
+
+        @ParameterizedTest
+        @EnumSource(ParallelMode.class)
+        public void testMatrixMultiplyWidened_ZeroLeftRowsStillPropagateNaNAndInfinity(final ParallelMode mode) {
+            final float[][] right = new float[8][40];
+            right[1][5] = Float.NaN;
+            right[6][7] = Float.POSITIVE_INFINITY;
+
+            assertMatchesAscendingWidenedDotProduct(new float[2][8], right, mode);
+            assertEquals(Double.NaN, FloatMatrix.wrap(new float[2][8]).matrixMultiplyWidened(FloatMatrix.wrap(right)).get(1, 7));
+        }
+
+        @Test
+        public void testMatrixMultiplyWidened_BitwiseParityWithDoubleAndPackedVectorParityAndValidation() {
+            final Random rng = new Random(77);
+            for (final int[] dims : new int[][] { { 1, 5000, 1 }, { 7, 5000, 1 }, { 9, 64, 13 }, { 3, 0, 4 }, { 0, 5, 3 }, { 0, 0, 0 } }) {
+                final int m = dims[0];
+                final int k = dims[1];
+                final int n = dims[2];
+                final float[][] lhs = new float[m][k];
+                final float[][] rhs = new float[k][n];
+                for (int i = 0; i < m; i++) {
+                    for (int t = 0; t < k; t++) {
+                        lhs[i][t] = (rng.nextFloat() - 0.5f) * 100f;
+                    }
+                }
+                for (int t = 0; t < k; t++) {
+                    for (int j = 0; j < n; j++) {
+                        rhs[t][j] = (rng.nextFloat() - 0.5f) * 100f;
+                    }
+                }
+                if (m > 0 && k > 2 && n > 0) {
+                    lhs[0][0] = 0.0f;
+                    rhs[0][0] = Float.POSITIVE_INFINITY; // 0 * Inf = NaN must not be skipped
+                    if (m > 1) {
+                        lhs[1][1] = -0.0f;
+                        rhs[1][0] = 0.0f;
+                    }
+                }
+
+                final FloatMatrix fmL = m == 0 ? FloatMatrix.empty().resize(0, k) : FloatMatrix.wrap(lhs);
+                final FloatMatrix fmR = k == 0 ? FloatMatrix.empty().resize(0, n) : FloatMatrix.wrap(rhs);
+                final DoubleMatrix refWide = fmL.toDoubleMatrix().matrixMultiply(fmR.toDoubleMatrix());
+
+                for (final ParallelMode mode : new ParallelMode[] { ParallelMode.FORCE_OFF, ParallelMode.FORCE_ON }) {
+                    assertDoubleMatricesEqualByLongBits(refWide, under(mode, () -> fmL.matrixMultiplyWidened(fmR)));
+
+                    // Float matrixMultiply chunk-packed 4-row-unrolled matrix-vector IEEE-754 bit-exact parity.
+                    final FloatMatrix prod = under(mode, () -> fmL.matrixMultiply(fmR));
+                    if (n == 1 && m > 0 && k > 0) {
+                        for (int i = 0; i < m; i++) {
+                            float expected = 0.0f;
+                            for (int t = 0; t < k; t++) {
+                                expected += lhs[i][t] * rhs[t][0];
+                            }
+                            assertEquals(Float.floatToRawIntBits(expected), Float.floatToRawIntBits(prod.get(i, 0)),
+                                    "Bitwise mismatch at row " + i + " for shape " + Arrays.toString(dims));
+                        }
+                    }
+                }
+            }
+
+            final FloatMatrix a = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
+            assertThrows(IllegalArgumentException.class, () -> a.matrixMultiplyWidened(null));
+            assertThrows(IllegalArgumentException.class, () -> a.matrixMultiplyWidened(FloatMatrix.wrap(new float[][] { { 1f } })));
         }
     }
 
@@ -4809,28 +3840,19 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testBoxed_Shape2By2() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            Matrix<Float> boxed = m.boxed();
-            assertEquals(Float.valueOf(1.0f), boxed.get(0, 0));
-            assertEquals(Float.valueOf(4.0f), boxed.get(1, 1));
-        }
-
-        @Test
         public void testBoxed_Shape2By2_DimensionsAndCornerValues() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             Matrix<Float> boxed = m.boxed();
             assertEquals(2, boxed.rowCount());
             assertEquals(2, boxed.columnCount());
-            assertEquals(1.0f, boxed.get(0, 0), 0.0f);
-            assertEquals(4.0f, boxed.get(1, 1), 0.0f);
+            assertEquals(Float.valueOf(1.0f), boxed.get(0, 0));
+            assertEquals(Float.valueOf(4.0f), boxed.get(1, 1));
         }
     }
 
     @Nested
     class ToDoubleMatrixTests {
 
-        // Test different shapes
         @Test
         public void testToDoubleMatrix() {
             DoubleMatrix doubleMatrix = matrix.toDoubleMatrix();
@@ -4841,33 +3863,13 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testToDoubleMatrix_Shape2By2() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            DoubleMatrix doubleMatrix = m.toDoubleMatrix();
-            assertEquals(2, doubleMatrix.rowCount());
-            assertEquals(2, doubleMatrix.columnCount());
-            assertEquals(1.0, doubleMatrix.get(0, 0), 0.0001);
-            assertEquals(4.0, doubleMatrix.get(1, 1), 0.0001);
-        }
-
-        @Test
         public void testToDoubleMatrix_Shape2By2_DimensionsAndConvertedValues() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             DoubleMatrix dm = m.toDoubleMatrix();
             assertEquals(2, dm.rowCount());
             assertEquals(2, dm.columnCount());
-            assertEquals(1.0, dm.get(0, 0));
-            assertEquals(4.0, dm.get(1, 1));
-        }
-
-        @Test
-        public void testToDoubleMatrix_AllFourCellValues() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            DoubleMatrix result = m.toDoubleMatrix();
-            assertEquals(2, result.rowCount());
-            assertEquals(2, result.columnCount());
-            assertEquals(1.0, result.get(0, 0), 0.001);
-            assertEquals(4.0, result.get(1, 1), 0.001);
+            assertEquals(1.0, dm.get(0, 0), 0.0);
+            assertEquals(4.0, dm.get(1, 1), 0.0);
         }
     }
 
@@ -5002,17 +4004,6 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testZipWith_Binary_Shape2By2() {
-            FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 5.0f, 6.0f }, { 7.0f, 8.0f } });
-            FloatMatrix result = m1.zipWith(m2, (a, b) -> a * b);
-            assertEquals(5.0f, result.get(0, 0), 0.0f);
-            assertEquals(12.0f, result.get(0, 1), 0.0f);
-            assertEquals(21.0f, result.get(1, 0), 0.0f);
-            assertEquals(32.0f, result.get(1, 1), 0.0f);
-        }
-
-        @Test
         public void testZipWith_Ternary_Shape1By2() {
             FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
             FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 3.0f, 4.0f } });
@@ -5022,16 +4013,13 @@ class FloatMatrixTest extends MatrixTestSupport {
             assertEquals(12.0f, result.get(0, 1), 0.0f);
         }
 
-        // FloatMatrix.java: FloatMatrix identity = FloatMatrix.wrap(new float[3][3]);
-        // identity.fill(1.0f);
-        // Creates a matrix filled with 1.0f: [[1.0f, 1.0f, 1.0f], [1.0f, 1.0f, 1.0f], [1.0f, 1.0f, 1.0f]]
         @Test
         public void testZipWith_MultipliesCorrespondingRowCells() {
             FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
             FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 3.0f, 4.0f } });
             FloatMatrix result = m1.zipWith(m2, (a, b) -> a * b);
-            assertEquals(3.0f, result.get(0, 0));
-            assertEquals(8.0f, result.get(0, 1));
+            assertEquals(3.0f, result.get(0, 0), 0.0f);
+            assertEquals(8.0f, result.get(0, 1), 0.0f);
         }
 
         @Test
@@ -5040,29 +4028,7 @@ class FloatMatrixTest extends MatrixTestSupport {
             FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 2.0f } });
             FloatMatrix m3 = FloatMatrix.wrap(new float[][] { { 3.0f } });
             FloatMatrix result = m1.zipWith(m2, m3, (a, b, c) -> a + b + c);
-            assertEquals(6.0f, result.get(0, 0));
-        }
-
-        @Test
-        public void testFloatMatrixZipWith2() {
-            // FloatMatrix.java: FloatMatrix result = matrix1.zipWith(matrix2, (a, b) -> a * b);
-            // result is [[3.0f, 8.0f]]
-            FloatMatrix matrix1 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
-            FloatMatrix matrix2 = FloatMatrix.wrap(new float[][] { { 3.0f, 4.0f } });
-            FloatMatrix result = matrix1.zipWith(matrix2, (a, b) -> a * b);
-            assertEquals(3.0f, result.get(0, 0), 0.001f);
-            assertEquals(8.0f, result.get(0, 1), 0.001f);
-        }
-
-        @Test
-        public void testFloatMatrixZipWith3() {
-            // FloatMatrix.java: FloatMatrix result = matrix1.zipWith(matrix2, matrix3, (a, b, c) -> a + b + c);
-            // result is [[6.0f]]
-            FloatMatrix matrix1 = FloatMatrix.wrap(new float[][] { { 1.0f } });
-            FloatMatrix matrix2 = FloatMatrix.wrap(new float[][] { { 2.0f } });
-            FloatMatrix matrix3 = FloatMatrix.wrap(new float[][] { { 3.0f } });
-            FloatMatrix result = matrix1.zipWith(matrix2, matrix3, (a, b, c) -> a + b + c);
-            assertEquals(6.0f, result.get(0, 0), 0.001f);
+            assertEquals(6.0f, result.get(0, 0), 0.0f);
         }
     }
 
@@ -5072,35 +4038,14 @@ class FloatMatrixTest extends MatrixTestSupport {
         @Test
         public void testStreamLU2RD() {
             float[] diagonal = matrix.mainDiagonalStream().toArray();
-            assertArrayEquals(new float[] { 1.0f, 5.0f, 9.0f }, diagonal, DELTA);
+            assertArrayEquals(new float[] { 1.0f, 5.0f, 9.0f }, diagonal, 0.0f);
 
             // Test empty matrix
             assertTrue(emptyMatrix.mainDiagonalStream().toArray().length == 0);
 
             // Test non-square
             FloatMatrix nonSquare = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
-            assertArrayEquals(new float[] { 1.0f }, nonSquare.mainDiagonalStream().toArray(), DELTA);
-        }
-
-        @Test
-        public void testMainDiagonalStream_Shape3By3_ArrayValues() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
-            float[] diagonal = m.mainDiagonalStream().toArray();
-            assertArrayEquals(new float[] { 1.0f, 5.0f, 9.0f }, diagonal, DELTA);
-        }
-
-        @Test
-        public void testMainDiagonalStream_NonSquare() {
-            FloatMatrix nonSquare = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
-            assertArrayEquals(new float[] { 1.0f }, nonSquare.mainDiagonalStream().toArray(), DELTA);
-        }
-
-        @Test
-        public void testMainDiagonalStream_Shape3By3_ArrayValues_DiagonalArrayValues() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
-            FloatStream stream = m.mainDiagonalStream();
-            float[] result = stream.toArray();
-            assertArrayEquals(new float[] { 1.0f, 5.0f, 9.0f }, result);
+            assertArrayEquals(new float[] { 1.0f }, nonSquare.mainDiagonalStream().toArray(), 0.0f);
         }
 
         @Test
@@ -5110,7 +4055,6 @@ class FloatMatrixTest extends MatrixTestSupport {
             assertEquals(5.0, sum, 0.0);
         }
 
-        // Regression tests for the deep-review fixes: diagonal stream square validation
         @Test
         public void testMainDiagonalStream_IteratorAdvanceAndCount() {
             // Exercise advance() boundary around the cursor++ in a[cursor][cursor++].
@@ -5159,13 +4103,7 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testMainDiagonalStream_Empty() {
-            FloatMatrix empty = FloatMatrix.empty();
-            assertEquals(0, empty.mainDiagonalStream().toArray().length);
-        }
-
-        @Test
-        public void testDiagonalStream_Nx0MatrixThrowsBecauseNotSquare() {
+        public void testDiagonalStream_Nx0AndEmptyProduceEmptyStreams() {
             FloatMatrix m = FloatMatrix.wrap(new float[3][0]);
             assertEquals(3, m.rowCount());
             assertEquals(0, m.columnCount());
@@ -5184,35 +4122,14 @@ class FloatMatrixTest extends MatrixTestSupport {
         @Test
         public void testStreamRU2LD() {
             float[] antiDiagonal = matrix.antiDiagonalStream().toArray();
-            assertArrayEquals(new float[] { 3.0f, 5.0f, 7.0f }, antiDiagonal, DELTA);
+            assertArrayEquals(new float[] { 3.0f, 5.0f, 7.0f }, antiDiagonal, 0.0f);
 
             // Test empty matrix
             assertTrue(emptyMatrix.antiDiagonalStream().toArray().length == 0);
 
             // Test non-square
             FloatMatrix nonSquare = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
-            assertArrayEquals(new float[] { 2.0f }, nonSquare.antiDiagonalStream().toArray(), DELTA);
-        }
-
-        @Test
-        public void testAntiDiagonalStream_Shape3By3_ArrayValues() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
-            float[] antiDiagonal = m.antiDiagonalStream().toArray();
-            assertArrayEquals(new float[] { 3.0f, 5.0f, 7.0f }, antiDiagonal, DELTA);
-        }
-
-        @Test
-        public void testAntiDiagonalStream_NonSquare() {
-            FloatMatrix nonSquare = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
-            assertArrayEquals(new float[] { 2.0f }, nonSquare.antiDiagonalStream().toArray(), DELTA);
-        }
-
-        @Test
-        public void testAntiDiagonalStream_Shape3By3_ArrayValues_AntiDiagonalArrayValues() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
-            FloatStream stream = m.antiDiagonalStream();
-            float[] result = stream.toArray();
-            assertArrayEquals(new float[] { 3.0f, 5.0f, 7.0f }, result);
+            assertArrayEquals(new float[] { 2.0f }, nonSquare.antiDiagonalStream().toArray(), 0.0f);
         }
 
         @Test
@@ -5249,12 +4166,6 @@ class FloatMatrixTest extends MatrixTestSupport {
                 assertFalse(iterator.hasNext());
                 assertThrows(NoSuchElementException.class, iterator::nextFloat);
             }
-        }
-
-        @Test
-        public void testAntiDiagonalStream_Empty() {
-            FloatMatrix empty = FloatMatrix.empty();
-            assertEquals(0, empty.antiDiagonalStream().toArray().length);
         }
     }
 
@@ -5302,14 +4213,6 @@ class FloatMatrixTest extends MatrixTestSupport {
             assertArrayEquals(new float[] { 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f }, all, DELTA);
         }
 
-        @Test
-        public void testRowMajorStream_WithRange() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
-            float[] rows = m.rowMajorStream(1, 3).toArray();
-            assertArrayEquals(new float[] { 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 9.0f }, rows, DELTA);
-        }
-
-        // Test multiplication with zero matrix
         @Test
         public void testStatisticalOperations() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
@@ -5539,13 +4442,6 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testColumnMajorStream_WithRange() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
-            float[] columnCount = m.columnMajorStream(1, 3).toArray();
-            assertArrayEquals(new float[] { 2.0f, 5.0f, 8.0f, 3.0f, 6.0f, 9.0f }, columnCount, DELTA);
-        }
-
-        @Test
         public void testColumnMajorStream_Shape2By2_ArrayValues() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             FloatStream stream = m.columnMajorStream();
@@ -5685,6 +4581,14 @@ class FloatMatrixTest extends MatrixTestSupport {
             assertThrows(IndexOutOfBoundsException.class, () -> m.columnMajorStream(0, 3));
             assertThrows(IndexOutOfBoundsException.class, () -> m.columnMajorStream(2, 1));
         }
+
+        @Test
+        public void testColumnMajorStream_TiledToArrayOnSquareAndSingleRow() {
+            final FloatMatrix fm = FloatMatrix.random(80, 80, new Random(77));
+            assertArrayEquals(fm.transpose().flatten().toArray(), fm.columnMajorStream().toArray());
+            final FloatMatrix fmRow = FloatMatrix.random(1, 80, new Random(78));
+            assertArrayEquals(fmRow.rowCopy(0), fmRow.columnMajorStream().toArray());
+        }
     }
 
     @Nested
@@ -5702,7 +4606,6 @@ class FloatMatrixTest extends MatrixTestSupport {
             assertTrue(emptyMatrix.rowStreams().count() == 0);
         }
 
-        // Test empty matrix
         @Test
         public void testRowStreamsRange() {
             List<float[]> rows = matrix.rowStreams(1, 3).map(FloatStream::toArray).toList();
@@ -5725,15 +4628,6 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRowStreams_WithRange() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
-            List<float[]> rows = m.rowStreams(1, 3).map(FloatStream::toArray).toList();
-            assertEquals(2, rows.size());
-            assertArrayEquals(new float[] { 4.0f, 5.0f, 6.0f }, rows.get(0), DELTA);
-            assertArrayEquals(new float[] { 7.0f, 8.0f, 9.0f }, rows.get(1), DELTA);
-        }
-
-        @Test
         public void testRowStreams_Shape2By2() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             Stream<FloatStream> stream = m.rowStreams();
@@ -5748,17 +4642,14 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRowStreams() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            long count = m.rowStreams().count();
-            assertEquals(2, count);
-        }
+        public void testRowStreams_ZeroColumnMatrixProducesEmptyRowStreams() {
+            final FloatMatrix matrix = FloatMatrix.wrap(new float[][] { {}, {}, {} });
+            final List<float[]> rows = matrix.rowStreams().map(FloatStream::toArray).toList();
 
-        @Test
-        public void testRowStreams_WithRange_Shape3By2_CountsSelectedRows() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f }, { 5.0f, 6.0f } });
-            long count = m.rowStreams(1, 3).count();
-            assertEquals(2, count);
+            assertEquals(3, rows.size());
+            assertArrayEquals(new float[0], rows.get(0));
+            assertArrayEquals(new float[0], rows.get(1));
+            assertArrayEquals(new float[0], rows.get(2));
         }
 
         @Test
@@ -5865,15 +4756,6 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testColumnStreams_WithRange() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
-            List<float[]> columnCount = m.columnStreams(1, 3).map(FloatStream::toArray).toList();
-            assertEquals(2, columnCount.size());
-            assertArrayEquals(new float[] { 2.0f, 5.0f, 8.0f }, columnCount.get(0), DELTA);
-            assertArrayEquals(new float[] { 3.0f, 6.0f, 9.0f }, columnCount.get(1), DELTA);
-        }
-
-        @Test
         public void testColumnStreams_Shape2By2() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             Stream<FloatStream> stream = m.columnStreams();
@@ -5885,13 +4767,6 @@ class FloatMatrixTest extends MatrixTestSupport {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f } });
             Stream<FloatStream> stream = m.columnStreams(1, 3);
             assertEquals(2, stream.count());
-        }
-
-        @Test
-        public void testColumnStreams() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            long count = m.columnStreams().count();
-            assertEquals(2, count);
         }
 
         @Test
@@ -5996,17 +4871,6 @@ class FloatMatrixTest extends MatrixTestSupport {
             }));
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.forEach(0, 4, 0, 2, v -> {
             }));
-        }
-
-        @Test
-        public void testForEach_Shape3By3() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
-            List<Float> values = new ArrayList<>();
-            m.forEach(v -> values.add(v));
-            assertEquals(9, values.size());
-            for (int i = 0; i < 9; i++) {
-                assertEquals(i + 1, values.get(i), DELTA);
-            }
         }
 
         @Test
@@ -6122,7 +4986,6 @@ class FloatMatrixTest extends MatrixTestSupport {
             }
         }
 
-        // Test rowMajorStream iterator
         @Test
         public void testForEachNullAction() {
             assertThrows(IllegalArgumentException.class, () -> matrix.forEach((Throwables.FloatConsumer<RuntimeException>) null));
@@ -6146,21 +5009,6 @@ class FloatMatrixTest extends MatrixTestSupport {
 
     @Nested
     class ToMultilineStringTests {
-
-        @Test
-        public void testToMultilineString_Shape2By2_NonemptyRendering() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            String result = m.toMultilineString();
-            assertNotNull(result);
-            assertTrue(result.length() > 0);
-        }
-
-        @Test
-        public void testToMultilineString_Empty() {
-            FloatMatrix m = FloatMatrix.empty();
-            String result = m.toMultilineString();
-            assertNotNull(result);
-        }
 
         @Test
         public void testToMultilineStringNonEmptyReturnsNonNullFormattedString() {
@@ -6201,13 +5049,6 @@ class FloatMatrixTest extends MatrixTestSupport {
 
             assertEquals(m1.hashCode(), m2.hashCode());
             assertNotEquals(m1.hashCode(), m3.hashCode()); // Usually different
-        }
-
-        @Test
-        public void testHashCode_Shape2By2() {
-            FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            assertEquals(m1.hashCode(), m2.hashCode());
         }
 
         @Test
@@ -6252,43 +5093,11 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testEquals_Same() {
-            FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            assertEquals(m1, m2);
-        }
-
-        @Test
-        public void testEquals_Different() {
-            FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 5.0f } });
-            assertNotEquals(m1, m2);
-        }
-
-        @Test
         public void testEquals_DifferentRowCountsWithEqualColumnCounts() {
             final var longer = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             final var shorter = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
             assertFalse(longer.equals(shorter));
             assertFalse(shorter.equals(longer));
-        }
-
-        @Test
-        public void testEquals_Shape2By2_NullInput() {
-            FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            FloatMatrix m3 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 5.0f } });
-            assertTrue(m1.equals(m2));
-            assertFalse(m1.equals(m3));
-            assertTrue(m1.equals(m1));
-            assertFalse(m1.equals(null));
-            assertFalse(m1.equals("not a matrix"));
-        }
-
-        @Test
-        public void testEquals_Null() {
-            FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f } });
-            assertNotEquals(m1, null);
         }
     }
 
@@ -6299,6 +5108,7 @@ class FloatMatrixTest extends MatrixTestSupport {
         public void testToString() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             String str = m.toString();
+            assertNotNull(str);
             assertTrue(str.contains("1.0"));
             assertTrue(str.contains("2.0"));
             assertTrue(str.contains("3.0"));
@@ -6306,37 +5116,9 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testToString_Shape2By2() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            String str = m.toString();
-            assertNotNull(str);
-            assertTrue(str.contains("1.0") || str.contains("1"));
-            assertTrue(str.contains("2.0") || str.contains("2"));
-            assertTrue(str.contains("3.0") || str.contains("3"));
-            assertTrue(str.contains("4.0") || str.contains("4"));
-        }
-
-        @Test
-        public void testToString_Shape2By2_ContainsElementText() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            String str = m.toString();
-            assertNotNull(str);
-            assertTrue(str.contains("1.0"));
-            assertTrue(str.contains("4.0"));
-        }
-
-        @Test
         public void testFloatMatrixToString() {
             FloatMatrix matrix = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f } });
             assertEquals("[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]", matrix.toString());
-        }
-
-        @Test
-        public void testToString_Shape2By2_NonemptyRendering() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
-            String str = m.toString();
-            assertNotNull(str);
-            assertTrue(str.length() > 0);
         }
     }
 
@@ -6393,13 +5175,6 @@ class FloatMatrixTest extends MatrixTestSupport {
             FloatMatrix notEmpty = FloatMatrix.wrap(new float[][] { { 1.0f } });
             assertFalse(notEmpty.isEmpty());
         }
-
-        // 3x2 rotated 90° CW must yield a 2x3 with first column = last row reading upward.
-        @Test
-        public void testIsEmpty_Shape1By1() {
-            assertTrue(FloatMatrix.empty().isEmpty());
-            assertFalse(FloatMatrix.wrap(new float[][] { { 1f } }).isEmpty());
-        }
     }
 
     @Nested
@@ -6410,18 +5185,10 @@ class FloatMatrixTest extends MatrixTestSupport {
             FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
             FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 5.0f, 6.0f }, { 7.0f, 8.0f } });
             FloatMatrix m3 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f } });
+            FloatMatrix m4 = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f } });
             assertTrue(m1.isSameShape(m2));
             assertFalse(m1.isSameShape(m3));
-        }
-
-        @Test
-        public void testIsSameShape_Shape2By2() {
-            FloatMatrix m1 = FloatMatrix.wrap(new float[][] { { 1, 2 }, { 3, 4 } });
-            FloatMatrix m2 = FloatMatrix.wrap(new float[][] { { 5, 6 }, { 7, 8 } });
-            FloatMatrix m3 = FloatMatrix.wrap(new float[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-
-            assertTrue(m1.isSameShape(m2));
-            assertFalse(m1.isSameShape(m3));
+            assertFalse(m1.isSameShape(m4));
         }
 
         @Test
@@ -6434,7 +5201,6 @@ class FloatMatrixTest extends MatrixTestSupport {
     @Nested
     class ReshapeTests {
 
-        // Test reshape with too-small dimensions throws exception
         @Test
         public void testReshape() {
             FloatMatrix reshaped = matrix.reshape(1, 9);
@@ -6459,35 +5225,6 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testReshape_Shape3By3() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
-            FloatMatrix reshaped = m.reshape(1, 9);
-            assertEquals(1, reshaped.rowCount());
-            assertEquals(9, reshaped.columnCount());
-            for (int i = 0; i < 9; i++) {
-                assertEquals(i + 1, reshaped.get(0, i), DELTA);
-            }
-        }
-
-        @Test
-        public void testReshape_Back() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f }, { 7.0f, 8.0f, 9.0f } });
-            FloatMatrix reshaped = m.reshape(1, 9);
-            FloatMatrix reshapedBack = reshaped.reshape(3, 3);
-            assertEquals(m, reshapedBack);
-        }
-
-        @Test
-        public void testReshape_Shape1By6() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f } });
-            FloatMatrix reshaped = m.reshape(2, 3);
-            assertEquals(2, reshaped.rowCount());
-            assertEquals(3, reshaped.columnCount());
-            assertEquals(1.0f, reshaped.get(0, 0));
-            assertEquals(4.0f, reshaped.get(1, 0));
-        }
-
-        @Test
         public void testReshape_Shape2By3() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f }, { 4.0f, 5.0f, 6.0f } });
             FloatMatrix reshaped = m.reshape(3, 2);
@@ -6505,12 +5242,12 @@ class FloatMatrixTest extends MatrixTestSupport {
             FloatMatrix reshaped = m.reshape(2, 3);
             assertEquals(2, reshaped.rowCount());
             assertEquals(3, reshaped.columnCount());
-            assertEquals(1.0f, reshaped.get(0, 0), DELTA);
-            assertEquals(2.0f, reshaped.get(0, 1), DELTA);
-            assertEquals(3.0f, reshaped.get(0, 2), DELTA);
-            assertEquals(4.0f, reshaped.get(1, 0), DELTA);
-            assertEquals(5.0f, reshaped.get(1, 1), DELTA);
-            assertEquals(6.0f, reshaped.get(1, 2), DELTA);
+            assertEquals(1.0f, reshaped.get(0, 0), 0.0f);
+            assertEquals(2.0f, reshaped.get(0, 1), 0.0f);
+            assertEquals(3.0f, reshaped.get(0, 2), 0.0f);
+            assertEquals(4.0f, reshaped.get(1, 0), 0.0f);
+            assertEquals(5.0f, reshaped.get(1, 1), 0.0f);
+            assertEquals(6.0f, reshaped.get(1, 2), 0.0f);
         }
 
         @Test
@@ -6542,6 +5279,40 @@ class FloatMatrixTest extends MatrixTestSupport {
             FloatMatrix reshaped = m.reshapeAndPadToColumnCount(3);
             assertEquals(2, reshaped.rowCount());
             assertEquals(3, reshaped.columnCount());
+        }
+    }
+
+    @Nested
+    class FlipVerticallyInPlaceTests {
+
+        @Test
+        public void testReverseV() {
+            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f }, { 5.0f, 6.0f } });
+            m.flipVerticallyInPlace();
+            assertEquals(5.0f, m.get(0, 0), 0.0f);
+            assertEquals(6.0f, m.get(0, 1), 0.0f);
+            assertEquals(3.0f, m.get(1, 0), 0.0f);
+            assertEquals(4.0f, m.get(1, 1), 0.0f);
+            assertEquals(1.0f, m.get(2, 0), 0.0f);
+            assertEquals(2.0f, m.get(2, 1), 0.0f);
+        }
+
+        @Test
+        public void testFlipVerticallyInPlace_Shape2By2() {
+            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f }, { 3.0f, 4.0f } });
+            m.flipVerticallyInPlace();
+            assertEquals(3.0f, m.get(0, 0));
+            assertEquals(4.0f, m.get(0, 1));
+            assertEquals(1.0f, m.get(1, 0));
+            assertEquals(2.0f, m.get(1, 1));
+        }
+
+        @Test
+        public void testFlipVerticallyInPlace_SingleRow_IsNoOp() {
+            // Edge case: 1xN matrix should be unchanged by vertical flip.
+            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1.0f, 2.0f, 3.0f } });
+            m.flipVerticallyInPlace();
+            assertArrayEquals(new float[] { 1.0f, 2.0f, 3.0f }, m.rowCopy(0), 0.0f);
         }
     }
 
@@ -6579,13 +5350,6 @@ class FloatMatrixTest extends MatrixTestSupport {
     class Adjacent4PointsTests {
 
         @Test
-        public void testAdjacent4Points() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            List<Point> points = m.adjacent4Points(1, 1).toList();
-            assertEquals(4, points.size());
-        }
-
-        @Test
         public void testAdjacent4Points_Corner() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1, 2 }, { 3, 4 } });
             List<Point> points = m.adjacent4Points(0, 0).toList();
@@ -6609,13 +5373,6 @@ class FloatMatrixTest extends MatrixTestSupport {
 
     @Nested
     class Adjacent8PointsTests {
-
-        @Test
-        public void testAdjacent8Points() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            List<Point> points = m.adjacent8Points(1, 1).toList();
-            assertEquals(8, points.size());
-        }
 
         @Test
         public void testAdjacent8Points_Corner() {
@@ -6656,7 +5413,7 @@ class FloatMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testPointsMainDiagonal_NonSquareThrows() {
+        public void testMainDiagonalPoints_NonSquareReturnsMinDimensionLength() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1, 2, 3 }, { 4, 5, 6 } });
             assertEquals(List.of(Point.of(0, 0), Point.of(1, 1)), m.mainDiagonalPoints().toList());
         }
@@ -6672,7 +5429,6 @@ class FloatMatrixTest extends MatrixTestSupport {
             assertEquals(2, points.count());
         }
 
-        // Additional bug-hunt regression tests (Float-specific edge cases)
         @Test
         public void testPointsAntiDiagonal() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
@@ -6707,17 +5463,8 @@ class FloatMatrixTest extends MatrixTestSupport {
             assertEquals(4, points.count());
         }
 
-        // FloatMatrix.equals/hashCode use Float.floatToIntBits semantics (per Javadoc),
-        // so NaN == NaN, and the hash code must be consistent with equals.
         @Test
-        public void testRowMajorPointsorizontal() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1, 2 }, { 3, 4 } });
-            List<Sheet.Point> points = m.rowMajorPoints().toList();
-            assertEquals(4, points.size());
-        }
-
-        @Test
-        public void testRowMajorPointsorizontal_SingleRow() {
+        public void testRowMajorPoints_FirstRow() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1, 2 }, { 3, 4 } });
             List<Sheet.Point> points = m.rowMajorPoints(0, 0 + 1).toList();
             assertEquals(2, points.size());
@@ -6747,28 +5494,13 @@ class FloatMatrixTest extends MatrixTestSupport {
             Stream<Point> points = m.columnMajorPoints(1, 3);
             assertEquals(4, points.count());
         }
-
-        // FloatMatrix.equals/hashCode use Float.floatToIntBits semantics (per Javadoc),
-        @Test
-        public void testColumnMajorPointsertical() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1, 2 }, { 3, 4 } });
-            List<Sheet.Point> points = m.columnMajorPoints().toList();
-            assertEquals(4, points.size());
-        }
-
-        @Test
-        public void testColumnMajorPointsertical_SingleColumn() {
-            FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1, 2 }, { 3, 4 } });
-            List<Sheet.Point> points = m.columnMajorPoints(1, 1 + 1).toList();
-            assertEquals(2, points.size());
-        }
     }
 
     @Nested
     class RowPointsTests {
 
         @Test
-        public void testRowPointsows() {
+        public void testRowPoints_Shape3By2ReturnsThreeRowPointStreams() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
             List<List<Sheet.Point>> rows = m.rowPoints().map(s -> s.toList()).toList();
             assertEquals(3, rows.size());
@@ -6787,7 +5519,7 @@ class FloatMatrixTest extends MatrixTestSupport {
     class ColumnPointsTests {
 
         @Test
-        public void testColumnPointsolumns() {
+        public void testColumnPoints_Shape2By3ReturnsThreeColumnPointStreams() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1, 2, 3 }, { 4, 5, 6 } });
             List<List<Sheet.Point>> cols = m.columnPoints().map(s -> s.toList()).toList();
             assertEquals(3, cols.size());
@@ -6843,8 +5575,6 @@ class FloatMatrixTest extends MatrixTestSupport {
             assertEquals(4, result);
         }
 
-        // Extending with NaN should fill all newly added cells with NaN. This exercises the
-        // floatToRawIntBits != 0 short-circuit in pad(...).
         @Test
         public void testApply_Shape2By2() {
             FloatMatrix m = FloatMatrix.wrap(new float[][] { { 1, 2 }, { 3, 4 } });

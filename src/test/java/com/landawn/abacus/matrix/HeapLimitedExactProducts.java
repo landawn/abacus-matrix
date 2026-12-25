@@ -5,7 +5,7 @@ import java.util.function.Supplier;
 
 /**
  * Runs exact matrix products that overflow, each sequentially and then in parallel, and prints how each one ended.
- * {@code ExactProductAndRenderingFixesTest} runs it in a child JVM with a small heap and a fixed processor count: the
+ * {@code MatrixExactArithmeticContractTest} runs it in a child JVM with a small heap and a fixed processor count: the
  * products are sized so that the sequential path reports its overflow in that heap, and a parallel path whose memory
  * grew with the processor count ran out of memory instead: scratch as wide as a result row per running task, a result
  * row per running task allocated once its first part fitted, or rows in progress bounded by a task count. A product

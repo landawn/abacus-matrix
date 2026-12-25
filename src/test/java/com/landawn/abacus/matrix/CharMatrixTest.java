@@ -12,14 +12,18 @@ import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.io.StringWriter;
+import java.io.Writer;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.NoSuchElementException;
+import java.util.Random;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Nested;
@@ -45,6 +49,43 @@ class CharMatrixTest extends MatrixTestSupport {
         assertEquals(expectedColumns, matrix.columnCount());
     }
 
+    private static <T> T under(final ParallelMode mode, final Supplier<T> supplier) {
+        return Matrices.callWithParallelMode(mode, supplier::get);
+    }
+
+    private static CharMatrix randomCharMatrix(final Random random, final int rows, final int columns, final int bound) {
+        final char[][] cells = new char[rows][columns];
+
+        for (final char[] row : cells) {
+            for (int j = 0; j < columns; j++) {
+                row[j] = (char) random.nextInt(bound);
+            }
+        }
+
+        return CharMatrix.wrap(cells);
+    }
+
+    private static long[][] referenceCharProduct(final CharMatrix left, final CharMatrix right) {
+        final int rows = left.rowCount();
+        final int inner = left.columnCount();
+        final int columns = right.columnCount();
+        final long[][] product = new long[rows][columns];
+
+        for (int i = 0; i < rows; i++) {
+            for (int j = 0; j < columns; j++) {
+                long sum = 0;
+
+                for (int k = 0; k < inner; k++) {
+                    sum += (long) left.get(i, k) * right.get(k, j);
+                }
+
+                product[i][j] = sum;
+            }
+        }
+
+        return product;
+    }
+
     @Nested
     class ConstructorTests {
 
@@ -56,16 +97,6 @@ class CharMatrixTest extends MatrixTestSupport {
             Assertions.assertEquals(2, matrix.columnCount());
 
             assertThrows(IllegalArgumentException.class, () -> new CharMatrix(null));
-        }
-
-        @Test
-        public void testConstructor_WithValidArray() {
-            char[][] arr = { { 'A', 'B' }, { 'C', 'D' } };
-            CharMatrix m = new CharMatrix(arr);
-            assertEquals(2, m.rowCount());
-            assertEquals(2, m.columnCount());
-            assertEquals('A', m.get(0, 0));
-            assertEquals('D', m.get(1, 1));
         }
 
         @Test
@@ -112,11 +143,6 @@ class CharMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testConstructor_WithNullArray() {
-            assertThrows(IllegalArgumentException.class, () -> new CharMatrix(null));
-        }
-
-        @Test
         public void testConstructor_WithEmptyArray() {
             CharMatrix m = new CharMatrix(new char[0][0]);
             assertEquals(0, m.rowCount());
@@ -131,26 +157,10 @@ class CharMatrixTest extends MatrixTestSupport {
             assertEquals(1, m.columnCount());
             assertEquals('X', m.get(0, 0));
         }
-
-        @Test
-        public void testConstructor_WithSingleElement_Shape1By1() {
-            CharMatrix m = new CharMatrix(new char[][] { { 'x' } });
-            assertEquals(1, m.rowCount());
-            assertEquals(1, m.columnCount());
-            assertEquals('x', m.get(0, 0));
-        }
     }
 
     @Nested
     class EmptyTests {
-
-        @Test
-        public void testEmpty() {
-            CharMatrix empty = CharMatrix.empty();
-            Assertions.assertEquals(0, empty.rowCount());
-            Assertions.assertEquals(0, empty.columnCount());
-            Assertions.assertTrue(empty.isEmpty());
-        }
 
         @Test
         public void testEmpty_EmptyMatrix_Identity() {
@@ -196,15 +206,6 @@ class CharMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testWrap_WithValidArray() {
-            char[][] arr = { { 'A', 'B' }, { 'C', 'D' } };
-            CharMatrix m = CharMatrix.wrap(arr);
-            assertEquals(2, m.rowCount());
-            assertEquals(2, m.columnCount());
-            assertEquals('A', m.get(0, 0));
-        }
-
-        @Test
         public void testUnicodeCharacters() {
             CharMatrix m = CharMatrix.wrap(new char[][] { { '\u0041', '\u0042' }, { '\u4E2D', '\u6587' } });
             assertEquals('A', m.get(0, 0)); // Unicode for 'A'
@@ -213,7 +214,6 @@ class CharMatrixTest extends MatrixTestSupport {
             assertEquals('\u6587', m.get(1, 1)); // Chinese character
         }
 
-        // Test toFloatMatrix() with tall matrix
         @Test
         public void testSpecialCharacters() {
             CharMatrix m = CharMatrix.wrap(new char[][] { { '\n', '\t' }, { ' ', '!' } });
@@ -224,26 +224,12 @@ class CharMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testWrap_WithValidArray_Values() {
-            char[][] arr = { { 'a', 'b' }, { 'c', 'd' } };
-            CharMatrix m = CharMatrix.wrap(arr);
-            assertEquals(2, m.rowCount());
-            assertEquals(2, m.columnCount());
-            assertEquals('a', m.get(0, 0));
-        }
-
-        @Test
         public void testCharMatrixWrapGet() {
             CharMatrix matrix = CharMatrix.wrap(new char[][] { { 'a', 'b', 'c' }, { 'd', 'e', 'f' } });
             assertEquals('a', matrix.get(0, 0));
             assertEquals('f', matrix.get(1, 2));
             assertEquals(2, matrix.rowCount());
             assertEquals(3, matrix.columnCount());
-        }
-
-        @Test
-        public void testWrap_WithNullArray() {
-            assertThrows(IllegalArgumentException.class, () -> CharMatrix.wrap((char[][]) null));
         }
 
         @Test
@@ -303,13 +289,6 @@ class CharMatrixTest extends MatrixTestSupport {
     class RandomRowTests {
 
         @Test
-        public void testRandom() {
-            CharMatrix matrix = CharMatrix.randomRow(5);
-            Assertions.assertEquals(1, matrix.rowCount());
-            Assertions.assertEquals(5, matrix.columnCount());
-        }
-
-        @Test
         public void testRandom_Values() {
             CharMatrix m = CharMatrix.randomRow(5);
             assertEquals(1, m.rowCount());
@@ -325,13 +304,6 @@ class CharMatrixTest extends MatrixTestSupport {
             CharMatrix m = CharMatrix.randomRow(1000);
             assertEquals(1, m.rowCount());
             assertEquals(1000, m.columnCount());
-        }
-
-        @Test
-        public void testRandomRow_Values_SingleRowDimensions() {
-            CharMatrix m = CharMatrix.randomRow(5);
-            assertEquals(1, m.rowCount());
-            assertEquals(5, m.columnCount());
         }
 
         @Test
@@ -354,9 +326,9 @@ class CharMatrixTest extends MatrixTestSupport {
 
         @Test
         public void testRandomGeneratorOverloadsAreReproducibleAndPreserveZeroRowShape() {
-            assertEquals(CharMatrix.random(4, 5, new java.util.Random(1234)), CharMatrix.random(4, 5, new java.util.Random(1234)));
-            assertEquals(CharMatrix.randomRow(5, new java.util.Random(4321)), CharMatrix.randomRow(5, new java.util.Random(4321)));
-            assertShape(0, 7, CharMatrix.random(0, 7, new java.util.Random(1)));
+            assertEquals(CharMatrix.random(4, 5, new Random(1234)), CharMatrix.random(4, 5, new Random(1234)));
+            assertEquals(CharMatrix.randomRow(5, new Random(4321)), CharMatrix.randomRow(5, new Random(4321)));
+            assertShape(0, 7, CharMatrix.random(0, 7, new Random(1)));
             assertThrows(IllegalArgumentException.class, () -> CharMatrix.random(1, 1, null));
             assertThrows(IllegalArgumentException.class, () -> CharMatrix.randomRow(1, null));
         }
@@ -371,6 +343,40 @@ class CharMatrixTest extends MatrixTestSupport {
                     assertNotNull(m.get(i, j));
                 }
             }
+        }
+
+        @Test
+        public void testRandom_PreservesShapesAndCoversFullCodeUnitRange() {
+            assertEquals(CharMatrix.empty(), CharMatrix.random(0, 0));
+            assertEquals(3, CharMatrix.random(0, 3).columnCount());
+            assertEquals(3, CharMatrix.random(3, 0).rowCount());
+
+            final CharMatrix narrow = CharMatrix.random(4096, 3);
+            boolean sawHighCodeUnit = false;
+
+            for (int i = 0; i < narrow.rowCount(); i++) {
+                for (final char value : narrow.rowView(i)) {
+                    sawHighCodeUnit |= value >= 0x8000;
+                }
+            }
+
+            assertTrue(sawHighCodeUnit, "12,288 uniform code units should include one in the upper half");
+
+            final CharMatrix first = CharMatrix.random(3, 5, new Random(7L));
+            final CharMatrix second = CharMatrix.random(3, 5, new Random(7L));
+            assertEquals(first, second);
+        }
+
+        @Test
+        public void testRandom_UnseededOddColumnsAndRandomRowKeepRequestedShapes() {
+            final CharMatrix rnd = CharMatrix.random(8, 17);
+            assertEquals(8, rnd.rowCount());
+            assertEquals(17, rnd.columnCount());
+            assertEquals(9, CharMatrix.randomRow(9).columnCount());
+
+            final CharMatrix odd = CharMatrix.random(7, 3);
+            assertEquals(7, odd.rowCount());
+            assertEquals(3, odd.columnCount());
         }
     }
 
@@ -431,31 +437,8 @@ class CharMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRange_Values() {
-            CharMatrix m = CharMatrix.range('a', 'e');
-            assertEquals(1, m.rowCount());
-            assertEquals(4, m.columnCount());
-            assertEquals('a', m.get(0, 0));
-            assertEquals('b', m.get(0, 1));
-            assertEquals('c', m.get(0, 2));
-            assertEquals('d', m.get(0, 3));
-        }
-
-        @Test
         public void testRange_WithStep_Values() {
             CharMatrix m = CharMatrix.range('a', 'j', 2);
-            assertEquals(1, m.rowCount());
-            assertEquals(5, m.columnCount());
-            assertEquals('a', m.get(0, 0));
-            assertEquals('c', m.get(0, 1));
-            assertEquals('e', m.get(0, 2));
-            assertEquals('g', m.get(0, 3));
-            assertEquals('i', m.get(0, 4));
-        }
-
-        @Test
-        public void testRange_WithStep_Values_SteppedAlphabet() {
-            CharMatrix m = CharMatrix.range('a', 'k', 2);
             assertEquals(1, m.rowCount());
             assertEquals(5, m.columnCount());
             assertEquals('a', m.get(0, 0));
@@ -475,24 +458,8 @@ class CharMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRange_Values_ExclusiveAlphabetEndpoint() {
-            CharMatrix m = CharMatrix.range('a', 'f');
-            assertEquals(1, m.rowCount());
-            assertEquals(5, m.columnCount());
-            assertEquals('a', m.get(0, 0));
-            assertEquals('e', m.get(0, 4));
-        }
-
-        @Test
         public void testRange_EmptyRange() {
             CharMatrix m = CharMatrix.range('a', 'a');
-            assertEquals(1, m.rowCount());
-            assertEquals(0, m.columnCount());
-        }
-
-        @Test
-        public void testRange_EmptyRange_Values() {
-            CharMatrix m = CharMatrix.range('e', 'e');
             assertEquals(1, m.rowCount());
             assertEquals(0, m.columnCount());
         }
@@ -544,15 +511,6 @@ class CharMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRangeClosed_Values() {
-            CharMatrix m = CharMatrix.rangeClosed('a', 'd');
-            assertEquals(1, m.rowCount());
-            assertEquals(4, m.columnCount());
-            assertEquals('a', m.get(0, 0));
-            assertEquals('d', m.get(0, 3));
-        }
-
-        @Test
         public void testRangeClosed_WithStep_Values() {
             CharMatrix m = CharMatrix.rangeClosed('a', 'j', 3);
             assertEquals(1, m.rowCount());
@@ -574,66 +532,16 @@ class CharMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRangeClosed_Values_InclusiveAlphabetEndpoint() {
-            CharMatrix m = CharMatrix.rangeClosed('a', 'e');
-            assertEquals(1, m.rowCount());
-            assertEquals(5, m.columnCount());
-            assertEquals('a', m.get(0, 0));
-            assertEquals('e', m.get(0, 4));
-        }
-
-        @Test
-        public void testRangeClosed_WithBy() {
-            CharMatrix m = CharMatrix.rangeClosed('a', 'i', 2);
-            assertEquals(1, m.rowCount());
-            assertEquals(5, m.columnCount());
-            assertEquals('a', m.get(0, 0));
-            assertEquals('i', m.get(0, 4));
-        }
-
-        @Test
         public void testRangeClosed_SingleElement() {
             CharMatrix m = CharMatrix.rangeClosed('x', 'x');
             assertEquals(1, m.rowCount());
             assertEquals(1, m.columnCount());
             assertEquals('x', m.get(0, 0));
         }
-
-        @Test
-        public void testRangeClosed_SingleElement_Values() {
-            CharMatrix m = CharMatrix.rangeClosed('z', 'z');
-            assertEquals(1, m.rowCount());
-            assertEquals(1, m.columnCount());
-            assertEquals('z', m.get(0, 0));
-        }
     }
 
     @Nested
     class OfMainDiagonalTests {
-
-        @Test
-        public void testDiagonalLU2RD() {
-            char[] diagonal = { 'a', 'b', 'c' };
-            CharMatrix matrix = CharMatrix.ofMainDiagonal(diagonal);
-            Assertions.assertEquals(3, matrix.rowCount());
-            Assertions.assertEquals(3, matrix.columnCount());
-            Assertions.assertEquals('a', matrix.get(0, 0));
-            Assertions.assertEquals('b', matrix.get(1, 1));
-            Assertions.assertEquals('c', matrix.get(2, 2));
-            Assertions.assertEquals((char) 0, matrix.get(0, 1));
-        }
-
-        @Test
-        public void testDiagonalLU2RD_Values() {
-            CharMatrix m = CharMatrix.ofMainDiagonal(new char[] { 'A', 'B', 'C' });
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals('A', m.get(0, 0));
-            assertEquals('B', m.get(1, 1));
-            assertEquals('C', m.get(2, 2));
-            assertEquals(0, m.get(0, 1));
-            assertEquals(0, m.get(1, 0));
-        }
 
         @Test
         public void testOfMainDiagonal_Empty() {
@@ -664,30 +572,6 @@ class CharMatrixTest extends MatrixTestSupport {
 
     @Nested
     class OfAntiDiagonalTests {
-
-        @Test
-        public void testDiagonalRU2LD() {
-            char[] diagonal = { 'a', 'b', 'c' };
-            CharMatrix matrix = CharMatrix.ofAntiDiagonal(diagonal);
-            Assertions.assertEquals(3, matrix.rowCount());
-            Assertions.assertEquals(3, matrix.columnCount());
-            Assertions.assertEquals('a', matrix.get(0, 2));
-            Assertions.assertEquals('b', matrix.get(1, 1));
-            Assertions.assertEquals('c', matrix.get(2, 0));
-            Assertions.assertEquals((char) 0, matrix.get(0, 0));
-        }
-
-        @Test
-        public void testDiagonalRU2LD_Values() {
-            CharMatrix m = CharMatrix.ofAntiDiagonal(new char[] { 'X', 'Y', 'Z' });
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals('X', m.get(0, 2));
-            assertEquals('Y', m.get(1, 1));
-            assertEquals('Z', m.get(2, 0));
-            assertEquals(0, m.get(0, 0));
-            assertEquals(0, m.get(2, 2));
-        }
 
         @Test
         public void testOfAntiDiagonal_Values_ZeroFillsOffDiagonal() {
@@ -731,18 +615,6 @@ class CharMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testDiagonal_WithBothDiagonals() {
-            CharMatrix m = CharMatrix.ofDiagonals(new char[] { 'A', 'B', 'C' }, new char[] { 'X', 'Y', 'Z' });
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals('A', m.get(0, 0));
-            assertEquals('B', m.get(1, 1));
-            assertEquals('C', m.get(2, 2));
-            assertEquals('X', m.get(0, 2));
-            assertEquals('Z', m.get(2, 0));
-        }
-
-        @Test
         public void testDiagonal_WithOnlyMainDiagonal() {
             CharMatrix m = CharMatrix.ofDiagonals(new char[] { 'P', 'Q', 'R' }, null);
             assertEquals(3, m.rowCount());
@@ -760,53 +632,6 @@ class CharMatrixTest extends MatrixTestSupport {
             assertEquals('X', m.get(0, 2));
             assertEquals('Y', m.get(1, 1));
             assertEquals('Z', m.get(2, 0));
-        }
-
-        @Test
-        public void testDiagonal_WithDifferentLengths() {
-            assertThrows(IllegalArgumentException.class, () -> CharMatrix.ofDiagonals(new char[] { 'A', 'B' }, new char[] { 'X', 'Y', 'Z' }));
-        }
-
-        @Test
-        public void testDiagonal_WithBothDiagonals_Values() {
-            CharMatrix m = CharMatrix.ofDiagonals(new char[] { 'a', 'b', 'c' }, new char[] { 'x', 'y', 'z' });
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals('a', m.get(0, 0));
-            assertEquals('b', m.get(1, 1));
-            assertEquals('c', m.get(2, 2));
-            assertEquals('x', m.get(0, 2));
-            assertEquals('z', m.get(2, 0));
-        }
-
-        @Test
-        public void testDiagonal_WithDifferentLengths_Validation() {
-            assertThrows(IllegalArgumentException.class, () -> CharMatrix.ofDiagonals(new char[] { 'a', 'b' }, new char[] { 'x', 'y', 'z' }));
-        }
-
-        @Test
-        public void testDiagonal_WithOnlyMainDiagonal_NullInput() {
-            CharMatrix m = CharMatrix.ofDiagonals(new char[] { 'a', 'b', 'c' }, null);
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals('a', m.get(0, 0));
-            assertEquals('b', m.get(1, 1));
-            assertEquals('c', m.get(2, 2));
-        }
-
-        @Test
-        public void testDiagonal_WithOnlyAntiDiagonal_NullInput() {
-            CharMatrix m = CharMatrix.ofDiagonals(null, new char[] { 'x', 'y', 'z' });
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals('x', m.get(0, 2));
-            assertEquals('y', m.get(1, 1));
-            assertEquals('z', m.get(2, 0));
-        }
-
-        @Test
-        public void testDiagonal_WithBothNull() {
-            assertThrows(IllegalArgumentException.class, () -> CharMatrix.ofDiagonals(null, null));
         }
 
         @Test
@@ -935,37 +760,11 @@ class CharMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testGetWithPoint() {
-            char[][] a = { { 'a', 'b' }, { 'c', 'd' } };
-            CharMatrix matrix = CharMatrix.wrap(a);
-            Assertions.assertEquals('a', matrix.get(Point.of(0, 0)));
-            Assertions.assertEquals('d', matrix.get(Point.of(1, 1)));
-        }
-
-        @Test
         public void testGet_Shape2By3() {
             CharMatrix m = CharMatrix.wrap(new char[][] { { 'A', 'B', 'C' }, { 'D', 'E', 'F' } });
             assertEquals('A', m.get(0, 0));
             assertEquals('E', m.get(1, 1));
             assertEquals('F', m.get(1, 2));
-        }
-
-        @Test
-        public void testGetWithPoint_Shape2By2() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'A', 'B' }, { 'C', 'D' } });
-            assertEquals('A', m.get(Point.of(0, 0)));
-            assertEquals('D', m.get(Point.of(1, 1)));
-            assertEquals('B', m.get(Point.of(0, 1)));
-        }
-
-        @Test
-        public void testGet_ByIndices() {
-            char[][] arr = { { 'a', 'b' }, { 'c', 'd' } };
-            CharMatrix m = CharMatrix.wrap(arr);
-            assertEquals('a', m.get(0, 0));
-            assertEquals('b', m.get(0, 1));
-            assertEquals('c', m.get(1, 0));
-            assertEquals('d', m.get(1, 1));
         }
 
         @Test
@@ -987,22 +786,6 @@ class CharMatrixTest extends MatrixTestSupport {
                     assertEquals(arr[i][j], m.get(i, j));
                 }
             }
-        }
-
-        @Test
-        public void testGet_ByIndices_Shape2By2() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' } });
-            assertEquals('a', m.get(0, 0));
-            assertEquals('b', m.get(0, 1));
-            assertEquals('c', m.get(1, 0));
-            assertEquals('d', m.get(1, 1));
-        }
-
-        @Test
-        public void testGet_ByPoint_Shape2By2() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' } });
-            assertEquals('a', m.get(Point.of(0, 0)));
-            assertEquals('d', m.get(Point.of(1, 1)));
         }
 
         @Test
@@ -1029,31 +812,6 @@ class CharMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testSetWithPoint() {
-            char[][] a = { { 'a', 'b' }, { 'c', 'd' } };
-            CharMatrix matrix = CharMatrix.wrap(a);
-            matrix.set(Point.of(1, 1), 'x');
-            Assertions.assertEquals('x', matrix.get(1, 1));
-        }
-
-        @Test
-        public void testSet_Shape2By2() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'A', 'B' }, { 'C', 'D' } });
-            m.set(0, 0, 'X');
-            assertEquals('X', m.get(0, 0));
-
-            m.set(1, 1, 'Y');
-            assertEquals('Y', m.get(1, 1));
-        }
-
-        @Test
-        public void testSetWithPoint_Shape2By2() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'A', 'B' }, { 'C', 'D' } });
-            m.set(Point.of(0, 0), 'Z');
-            assertEquals('Z', m.get(Point.of(0, 0)));
-        }
-
-        @Test
         public void testSet_ByIndices() {
             CharMatrix m = CharMatrix.wrap(new char[][] { { '\0', '\0' }, { '\0', '\0' } });
             m.set(0, 0, 'a');
@@ -1075,27 +833,6 @@ class CharMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testSet_ByIndices_Shape2By2() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { ' ', ' ' }, { ' ', ' ' } });
-            m.set(0, 0, 'a');
-            m.set(1, 1, 'd');
-            assertEquals('a', m.get(0, 0));
-            assertEquals('d', m.get(1, 1));
-            assertEquals(' ', m.get(0, 1));
-            assertEquals(' ', m.get(1, 0));
-        }
-
-        @Test
-        public void testSet_ByPoint_Shape2By2() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { ' ', ' ' }, { ' ', ' ' } });
-            m.set(Point.of(0, 0), 'a');
-            m.set(Point.of(1, 1), 'd');
-            assertEquals('a', m.get(Point.of(0, 0)));
-            assertEquals('d', m.get(Point.of(1, 1)));
-            assertEquals(' ', m.get(Point.of(0, 1)));
-        }
-
-        @Test
         public void testSet_OverwriteValue() {
             CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' } });
             m.set(0, 0, 'x');
@@ -1109,20 +846,6 @@ class CharMatrixTest extends MatrixTestSupport {
             CharMatrix m = CharMatrix.wrap(new char[][] { { ' ', ' ' } });
             m.set(0, 0, '\n');
             assertEquals('\n', m.get(0, 0));
-        }
-
-        @Test
-        public void testSet_ByIndices_Shape2By2_ChangesFirstRowSecondColumn() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' } });
-            m.set(0, 1, 'x');
-            assertEquals('x', m.get(0, 1));
-        }
-
-        @Test
-        public void testSet_ByPoint_Shape2By2_ChangesSecondRowFirstColumn() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' } });
-            m.set(Point.of(1, 0), 'y');
-            assertEquals('y', m.get(1, 0));
         }
 
         @Test
@@ -1150,39 +873,11 @@ class CharMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testValueAbove_Shape2By2() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'A', 'B' }, { 'C', 'D' } });
-
-            OptionalChar up = m.valueAbove(1, 0);
-            assertTrue(up.isPresent());
-            assertEquals('A', up.get());
-
-            // Top row has no element above
-            OptionalChar empty = m.valueAbove(0, 0);
-            assertFalse(empty.isPresent());
-        }
-
-        @Test
         public void testValueAbove_MultipleRows() {
             CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' }, { 'e', 'f' } });
             OptionalChar up = m.valueAbove(2, 1);
             assertTrue(up.isPresent());
             assertEquals('d', up.get());
-        }
-
-        @Test
-        public void testValueAbove_Exists() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' } });
-            OptionalChar up = m.valueAbove(1, 0);
-            assertTrue(up.isPresent());
-            assertEquals('a', up.get());
-        }
-
-        @Test
-        public void testValueAbove_NotExists() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' } });
-            OptionalChar up = m.valueAbove(0, 0);
-            assertFalse(up.isPresent());
         }
     }
 
@@ -1203,36 +898,8 @@ class CharMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testValueBelow_Shape2By2() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'A', 'B' }, { 'C', 'D' } });
-
-            OptionalChar down = m.valueBelow(0, 0);
-            assertTrue(down.isPresent());
-            assertEquals('C', down.get());
-
-            // Bottom row has no element below
-            OptionalChar empty = m.valueBelow(1, 0);
-            assertFalse(empty.isPresent());
-        }
-
-        @Test
-        public void testValueBelow_AtBottomEdge() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' } });
-            OptionalChar down = m.valueBelow(1, 0);
-            assertFalse(down.isPresent());
-        }
-
-        @Test
         public void testValueBelow_MultipleRows() {
             CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' }, { 'e', 'f' } });
-            OptionalChar down = m.valueBelow(0, 0);
-            assertTrue(down.isPresent());
-            assertEquals('c', down.get());
-        }
-
-        @Test
-        public void testValueBelow_Exists() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' } });
             OptionalChar down = m.valueBelow(0, 0);
             assertTrue(down.isPresent());
             assertEquals('c', down.get());
@@ -1256,39 +923,11 @@ class CharMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testValueLeft_Shape2By2() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'A', 'B' }, { 'C', 'D' } });
-
-            OptionalChar left = m.valueLeft(0, 1);
-            assertTrue(left.isPresent());
-            assertEquals('A', left.get());
-
-            // Leftmost column has no element to the left
-            OptionalChar empty = m.valueLeft(0, 0);
-            assertFalse(empty.isPresent());
-        }
-
-        @Test
-        public void testValueLeft_AtLeftEdge() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' } });
-            OptionalChar left = m.valueLeft(0, 0);
-            assertFalse(left.isPresent());
-        }
-
-        @Test
         public void testValueLeft_MultipleColumns() {
             CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b', 'c' } });
             OptionalChar left = m.valueLeft(0, 2);
             assertTrue(left.isPresent());
             assertEquals('b', left.get());
-        }
-
-        @Test
-        public void testValueLeft_Exists() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' } });
-            OptionalChar left = m.valueLeft(0, 1);
-            assertTrue(left.isPresent());
-            assertEquals('a', left.get());
         }
     }
 
@@ -1309,36 +948,8 @@ class CharMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testValueRight_Shape2By2() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'A', 'B' }, { 'C', 'D' } });
-
-            OptionalChar right = m.valueRight(0, 0);
-            assertTrue(right.isPresent());
-            assertEquals('B', right.get());
-
-            // Rightmost column has no element to the right
-            OptionalChar empty = m.valueRight(0, 1);
-            assertFalse(empty.isPresent());
-        }
-
-        @Test
-        public void testValueRight_AtRightEdge() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' } });
-            OptionalChar right = m.valueRight(0, 1);
-            assertFalse(right.isPresent());
-        }
-
-        @Test
         public void testValueRight_MultipleColumns() {
             CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b', 'c' } });
-            OptionalChar right = m.valueRight(0, 0);
-            assertTrue(right.isPresent());
-            assertEquals('b', right.get());
-        }
-
-        @Test
-        public void testValueRight_Exists() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' } });
             OptionalChar right = m.valueRight(0, 0);
             assertTrue(right.isPresent());
             assertEquals('b', right.get());
@@ -3149,16 +2760,6 @@ class CharMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testCopyRows_Shape3By2() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' }, { 'e', 'f' } });
-            CharMatrix copy = m.copyRows(1, 3);
-            assertEquals(2, copy.rowCount());
-            assertEquals(2, copy.columnCount());
-            assertEquals('c', copy.get(0, 0));
-            assertEquals('d', copy.get(0, 1));
-        }
-
-        @Test
         public void testCopy_Rows() {
             CharMatrix matrix = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' }, { 'e', 'f' } });
             CharMatrix copy = matrix.copyRows(1, 3);
@@ -3208,17 +2809,27 @@ class CharMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testCopyRows_InvalidRange() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.copyRows(-1, 1));
-            assertThrows(IndexOutOfBoundsException.class, () -> m.copyRows(0, 2));
+        public void testCopyingZeroColumnsPreservesEveryDistinctRow() {
+            final CharMatrix input = CharMatrix.empty().resize(4, 0);
+            final CharMatrix sliced = CharMatrix.empty().resize(4, 5).copyRegion(0, 4, 2, 2);
+            final CharMatrix pair = input.copyRows(1, 3);
+
+            for (final CharMatrix result : List.of(input.copyRows(0, 4), sliced, input.flipVertically(), pair.stackVertically(pair))) {
+                assertEquals(4, result.rowCount());
+                assertEquals(0, result.columnCount());
+                for (int i = 0; i < result.rowCount(); i++) {
+                    assertNotSame(input.rowView(i), result.rowView(i));
+                    for (int j = 0; j < i; j++) {
+                        assertNotSame(result.rowView(i), result.rowView(j));
+                    }
+                }
+            }
         }
     }
 
     @Nested
     class CopyRegionTests {
 
-        // An empty row slice keeps the column count (0 x N) and an empty column slice keeps the row
         @Test
         public void testCopyRegion() {
             char[][] a = { { 'a', 'b', 'c' }, { 'd', 'e', 'f' }, { 'g', 'h', 'i' } };
@@ -3234,16 +2845,6 @@ class CharMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testCopyRegion_Shape3By3() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'A', 'B', 'C' }, { 'D', 'E', 'F' }, { 'G', 'H', 'I' } });
-            CharMatrix submatrix = m.copyRegion(0, 2, 1, 3);
-            assertEquals(2, submatrix.rowCount());
-            assertEquals(2, submatrix.columnCount());
-            assertEquals('B', submatrix.get(0, 0));
-            assertEquals('F', submatrix.get(1, 1));
-        }
-
-        @Test
         public void testCopyRegion_Shape3By3_LowerRightRegion() {
             CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b', 'c' }, { 'd', 'e', 'f' }, { 'g', 'h', 'i' } });
             CharMatrix copy = m.copyRegion(1, 3, 1, 3);
@@ -3253,19 +2854,6 @@ class CharMatrixTest extends MatrixTestSupport {
             assertEquals('f', copy.get(0, 1));
             assertEquals('h', copy.get(1, 0));
             assertEquals('i', copy.get(1, 1));
-        }
-
-        @Test
-        public void testCopy_Region() {
-            CharMatrix matrix = CharMatrix.wrap(new char[][] { { 'a', 'b', 'c' }, { 'd', 'e', 'f' }, { 'g', 'h', 'i' } });
-            CharMatrix sub = matrix.copyRegion(0, 2, 1, 3);
-            // Result: [['b', 'c'], ['e', 'f']]
-            assertEquals(2, sub.rowCount());
-            assertEquals(2, sub.columnCount());
-            assertEquals('b', sub.get(0, 0));
-            assertEquals('c', sub.get(0, 1));
-            assertEquals('e', sub.get(1, 0));
-            assertEquals('f', sub.get(1, 1));
         }
 
         @Test
@@ -3282,13 +2870,6 @@ class CharMatrixTest extends MatrixTestSupport {
             CharMatrix m = CharMatrix.wrap(new char[][] { { 'A', 'B' }, { 'C', 'D' } });
             assertThrows(IndexOutOfBoundsException.class, () -> m.copyRegion(0, 2, -1, 2));
             assertThrows(IndexOutOfBoundsException.class, () -> m.copyRegion(0, 2, 0, 3));
-        }
-
-        @Test
-        public void testCopyRegion_InvalidRange() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.copyRegion(0, 1, -1, 1));
-            assertThrows(IndexOutOfBoundsException.class, () -> m.copyRegion(0, 1, 0, 3));
         }
     }
 
@@ -3762,88 +3343,6 @@ class CharMatrixTest extends MatrixTestSupport {
     }
 
     @Nested
-    class FlipVerticallyInPlaceTests {
-
-        @Test
-        public void testReverseV() {
-            char[][] a = { { 'a', 'b' }, { 'c', 'd' }, { 'e', 'f' } };
-            CharMatrix matrix = CharMatrix.wrap(a);
-
-            matrix.flipVerticallyInPlace();
-            Assertions.assertEquals('e', matrix.get(0, 0));
-            Assertions.assertEquals('f', matrix.get(0, 1));
-            Assertions.assertEquals('c', matrix.get(1, 0));
-            Assertions.assertEquals('a', matrix.get(2, 0));
-        }
-
-        @Test
-        public void testFlipVerticallyInPlace_Shape3By2() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'A', 'B' }, { 'C', 'D' }, { 'E', 'F' } });
-            m.flipVerticallyInPlace();
-            assertEquals('E', m.get(0, 0));
-            assertEquals('F', m.get(0, 1));
-            assertEquals('C', m.get(1, 0));
-            assertEquals('A', m.get(2, 0));
-        }
-
-        @Test
-        public void testFlipVerticallyInPlace_Shape2By2() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' } });
-            m.flipVerticallyInPlace();
-            assertEquals('c', m.get(0, 0));
-            assertEquals('d', m.get(0, 1));
-            assertEquals('a', m.get(1, 0));
-            assertEquals('b', m.get(1, 1));
-        }
-
-        @Test
-        public void testFlipVerticallyInPlace_Shape3By2_ArrayValues() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' }, { 'e', 'f' } });
-            m.flipVerticallyInPlace();
-            assertArrayEquals(new char[] { 'e', 'c', 'a' }, m.columnCopy(0));
-            assertArrayEquals(new char[] { 'f', 'd', 'b' }, m.columnCopy(1));
-        }
-
-        @Test
-        public void testFlipVerticallyInPlace() {
-            CharMatrix matrix = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' }, { 'e', 'f' } });
-            matrix.flipVerticallyInPlace();
-            // matrix is now [['e', 'f'], ['c', 'd'], ['a', 'b']]
-            assertArrayEquals(new char[] { 'e', 'f' }, matrix.rowView(0));
-            assertArrayEquals(new char[] { 'c', 'd' }, matrix.rowView(1));
-            assertArrayEquals(new char[] { 'a', 'b' }, matrix.rowView(2));
-        }
-
-        @Test
-        public void testFlipInPlaceVertically() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' }, { 'e', 'f' } });
-            m.flipVerticallyInPlace();
-            assertEquals('e', m.get(0, 0));
-            assertEquals('f', m.get(0, 1));
-            assertEquals('c', m.get(1, 0));
-            assertEquals('d', m.get(1, 1));
-            assertEquals('a', m.get(2, 0));
-            assertEquals('b', m.get(2, 1));
-        }
-
-        @Test
-        public void testFlipVerticallyInPlace_SingleColumn() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a' }, { 'b' }, { 'c' } });
-            m.flipVerticallyInPlace();
-            assertArrayEquals(new char[] { 'c', 'b', 'a' }, m.columnCopy(0));
-        }
-
-        @Test
-        public void testFlipInPlaceVertically_SingleRow() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b', 'c' } });
-            m.flipVerticallyInPlace();
-            assertEquals('a', m.get(0, 0));
-            assertEquals('b', m.get(0, 1));
-            assertEquals('c', m.get(0, 2));
-        }
-    }
-
-    @Nested
     class FlipHorizontallyTests {
 
         @Test
@@ -3855,28 +3354,6 @@ class CharMatrixTest extends MatrixTestSupport {
             Assertions.assertEquals('c', flipped.get(0, 0));
             Assertions.assertEquals('a', flipped.get(0, 2));
             Assertions.assertEquals('a', matrix.get(0, 0)); // original unchanged
-        }
-
-        @Test
-        public void testFlipHorizontally_Shape2By3() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'A', 'B', 'C' }, { 'D', 'E', 'F' } });
-            CharMatrix flipped = m.flipHorizontally();
-            assertEquals('C', flipped.get(0, 0));
-            assertEquals('B', flipped.get(0, 1));
-            assertEquals('A', flipped.get(0, 2));
-
-            // Original unchanged
-            assertEquals('A', m.get(0, 0));
-        }
-
-        @Test
-        public void testFlipHorizontally_Shape2By3_ReversesFirstRowAndPreservesSource() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b', 'c' }, { 'd', 'e', 'f' } });
-            CharMatrix flipped = m.flipHorizontally();
-            assertEquals('c', flipped.get(0, 0));
-            assertEquals('b', flipped.get(0, 1));
-            assertEquals('a', flipped.get(0, 2));
-            assertEquals('a', m.get(0, 0));
         }
 
         @Test
@@ -3920,18 +3397,6 @@ class CharMatrixTest extends MatrixTestSupport {
             Assertions.assertEquals('e', flipped.get(0, 0));
             Assertions.assertEquals('a', flipped.get(2, 0));
             Assertions.assertEquals('a', matrix.get(0, 0)); // original unchanged
-        }
-
-        @Test
-        public void testFlipVertically_Shape3By2() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'A', 'B' }, { 'C', 'D' }, { 'E', 'F' } });
-            CharMatrix flipped = m.flipVertically();
-            assertEquals('E', flipped.get(0, 0));
-            assertEquals('C', flipped.get(1, 0));
-            assertEquals('A', flipped.get(2, 0));
-
-            // Original unchanged
-            assertEquals('A', m.get(0, 0));
         }
 
         @Test
@@ -4316,22 +3781,6 @@ class CharMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRepeatElements_RepeatsCellsTwiceVerticallyAndThreeTimesHorizontally() {
-            CharMatrix matrix = CharMatrix.wrap(new char[][] { { 'a', 'b' } });
-            CharMatrix repeated = matrix.repeatElements(2, 3);
-            // Result: [['a', 'a', 'a', 'b', 'b', 'b'], ['a', 'a', 'a', 'b', 'b', 'b']]
-            assertEquals(2, repeated.rowCount());
-            assertEquals(6, repeated.columnCount());
-            assertEquals('a', repeated.get(0, 0));
-            assertEquals('a', repeated.get(0, 1));
-            assertEquals('a', repeated.get(0, 2));
-            assertEquals('b', repeated.get(0, 3));
-            assertEquals('b', repeated.get(0, 4));
-            assertEquals('b', repeated.get(0, 5));
-            assertEquals('a', repeated.get(1, 0));
-        }
-
-        @Test
         public void testRepeatElements_UnitRepetitionReturnsIndependentMatrix() {
             final var matrix = CharMatrix.wrap(new char[][] { { (char) 1, (char) 2 }, { (char) 3, (char) 4 } });
             final var result = matrix.repeatElements(1, 1);
@@ -4373,18 +3822,17 @@ class CharMatrixTest extends MatrixTestSupport {
             assertEquals('b', repeated.get(0, 1));
         }
 
-        @Test
-        public void testRepeatElements_InvalidArguments() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'A', 'B' } });
-            assertThrows(IllegalArgumentException.class, () -> m.repeatElements(0, 1));
-            assertThrows(IllegalArgumentException.class, () -> m.repeatElements(1, 0));
-        }
+        @ParameterizedTest
+        @ValueSource(ints = { 8, 9, 67 })
+        public void testRepeatElements_WideRepetitionsKeepZeroRunsAndOwnEveryRow(final int repeat) {
+            final char[] row = { 0, 'A', 0, 0, Character.MAX_VALUE, 0 };
+            final CharMatrix result = CharMatrix.wrap(row).repeatElements(2, repeat);
+            assertNotSame(result.rowView(0), result.rowView(1));
 
-        @Test
-        public void testRepeatElements_InvalidRepeats() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a' } });
-            assertThrows(IllegalArgumentException.class, () -> m.repeatElements(0, 1));
-            assertThrows(IllegalArgumentException.class, () -> m.repeatElements(1, 0));
+            for (int j = 0; j < row.length * repeat; j++) {
+                assertEquals(row[j / repeat], result.get(0, j));
+                assertEquals(row[j / repeat], result.get(1, j));
+            }
         }
 
         @ParameterizedTest
@@ -4766,14 +4214,6 @@ class CharMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testStackVertically_DifferentCols() {
-            CharMatrix m1 = CharMatrix.wrap(new char[][] { { 'a', 'b' } });
-            CharMatrix m2 = CharMatrix.wrap(new char[][] { { 'c', 'd', 'e' } });
-            assertThrows(IllegalArgumentException.class, () -> m1.stackVertically(m2));
-        }
-
-        // Bug fix: CharMatrix.matrixMultiply() had an unnecessary (char) cast on each intermediate
-        @Test
         public void testCharMatrixStackAndMultiplyRejectNullMatrix() {
             CharMatrix matrix = CharMatrix.wrap(new char[][] { { 'a', 'b' } });
             assertThrows(IllegalArgumentException.class, () -> matrix.stackVertically(null));
@@ -4848,25 +4288,6 @@ class CharMatrixTest extends MatrixTestSupport {
         public void testStackHorizontally_DifferentRows() {
             CharMatrix m1 = CharMatrix.wrap(new char[][] { { 'a', 'b' } });
             CharMatrix m2 = CharMatrix.wrap(new char[][] { { 'c', 'd' }, { 'e', 'f' } });
-            assertThrows(IllegalArgumentException.class, () -> m1.stackHorizontally(m2));
-        }
-
-        @Test
-        public void testStackHorizontally() {
-            CharMatrix a = CharMatrix.wrap(new char[][] { { 'a' }, { 'b' } });
-            CharMatrix b = CharMatrix.wrap(new char[][] { { 'c' }, { 'd' } });
-            CharMatrix stacked = a.stackHorizontally(b);
-            // Result: [['a', 'c'], ['b', 'd']]
-            assertEquals('a', stacked.get(0, 0));
-            assertEquals('c', stacked.get(0, 1));
-            assertEquals('b', stacked.get(1, 0));
-            assertEquals('d', stacked.get(1, 1));
-        }
-
-        @Test
-        public void testStackHorizontally_InvalidRows() {
-            CharMatrix m1 = CharMatrix.wrap(new char[][] { { 'a' } });
-            CharMatrix m2 = CharMatrix.wrap(new char[][] { { 'b' }, { 'c' } });
             assertThrows(IllegalArgumentException.class, () -> m1.stackHorizontally(m2));
         }
 
@@ -4963,6 +4384,97 @@ class CharMatrixTest extends MatrixTestSupport {
                 Matrices.setParallelMode(previous);
             }
         }
+
+        @Test
+        public void testAdd_ShapeMismatchMessageNamesOperation() {
+            final CharMatrix row = CharMatrix.wrap(new char[][] { { 'a', 'b' } });
+            final CharMatrix column = CharMatrix.wrap(new char[][] { { 'a' }, { 'b' } });
+            assertEquals("Cannot add matrices with different shapes: this is 1x2 but other is 2x1",
+                    assertThrows(IllegalArgumentException.class, () -> row.add(column)).getMessage());
+        }
+    }
+
+    @Nested
+    class AddWidenedTests {
+
+        @Test
+        public void testAddWidened_ShapeMismatchMessageNamesOperation() {
+            final CharMatrix row = CharMatrix.wrap(new char[][] { { 'a', 'b' } });
+            final CharMatrix column = CharMatrix.wrap(new char[][] { { 'a' }, { 'b' } });
+            assertEquals("Cannot add matrices with different shapes: this is 1x2 but other is 2x1",
+                    assertThrows(IllegalArgumentException.class, () -> row.addWidened(column)).getMessage());
+        }
+
+        @Test
+        public void testAddWidened_RejectsNullBeforeShape() {
+            final CharMatrix matrix = CharMatrix.wrap(new char[][] { { 'a' } });
+            assertThrows(IllegalArgumentException.class, () -> matrix.addWidened(null));
+        }
+
+        @ParameterizedTest
+        @EnumSource(value = ParallelMode.class, names = { "FORCE_OFF", "FORCE_ON" })
+        public void testAddWidened_AcceptsEqualShapesIncludingEmpty(final ParallelMode mode) {
+            Matrices.setParallelMode(mode);
+
+            assertEquals(IntMatrix.empty(), CharMatrix.empty().addWidened(CharMatrix.empty()));
+
+            final CharMatrix a = CharMatrix.wrap(new char[][] { { 'd', 'e' } });
+            final CharMatrix b = CharMatrix.wrap(new char[][] { { 1, 2 } });
+            assertArrayEquals(new int[] { 'e', 'g' }, a.addWidened(b).rowCopy(0));
+        }
+
+        @Test
+        public void testAddWidened_ExceedingCharMaxAndEmptySingleton() {
+            final CharMatrix a = CharMatrix.wrap(new char[][] { { (char) 40_000, (char) 10 }, { (char) 5, (char) 60_000 } });
+            final CharMatrix b = CharMatrix.wrap(new char[][] { { (char) 30_000, (char) 20 }, { (char) 5, (char) 5_535 } });
+            assertEquals(IntMatrix.wrap(new int[][] { { 70_000, 30 }, { 10, 65_535 } }), a.addWidened(b));
+            assertSame(IntMatrix.empty(), CharMatrix.empty().addWidened(CharMatrix.empty()));
+        }
+    }
+
+    @Nested
+    class AddExactTests {
+
+        @Test
+        public void testAddExact_ShapeMismatchMessageNamesOperation() {
+            final CharMatrix row = CharMatrix.wrap(new char[][] { { 'a', 'b' } });
+            final CharMatrix column = CharMatrix.wrap(new char[][] { { 'a' }, { 'b' } });
+            assertEquals("Cannot add matrices with different shapes: this is 1x2 but other is 2x1",
+                    assertThrows(IllegalArgumentException.class, () -> row.addExact(column)).getMessage());
+        }
+
+        @Test
+        public void testAddExact_RejectsNullBeforeShape() {
+            final CharMatrix matrix = CharMatrix.wrap(new char[][] { { 'a' } });
+            assertThrows(IllegalArgumentException.class, () -> matrix.addExact(null));
+        }
+
+        @ParameterizedTest
+        @EnumSource(value = ParallelMode.class, names = { "FORCE_OFF", "FORCE_ON" })
+        public void testAddExact_AcceptsEqualShapesIncludingEmpty(final ParallelMode mode) {
+            Matrices.setParallelMode(mode);
+
+            assertEquals(3, CharMatrix.wrap(new char[0][0]).copy().resize(0, 3).addExact(CharMatrix.empty().resize(0, 3)).columnCount());
+
+            final CharMatrix a = CharMatrix.wrap(new char[][] { { 'd', 'e' } });
+            final CharMatrix b = CharMatrix.wrap(new char[][] { { 1, 2 } });
+            assertArrayEquals(new char[] { 'e', 'g' }, a.addExact(b).rowCopy(0));
+        }
+
+        @Test
+        public void testAddExact_OverflowParallelParityAndEmptySingleton() {
+            final CharMatrix a = CharMatrix.wrap(new char[][] { { (char) 40_000, (char) 10 }, { (char) 5, (char) 60_000 } });
+            final CharMatrix b = CharMatrix.wrap(new char[][] { { (char) 30_000, (char) 20 }, { (char) 5, (char) 5_535 } });
+            assertThrows(ArithmeticException.class, () -> a.addExact(b));
+
+            final CharMatrix exactLeft = CharMatrix.wrap(new char[][] { { (char) 100, (char) 200 }, { (char) 300, (char) 400 } });
+            final CharMatrix exactRight = CharMatrix.wrap(new char[][] { { (char) 10, (char) 20 }, { (char) 30, (char) 40 } });
+            for (final ParallelMode mode : new ParallelMode[] { ParallelMode.FORCE_OFF, ParallelMode.FORCE_ON }) {
+                assertEquals(CharMatrix.wrap(new char[][] { { (char) 110, (char) 220 }, { (char) 330, (char) 440 } }),
+                        under(mode, () -> exactLeft.addExact(exactRight)));
+            }
+            assertSame(CharMatrix.empty(), CharMatrix.empty().addExact(CharMatrix.empty()));
+        }
     }
 
     @Nested
@@ -4985,9 +4497,6 @@ class CharMatrixTest extends MatrixTestSupport {
             Assertions.assertThrows(IllegalArgumentException.class, () -> matrixA.subtract(differentShape));
         }
 
-        // Regression: matrixMultiply must build its result via CharMatrix.wrap(result) (not the raw
-        // constructor) so an empty product yields the shared EMPTY singleton, and must call
-        // checkNonNegativeShape before allocation for consistency with the other
         @Test
         public void testSubtract_Shape2By2() {
             CharMatrix m1 = CharMatrix.wrap(new char[][] { { 'E', 'F' }, { 'G', 'H' } });
@@ -5041,6 +4550,95 @@ class CharMatrixTest extends MatrixTestSupport {
                 assertEquals(CharMatrix.wrap(new char[][] { { (char) 1, (char) 2, (char) 3 }, { (char) 4, (char) 5, (char) 6 } }), right);
             } finally {
                 Matrices.setParallelMode(previous);
+            }
+        }
+
+        @Test
+        public void testSubtract_ShapeMismatchMessageNamesOperation() {
+            final CharMatrix row = CharMatrix.wrap(new char[][] { { 'a', 'b' } });
+            final CharMatrix column = CharMatrix.wrap(new char[][] { { 'a' }, { 'b' } });
+            assertEquals("Cannot subtract matrices with different shapes: this is 1x2 but other is 2x1",
+                    assertThrows(IllegalArgumentException.class, () -> row.subtract(column)).getMessage());
+        }
+    }
+
+    @Nested
+    class SubtractWidenedTests {
+
+        @Test
+        public void testSubtractWidened_ShapeMismatchMessageNamesOperation() {
+            final CharMatrix row = CharMatrix.wrap(new char[][] { { 'a', 'b' } });
+            final CharMatrix column = CharMatrix.wrap(new char[][] { { 'a' }, { 'b' } });
+            assertEquals("Cannot subtract matrices with different shapes: this is 1x2 but other is 2x1",
+                    assertThrows(IllegalArgumentException.class, () -> row.subtractWidened(column)).getMessage());
+        }
+
+        @Test
+        public void testSubtractWidened_RejectsNullBeforeShape() {
+            final CharMatrix matrix = CharMatrix.wrap(new char[][] { { 'a' } });
+            assertThrows(IllegalArgumentException.class, () -> matrix.subtractWidened(null));
+        }
+
+        @ParameterizedTest
+        @EnumSource(value = ParallelMode.class, names = { "FORCE_OFF", "FORCE_ON" })
+        public void testSubtractWidened_AcceptsEqualShapesIncludingEmpty(final ParallelMode mode) {
+            Matrices.setParallelMode(mode);
+
+            assertEquals(2, CharMatrix.wrap(new char[2][0]).subtractWidened(CharMatrix.wrap(new char[2][0])).rowCount());
+
+            final CharMatrix a = CharMatrix.wrap(new char[][] { { 'd', 'e' } });
+            final CharMatrix b = CharMatrix.wrap(new char[][] { { 1, 2 } });
+            assertArrayEquals(new int[] { 'c', 'c' }, a.subtractWidened(b).rowCopy(0));
+        }
+
+        @Test
+        public void testSubtractWidened_PreservesNegativeDifferences() {
+            final CharMatrix a = CharMatrix.wrap(new char[][] { { (char) 40_000, (char) 10 }, { (char) 5, (char) 60_000 } });
+            final CharMatrix b = CharMatrix.wrap(new char[][] { { (char) 30_000, (char) 20 }, { (char) 5, (char) 5_535 } });
+            assertEquals(IntMatrix.wrap(new int[][] { { 10_000, -10 }, { 0, 54_465 } }), a.subtractWidened(b));
+        }
+    }
+
+    @Nested
+    class SubtractExactTests {
+
+        @Test
+        public void testSubtractExact_ShapeMismatchMessageNamesOperation() {
+            final CharMatrix row = CharMatrix.wrap(new char[][] { { 'a', 'b' } });
+            final CharMatrix column = CharMatrix.wrap(new char[][] { { 'a' }, { 'b' } });
+            assertEquals("Cannot subtract matrices with different shapes: this is 1x2 but other is 2x1",
+                    assertThrows(IllegalArgumentException.class, () -> row.subtractExact(column)).getMessage());
+        }
+
+        @Test
+        public void testSubtractExact_RejectsNullBeforeShape() {
+            final CharMatrix matrix = CharMatrix.wrap(new char[][] { { 'a' } });
+            assertThrows(IllegalArgumentException.class, () -> matrix.subtractExact(null));
+        }
+
+        @ParameterizedTest
+        @EnumSource(value = ParallelMode.class, names = { "FORCE_OFF", "FORCE_ON" })
+        public void testSubtractExact_AcceptsEqualShapesIncludingEmpty(final ParallelMode mode) {
+            Matrices.setParallelMode(mode);
+
+            assertEquals(CharMatrix.empty(), CharMatrix.empty().subtractExact(CharMatrix.empty()));
+
+            final CharMatrix a = CharMatrix.wrap(new char[][] { { 'd', 'e' } });
+            final CharMatrix b = CharMatrix.wrap(new char[][] { { 1, 2 } });
+            assertArrayEquals(new char[] { 'c', 'c' }, a.subtractExact(b).rowCopy(0));
+        }
+
+        @Test
+        public void testSubtractExact_UnderflowAndParallelParity() {
+            final CharMatrix a = CharMatrix.wrap(new char[][] { { (char) 40_000, (char) 10 }, { (char) 5, (char) 60_000 } });
+            final CharMatrix b = CharMatrix.wrap(new char[][] { { (char) 30_000, (char) 20 }, { (char) 5, (char) 5_535 } });
+            assertThrows(ArithmeticException.class, () -> a.subtractExact(b));
+
+            final CharMatrix exactLeft = CharMatrix.wrap(new char[][] { { (char) 100, (char) 200 }, { (char) 300, (char) 400 } });
+            final CharMatrix exactRight = CharMatrix.wrap(new char[][] { { (char) 10, (char) 20 }, { (char) 30, (char) 40 } });
+            for (final ParallelMode mode : new ParallelMode[] { ParallelMode.FORCE_OFF, ParallelMode.FORCE_ON }) {
+                assertEquals(CharMatrix.wrap(new char[][] { { (char) 90, (char) 180 }, { (char) 270, (char) 360 } }),
+                        under(mode, () -> exactLeft.subtractExact(exactRight)));
             }
         }
     }
@@ -5197,6 +4795,331 @@ class CharMatrixTest extends MatrixTestSupport {
             CharMatrix b = CharMatrix.wrap(new char[][] { { 'x', 'y' } });
 
             assertThrows(IllegalArgumentException.class, () -> a.matrixMultiply(b));
+        }
+
+        @Test
+        public void testMatrixMultiply_WideRightOperandCrossesCharTileThreshold() {
+            final char[][] wideCharRight = new char[2][8_300];
+            Arrays.fill(wideCharRight[0], (char) 2);
+            Arrays.fill(wideCharRight[1], (char) 3);
+            final CharMatrix wideCharProduct = CharMatrix.wrap(new char[][] { { (char) 5, (char) 7 } }).matrixMultiply(CharMatrix.wrap(wideCharRight));
+            assertEquals((char) 31, wideCharProduct.get(0, 0));
+            assertEquals((char) 31, wideCharProduct.get(0, 8_299));
+        }
+
+        @Test
+        public void testMatrixMultiply_PackedVectorWraparoundAcrossChunkBoundary() {
+            final char[][] cWrapLeft = new char[3][2049];
+            final char[][] cWrapRight = new char[2049][1];
+            for (int k = 0; k < 2049; k++) {
+                cWrapLeft[0][k] = 50;
+                cWrapLeft[1][k] = (char) (k & 7);
+                cWrapLeft[2][k] = 100;
+                cWrapRight[k][0] = 3;
+            }
+            final CharMatrix cWrapProd = CharMatrix.wrap(cWrapLeft).matrixMultiply(CharMatrix.wrap(cWrapRight));
+            assertEquals((char) (2049 * 50 * 3), cWrapProd.get(0, 0));
+            assertEquals((char) (2049 * 100 * 3), cWrapProd.get(2, 0));
+        }
+    }
+
+    @Nested
+    class MatrixMultiplyWidenedTests {
+
+        @ParameterizedTest
+        @EnumSource(value = ParallelMode.class, names = { "FORCE_OFF", "FORCE_ON" })
+        public void testMatrixMultiplyWidened_MatchesReferenceOnPlainAndStripMinedPaths(final ParallelMode mode) {
+            final Random random = new Random(31L);
+            Matrices.setParallelMode(mode);
+
+            for (final int[] shape : new int[][] { { 3, 4, 5 }, { 2, 3, 8200 }, { 1, 1, 9000 }, { 5, 1, 3 }, { 2, 5, 4100 } }) {
+                final CharMatrix left = randomCharMatrix(random, shape[0], shape[1], 65536);
+                final CharMatrix right = randomCharMatrix(random, shape[1], shape[2], 65536);
+                final long[][] expected = referenceCharProduct(left, right);
+
+                final CharMatrix wrapped = left.matrixMultiply(right);
+                final LongMatrix widened = left.matrixMultiplyWidened(right);
+
+                for (int i = 0; i < shape[0]; i++) {
+                    assertArrayEquals(expected[i], widened.rowView(i), "widened row " + i + " " + mode);
+
+                    final char[] expectedWrapped = new char[shape[2]];
+
+                    for (int j = 0; j < shape[2]; j++) {
+                        expectedWrapped[j] = (char) expected[i][j];
+                    }
+
+                    assertArrayEquals(expectedWrapped, wrapped.rowView(i), "wrapped row " + i + " " + mode);
+                }
+            }
+        }
+
+        @Test
+        public void testMatrixMultiplyWidened_WrapsAndWidensWhenIntProductOverflows() {
+            // The Javadoc's example: 46341 * 46341 overflows int, yet the char product still wraps modulo 65536.
+            assertTrue((long) 46341 * 46341 > Integer.MAX_VALUE);
+
+            final CharMatrix factor = CharMatrix.wrap(new char[][] { { (char) 46341 } });
+            assertEquals((char) (46341L * 46341L), factor.matrixMultiply(factor).get(0, 0));
+            assertEquals(46341L * 46341L, factor.matrixMultiplyWidened(factor).get(0, 0));
+            assertThrows(ArithmeticException.class, () -> factor.matrixMultiplyExact(factor));
+        }
+
+        @Test
+        public void testMatrixMultiplyWidened_ParallelParityMaxValuesAndEmptySingleton() {
+            final CharMatrix exactLeft = CharMatrix.wrap(new char[][] { { (char) 100, (char) 200 }, { (char) 300, (char) 400 } });
+            final CharMatrix exactRight = CharMatrix.wrap(new char[][] { { (char) 10, (char) 20 }, { (char) 30, (char) 40 } });
+            for (final ParallelMode mode : new ParallelMode[] { ParallelMode.FORCE_OFF, ParallelMode.FORCE_ON }) {
+                assertEquals(LongMatrix.wrap(new long[][] { { 7_000L, 10_000L }, { 15_000L, 22_000L } }),
+                        under(mode, () -> exactLeft.matrixMultiplyWidened(exactRight)));
+            }
+
+            final CharMatrix maxChars = CharMatrix.wrap(new char[][] { { '\uFFFF', '\uFFFF' } });
+            final CharMatrix maxCol = CharMatrix.wrap(new char[][] { { '\uFFFF' }, { '\uFFFF' } });
+            assertEquals(2L * 65_535L * 65_535L, under(ParallelMode.FORCE_ON, () -> maxChars.matrixMultiplyWidened(maxCol)).get(0, 0));
+            assertSame(LongMatrix.empty(), CharMatrix.empty().matrixMultiplyWidened(CharMatrix.empty()));
+        }
+    }
+
+    @Nested
+    class MatrixMultiplyExactTests {
+
+        private static final int[] VECTOR_ROWS = { 2, 15, 16, 17, 100 };
+        private static final int[] VECTOR_INNER = { 255, 256, 257, 2048, 2049, 9000 };
+
+        private CharMatrix multiplyExact(final ParallelMode mode, final CharMatrix left, final CharMatrix right) {
+            return Matrices.callWithParallelMode(mode, () -> left.matrixMultiplyExact(right));
+        }
+
+        private void assertOverflow(final long sum, final ParallelMode mode, final char[][] left, final char[][] right, final String label) {
+            final ArithmeticException e = assertThrows(ArithmeticException.class, () -> multiplyExact(mode, CharMatrix.wrap(left), CharMatrix.wrap(right)),
+                    label);
+
+            // A parallel stream may rethrow a copy that carries the original as its cause.
+            final Throwable original = e.getCause() instanceof ArithmeticException ? e.getCause() : e;
+            assertEquals("char overflow: " + sum, original.getMessage(), label);
+        }
+
+        @ParameterizedTest
+        @EnumSource(value = ParallelMode.class, names = { "FORCE_OFF", "FORCE_ON" })
+        public void testMatrixMultiplyExact_AgreesWithWidenedOrThrowsOverflow(final ParallelMode mode) {
+            final Random random = new Random(3131L);
+            Matrices.setParallelMode(mode);
+
+            for (int trial = 0; trial < 40; trial++) {
+                final int rows = 1 + random.nextInt(6);
+                final int inner = 1 + random.nextInt(5);
+                final int columns = 1 + random.nextInt(trial % 4 == 0 ? 3000 : 40);
+                final CharMatrix left = randomCharMatrix(random, rows, inner, 1 + random.nextInt(400));
+                final CharMatrix right = randomCharMatrix(random, inner, columns, 1 + random.nextInt(400));
+                final LongMatrix widened = left.matrixMultiplyWidened(right);
+                boolean fits = true;
+
+                for (int i = 0; i < rows && fits; i++) {
+                    for (final long value : widened.rowView(i)) {
+                        if (value > Character.MAX_VALUE) {
+                            fits = false;
+                            break;
+                        }
+                    }
+                }
+
+                if (fits) {
+                    final CharMatrix exact = left.matrixMultiplyExact(right);
+
+                    for (int i = 0; i < rows; i++) {
+                        for (int j = 0; j < columns; j++) {
+                            assertEquals(widened.get(i, j), exact.get(i, j), mode + " " + i + "," + j);
+                        }
+                    }
+                } else {
+                    final ArithmeticException failure = assertThrows(ArithmeticException.class, () -> left.matrixMultiplyExact(right));
+                    assertTrue(failure.getMessage().startsWith("char overflow: "), failure.getMessage());
+                }
+            }
+        }
+
+        @Test
+        public void testMatrixMultiplyExact_VectorProductsMatchReferenceAroundPackingThresholds() {
+            final Random rnd = new Random(32);
+
+            for (final int rows : VECTOR_ROWS) {
+                for (final int inner : VECTOR_INNER) {
+                    // Every right-hand value takes part in a sum that stays within the char range.
+                    final char[][] right = new char[inner][1];
+                    for (final char[] row : right) {
+                        row[0] = (char) rnd.nextInt(4);
+                    }
+                    right[inner - 1][0] = 1;
+
+                    final char[][] left = new char[rows][inner];
+                    final int[] expected = new int[rows];
+                    for (int i = 0; i < rows; i++) {
+                        // Row 1 stays zero. The last cell brings the other sums to at least 32,768.
+                        if (i != 1) {
+                            for (int k = 0; k < inner - 1; k++) {
+                                left[i][k] = (char) rnd.nextInt(3);
+                                expected[i] += left[i][k] * right[k][0];
+                            }
+
+                            final int target = i == 0 ? Character.MAX_VALUE : Math.max(expected[i], 32768 + i);
+                            left[i][inner - 1] = (char) (target - expected[i]);
+                            expected[i] = target;
+                        }
+                    }
+
+                    for (final ParallelMode mode : ParallelMode.values()) {
+                        final CharMatrix product = multiplyExact(mode, CharMatrix.wrap(left), CharMatrix.wrap(right));
+                        final String label = mode + " " + rows + " x " + inner;
+
+                        assertEquals(rows, product.rowCount(), label);
+                        assertEquals(1, product.columnCount(), label);
+
+                        for (int i = 0; i < rows; i++) {
+                            assertEquals(expected[i], product.get(i, 0), label + " row " + i);
+                        }
+
+                        assertNotSame(product.rowView(0), product.rowView(1), label);
+                    }
+                }
+            }
+        }
+
+        @Test
+        public void testMatrixMultiplyExact_VectorProductsReportOverflowInAnyRow() {
+            for (final int rows : VECTOR_ROWS) {
+                for (final int inner : VECTOR_INNER) {
+                    final char[][] right = new char[inner][1];
+                    right[0][0] = Character.MAX_VALUE;
+                    right[inner - 1][0] = Character.MAX_VALUE;
+
+                    for (final int badRow : new int[] { 0, rows / 2, rows - 1 }) {
+                        final char[][] left = new char[rows][inner];
+
+                        for (final ParallelMode mode : ParallelMode.values()) {
+                            final String label = mode + " " + rows + " x " + inner + " bad row " + badRow;
+
+                            left[badRow][0] = 0;
+                            left[badRow][inner - 1] = 2;
+                            assertOverflow(131070L, mode, left, right, label);
+
+                            // Each product exceeds the int range.
+                            left[badRow][0] = Character.MAX_VALUE;
+                            left[badRow][inner - 1] = Character.MAX_VALUE;
+                            assertOverflow(2 * 65535L * 65535L, mode, left, right, label);
+                        }
+                    }
+                }
+            }
+        }
+
+        @Test
+        public void testMatrixMultiplyExact_SequentialVectorProductsReportFirstOverflow() {
+            for (final int inner : VECTOR_INNER) {
+                final char[][] left = new char[20][inner];
+                final char[][] right = new char[inner][1];
+                right[inner - 1][0] = 2;
+                left[7][inner - 1] = 40000;
+                left[8][inner - 1] = 50000;
+
+                assertOverflow(80000L, ParallelMode.FORCE_OFF, left, right, "20 x " + inner);
+            }
+        }
+
+        @ParameterizedTest
+        @EnumSource(ParallelMode.class)
+        public void testMatrixMultiplyExact_UnsignedScalarProductsNarrowAfterFullDotProduct(final ParallelMode mode) {
+            Matrices.setParallelMode(mode);
+            final Random random = new Random(729);
+
+            for (final int width : new int[] { 1, 2, 2048, 2049, 8193 }) {
+                final char[] row = new char[width];
+                final char[][] column = new char[width][1];
+                final CharMatrix left = CharMatrix.wrap(row);
+                final CharMatrix right = CharMatrix.wrap(column);
+
+                long expected = 0;
+                for (int k = width / 3; k < width; k++) {
+                    row[k] = k == width - 1 ? Character.MAX_VALUE : (char) random.nextInt();
+                    column[k][0] = k == width - 1 ? Character.MAX_VALUE : (char) random.nextInt();
+                    expected += (long) row[k] * column[k][0];
+                }
+
+                assertEquals((char) expected, left.matrixMultiply(right).get(0, 0));
+                assertEquals(expected, left.matrixMultiplyWidened(right).get(0, 0));
+                final ArithmeticException overflow = assertThrows(ArithmeticException.class, () -> left.matrixMultiplyExact(right));
+                assertEquals("char overflow: " + expected, overflow.getMessage());
+            }
+        }
+
+        @ParameterizedTest
+        @EnumSource(ParallelMode.class)
+        public void testMatrixMultiplyExact_VectorsHandleZeroRowsAndOverflowInLaterRows(final ParallelMode mode) {
+            Matrices.setParallelMode(mode);
+
+            for (final int width : new int[] { 2, 2048, 2049 }) {
+                final char[][] column = new char[width][1];
+                column[0][0] = Character.MAX_VALUE;
+                column[width - 1][0] = 1;
+                final CharMatrix right = CharMatrix.wrap(column);
+
+                for (final int rows : new int[] { 1, 2, 5 }) {
+                    final CharMatrix left = CharMatrix.empty().resize(rows, width);
+                    left.set(rows - 1, 0, (char) 1);
+                    assertEquals(left.matrixMultiply(right), left.matrixMultiplyExact(right));
+
+                    left.set(rows - 1, width - 1, (char) 1);
+                    final ArithmeticException failure = assertThrows(ArithmeticException.class, () -> left.matrixMultiplyExact(right));
+                    assertEquals("char overflow: 65536", failure.getMessage());
+                }
+            }
+        }
+
+        @Test
+        public void testMatrixMultiplyExact_ParallelParityMaxValuesOverflowAndEmptySingleton() {
+            final CharMatrix exactLeft = CharMatrix.wrap(new char[][] { { (char) 100, (char) 200 }, { (char) 300, (char) 400 } });
+            final CharMatrix exactRight = CharMatrix.wrap(new char[][] { { (char) 10, (char) 20 }, { (char) 30, (char) 40 } });
+            for (final ParallelMode mode : new ParallelMode[] { ParallelMode.FORCE_OFF, ParallelMode.FORCE_ON }) {
+                assertEquals(CharMatrix.wrap(new char[][] { { (char) 7_000, (char) 10_000 }, { (char) 15_000, (char) 22_000 } }),
+                        under(mode, () -> exactLeft.matrixMultiplyExact(exactRight)));
+            }
+
+            final CharMatrix maxChars = CharMatrix.wrap(new char[][] { { '\uFFFF', '\uFFFF' } });
+            final CharMatrix maxCol = CharMatrix.wrap(new char[][] { { '\uFFFF' }, { '\uFFFF' } });
+            assertThrows(ArithmeticException.class, () -> maxChars.matrixMultiplyExact(maxCol));
+            assertSame(CharMatrix.empty(), CharMatrix.empty().matrixMultiplyExact(CharMatrix.empty()));
+        }
+
+        @Test
+        public void testMatrixMultiplyExact_OneByOneAndMatrixVectorPastChunkBoundary() {
+            assertEquals(CharMatrix.wrap(new char[][] { { 60_000 } }),
+                    CharMatrix.wrap(new char[][] { { 200 } }).matrixMultiplyExact(CharMatrix.wrap(new char[][] { { 300 } })));
+            assertThrows(ArithmeticException.class,
+                    () -> CharMatrix.wrap(new char[][] { { 300 } }).matrixMultiplyExact(CharMatrix.wrap(new char[][] { { 300 } })));
+
+            final char[][] cLeft = new char[5][2500];
+            final char[][] cVec = new char[2500][1];
+            for (int k = 0; k < 2500; k++) {
+                cVec[k][0] = (char) ((k % 3) + 1);
+                cLeft[0][k] = (char) (k % 2);
+                cLeft[1][k] = 0; // all-zero row
+                cLeft[2][k] = (char) ((k + 1) % 2);
+                cLeft[3][k] = (char) (k % 3);
+                cLeft[4][k] = (char) ((k % 2) + 1);
+            }
+            final CharMatrix cmLeft = CharMatrix.wrap(cLeft);
+            final CharMatrix cmVec = CharMatrix.wrap(cVec);
+            final CharMatrix cmVecPlain = cmLeft.matrixMultiply(cmVec);
+            final CharMatrix cmVecPlainPar = under(ParallelMode.FORCE_ON, () -> cmLeft.matrixMultiply(cmVec));
+            final LongMatrix cmVecWidened = cmLeft.matrixMultiplyWidened(cmVec);
+            final CharMatrix cmVecExact = cmLeft.matrixMultiplyExact(cmVec);
+            final CharMatrix cmVecPar = under(ParallelMode.FORCE_ON, () -> cmLeft.matrixMultiplyExact(cmVec));
+            assertEquals(cmVecPlain, cmVecPlainPar);
+            assertEquals(cmVecExact, cmVecPar);
+            for (int i = 0; i < 5; i++) {
+                assertEquals((char) cmVecWidened.get(i, 0), cmVecPlain.get(i, 0));
+                assertEquals(cmVecWidened.get(i, 0), cmVecExact.get(i, 0));
+            }
         }
     }
 
@@ -6299,6 +6222,12 @@ class CharMatrixTest extends MatrixTestSupport {
             assertThrows(IndexOutOfBoundsException.class, () -> m.columnMajorStream(0, 3));
             assertThrows(IndexOutOfBoundsException.class, () -> m.columnMajorStream(2, 1));
         }
+
+        @Test
+        public void testColumnMajorStream_TiledToArrayMatchesTransposeFlattenOnSquareMatrix() {
+            final CharMatrix cm = CharMatrix.random(80, 80, new Random(79));
+            assertArrayEquals(cm.transpose().flatten().toArray(), cm.columnMajorStream().toArray());
+        }
     }
 
     @Nested
@@ -6738,15 +6667,6 @@ class CharMatrixTest extends MatrixTestSupport {
     class ToMultilineStringTests {
 
         @Test
-        public void testToMultilineString_Shape2By2() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' } });
-            String result = m.toMultilineString();
-            assertNotNull(result);
-            assertTrue(result.contains("a"));
-            assertTrue(result.contains("d"));
-        }
-
-        @Test
         public void testToMultilineStringEmptyReturnsBracketString() {
             // Empty path returns "[]" directly.
             CharMatrix empty = CharMatrix.empty();
@@ -6773,40 +6693,6 @@ class CharMatrixTest extends MatrixTestSupport {
     }
 
     @Nested
-    class AppendElementForOutputTests {
-
-        @Test
-        public void testAppendToValidatesDestinationAndWrapsIOException() {
-            final CharMatrix matrix = CharMatrix.wrap(new char[][] { { 'a', '\n' } });
-            assertThrows(IllegalArgumentException.class, () -> matrix.appendTo(null));
-
-            final StringBuilder output = new StringBuilder();
-            matrix.appendTo(output);
-            assertEquals("['a', '\\n']", output.toString());
-
-            final IOException failure = new IOException("destination unavailable");
-            final Appendable failingOutput = new Appendable() {
-                @Override
-                public Appendable append(final CharSequence value) throws IOException {
-                    throw failure;
-                }
-
-                @Override
-                public Appendable append(final CharSequence value, final int start, final int end) throws IOException {
-                    throw failure;
-                }
-
-                @Override
-                public Appendable append(final char value) throws IOException {
-                    throw failure;
-                }
-            };
-            final java.io.UncheckedIOException wrapped = assertThrows(java.io.UncheckedIOException.class, () -> matrix.appendTo(failingOutput));
-            assertSame(failure, wrapped.getCause());
-        }
-    }
-
-    @Nested
     class HashCodeTests {
 
         @Test
@@ -6828,13 +6714,6 @@ class CharMatrixTest extends MatrixTestSupport {
             assertEquals(m1.hashCode(), m2.hashCode());
             assertNotEquals(m1.hashCode(), m3.hashCode()); // Usually different
         }
-
-        @Test
-        public void testHashCode_Equal() {
-            CharMatrix m1 = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' } });
-            CharMatrix m2 = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' } });
-            assertEquals(m1.hashCode(), m2.hashCode());
-        }
     }
 
     @Nested
@@ -6854,32 +6733,6 @@ class CharMatrixTest extends MatrixTestSupport {
             Assertions.assertNotEquals(matrix1, matrix4); // different dimensions
             Assertions.assertNotEquals(matrix1, null);
             Assertions.assertNotEquals(matrix1, "not a matrix");
-        }
-
-        @Test
-        public void testEquals_Same() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' } });
-            assertTrue(m.equals(m));
-        }
-
-        @Test
-        public void testEquals_Equal() {
-            CharMatrix m1 = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' } });
-            CharMatrix m2 = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' } });
-            assertEquals(m1, m2);
-        }
-
-        @Test
-        public void testEquals_NotEqual() {
-            CharMatrix m1 = CharMatrix.wrap(new char[][] { { 'a', 'b' } });
-            CharMatrix m2 = CharMatrix.wrap(new char[][] { { 'c', 'd' } });
-            assertNotEquals(m1, m2);
-        }
-
-        @Test
-        public void testEquals_DifferentType() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a' } });
-            assertNotEquals(m, "string");
         }
 
         @Test
@@ -6906,23 +6759,6 @@ class CharMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testEquals_Shape2By2_NullInput_DifferentValuesNullAndType() {
-            CharMatrix m1 = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' } });
-            CharMatrix m2 = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' } });
-            CharMatrix m3 = CharMatrix.wrap(new char[][] { { 'w', 'x' }, { 'y', 'z' } });
-            assertEquals(m1, m2);
-            assertNotEquals(m1, m3);
-            assertNotEquals(m1, null);
-            assertNotEquals(m1, "not a matrix");
-        }
-
-        @Test
-        public void testEquals_Null() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a' } });
-            assertNotEquals(m, null);
-        }
-
-        @Test
         public void testEquals_EmptyMatrices() {
             CharMatrix m1 = CharMatrix.empty();
             CharMatrix m2 = CharMatrix.empty();
@@ -6934,17 +6770,6 @@ class CharMatrixTest extends MatrixTestSupport {
     class ToStringTests {
 
         @Test
-        public void testToString() {
-            char[][] a = { { 'a', 'b' }, { 'c', 'd' } };
-            CharMatrix matrix = CharMatrix.wrap(a);
-
-            String str = matrix.toString();
-            Assertions.assertNotNull(str);
-            Assertions.assertTrue(str.contains("a"));
-            Assertions.assertTrue(str.contains("d"));
-        }
-
-        @Test
         public void testToString_Shape2By2() {
             CharMatrix m = CharMatrix.wrap(new char[][] { { 'A', 'B' }, { 'C', 'D' } });
             String str = m.toString();
@@ -6953,15 +6778,6 @@ class CharMatrixTest extends MatrixTestSupport {
             assertTrue(str.contains("B"));
             assertTrue(str.contains("C"));
             assertTrue(str.contains("D"));
-        }
-
-        @Test
-        public void testToString_Shape2By2_ContainsElementText() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' } });
-            String str = m.toString();
-            assertNotNull(str);
-            assertTrue(str.contains("a"));
-            assertTrue(str.contains("d"));
         }
 
         @Test
@@ -7024,26 +6840,8 @@ class CharMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testElementType_Shape1By1() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'A' } });
-            assertEquals(char.class, m.elementType());
-        }
-
-        @Test
-        public void testElementType_Shape1By1_PrimitiveElementClass() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a' } });
-            assertEquals(char.class, m.elementType());
-        }
-
-        @Test
         public void testElementType() {
             CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' } });
-            assertEquals(char.class, m.elementType());
-        }
-
-        @Test
-        public void testElementType_EmptyMatrix() {
-            CharMatrix m = CharMatrix.empty();
             assertEquals(char.class, m.elementType());
         }
     }
@@ -7101,12 +6899,6 @@ class CharMatrixTest extends MatrixTestSupport {
             assertTrue(empty.isEmpty());
             CharMatrix notEmpty = CharMatrix.wrap(new char[][] { { 'a' } });
             assertFalse(notEmpty.isEmpty());
-        }
-
-        @Test
-        public void testIsEmpty_Shape1By1() {
-            assertTrue(CharMatrix.empty().isEmpty());
-            assertFalse(CharMatrix.wrap(new char[][] { { 'a' } }).isEmpty());
         }
     }
 
@@ -7244,6 +7036,54 @@ class CharMatrixTest extends MatrixTestSupport {
     }
 
     @Nested
+    class FlipVerticallyInPlaceTests {
+
+        @Test
+        public void testFlipVerticallyInPlace_Shape2By2() {
+            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' } });
+            m.flipVerticallyInPlace();
+            assertEquals('c', m.get(0, 0));
+            assertEquals('d', m.get(0, 1));
+            assertEquals('a', m.get(1, 0));
+            assertEquals('b', m.get(1, 1));
+        }
+
+        @Test
+        public void testFlipVerticallyInPlace_Shape3By2_ArrayValues() {
+            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' }, { 'e', 'f' } });
+            m.flipVerticallyInPlace();
+            assertArrayEquals(new char[] { 'e', 'c', 'a' }, m.columnCopy(0));
+            assertArrayEquals(new char[] { 'f', 'd', 'b' }, m.columnCopy(1));
+        }
+
+        @Test
+        public void testFlipVerticallyInPlace() {
+            CharMatrix matrix = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' }, { 'e', 'f' } });
+            matrix.flipVerticallyInPlace();
+            // matrix is now [['e', 'f'], ['c', 'd'], ['a', 'b']]
+            assertArrayEquals(new char[] { 'e', 'f' }, matrix.rowView(0));
+            assertArrayEquals(new char[] { 'c', 'd' }, matrix.rowView(1));
+            assertArrayEquals(new char[] { 'a', 'b' }, matrix.rowView(2));
+        }
+
+        @Test
+        public void testFlipVerticallyInPlace_SingleColumn() {
+            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a' }, { 'b' }, { 'c' } });
+            m.flipVerticallyInPlace();
+            assertArrayEquals(new char[] { 'c', 'b', 'a' }, m.columnCopy(0));
+        }
+
+        @Test
+        public void testFlipInPlaceVertically_SingleRow() {
+            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b', 'c' } });
+            m.flipVerticallyInPlace();
+            assertEquals('a', m.get(0, 0));
+            assertEquals('b', m.get(0, 1));
+            assertEquals('c', m.get(0, 2));
+        }
+    }
+
+    @Nested
     class ForEachIndicesTests {
 
         @Test
@@ -7307,15 +7147,6 @@ class CharMatrixTest extends MatrixTestSupport {
             assertEquals(Point.of(1, 1), points.get(1));
             assertEquals(Point.of(2, 2), points.get(2));
         }
-
-        @Test
-        public void testMainDiagonalPoints_Shape3By3() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b', 'c' }, { 'd', 'e', 'f' }, { 'g', 'h', 'i' } });
-            List<Point> points = m.mainDiagonalPoints().toList();
-            assertEquals(3, points.size());
-            assertEquals(0, points.get(0).rowIndex());
-            assertEquals(0, points.get(0).columnIndex());
-        }
     }
 
     @Nested
@@ -7330,15 +7161,6 @@ class CharMatrixTest extends MatrixTestSupport {
             assertEquals(Point.of(1, 1), points.get(1));
             assertEquals(Point.of(2, 0), points.get(2));
         }
-
-        @Test
-        public void testAntiDiagonalPoints_Shape3By3() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b', 'c' }, { 'd', 'e', 'f' }, { 'g', 'h', 'i' } });
-            List<Point> points = m.antiDiagonalPoints().toList();
-            assertEquals(3, points.size());
-            assertEquals(0, points.get(0).rowIndex());
-            assertEquals(2, points.get(0).columnIndex());
-        }
     }
 
     @Nested
@@ -7352,15 +7174,6 @@ class CharMatrixTest extends MatrixTestSupport {
             assertEquals(Point.of(0, 0), points.get(0));
             assertEquals(Point.of(0, 1), points.get(1));
             assertEquals(Point.of(1, 0), points.get(2));
-        }
-
-        @Test
-        public void testRowMajorPoints_Shape2By2() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' } });
-            List<Point> points = m.rowMajorPoints().toList();
-            assertEquals(4, points.size());
-            assertEquals(0, points.get(0).rowIndex());
-            assertEquals(0, points.get(0).columnIndex());
         }
 
         @Test
@@ -7383,15 +7196,6 @@ class CharMatrixTest extends MatrixTestSupport {
             assertEquals(4, points.size());
             assertEquals(Point.of(0, 0), points.get(0));
             assertEquals(Point.of(1, 0), points.get(1));
-        }
-
-        @Test
-        public void testColumnMajorPoints_Shape2By2() {
-            CharMatrix m = CharMatrix.wrap(new char[][] { { 'a', 'b' }, { 'c', 'd' } });
-            List<Point> points = m.columnMajorPoints().toList();
-            assertEquals(4, points.size());
-            assertEquals(0, points.get(0).rowIndex());
-            assertEquals(0, points.get(0).columnIndex());
         }
 
         @Test
@@ -7472,6 +7276,155 @@ class CharMatrixTest extends MatrixTestSupport {
             StringBuilder output = new StringBuilder("prefix:");
             matrix.appendTo(output);
             assertEquals("prefix:" + multiline, output.toString());
+        }
+
+        @Test
+        public void testAppendToValidatesDestinationAndWrapsIOException() {
+            final CharMatrix matrix = CharMatrix.wrap(new char[][] { { 'a', '\n' } });
+            assertThrows(IllegalArgumentException.class, () -> matrix.appendTo(null));
+
+            final StringBuilder output = new StringBuilder();
+            matrix.appendTo(output);
+            assertEquals("['a', '\\n']", output.toString());
+
+            final IOException failure = new IOException("destination unavailable");
+            final Appendable failingOutput = new Appendable() {
+                @Override
+                public Appendable append(final CharSequence value) throws IOException {
+                    throw failure;
+                }
+
+                @Override
+                public Appendable append(final CharSequence value, final int start, final int end) throws IOException {
+                    throw failure;
+                }
+
+                @Override
+                public Appendable append(final char value) throws IOException {
+                    throw failure;
+                }
+            };
+            final java.io.UncheckedIOException wrapped = assertThrows(java.io.UncheckedIOException.class, () -> matrix.appendTo(failingOutput));
+            assertSame(failure, wrapped.getCause());
+        }
+
+        @Test
+        public void testEveryCodeUnitRendersIdenticallyThroughEveryOutputPath() throws IOException {
+            final char[][] cells = new char[256][256];
+
+            for (int i = 0; i < 65536; i++) {
+                cells[i >>> 8][i & 0xFF] = (char) i;
+            }
+
+            final CharMatrix matrix = CharMatrix.wrap(cells);
+            final StringBuilder expectedMultiline = new StringBuilder();
+            final StringBuilder expectedCompact = new StringBuilder("[");
+
+            for (int i = 0; i < 256; i++) {
+                final StringBuilder row = new StringBuilder("[");
+
+                for (int j = 0; j < 256; j++) {
+                    if (j > 0) {
+                        row.append(", ");
+                    }
+
+                    row.append(referenceEscape(cells[i][j]));
+                }
+
+                row.append(']');
+
+                if (i > 0) {
+                    expectedMultiline.append(AbstractMatrix.ARRAY_PRINT_SEPARATOR);
+                    expectedCompact.append(", ");
+                }
+
+                expectedMultiline.append(row);
+                expectedCompact.append(row);
+            }
+
+            expectedCompact.append(']');
+
+            assertEquals(expectedCompact.toString(), matrix.toString());
+            assertEquals(expectedMultiline.toString(), matrix.toMultilineString());
+
+            final StringBuilder viaBuilder = new StringBuilder();
+            matrix.appendTo(viaBuilder);
+            assertEquals(expectedMultiline.toString(), viaBuilder.toString());
+
+            final StringWriter viaWriter = new StringWriter();
+            matrix.appendTo(viaWriter);
+            assertEquals(expectedMultiline.toString(), viaWriter.toString());
+
+            // Through a plain Appendable that is neither a StringBuilder nor a Writer.
+            final StringBuilder sink = new StringBuilder();
+            final Appendable plain = new Appendable() {
+                @Override
+                public Appendable append(final CharSequence csq) {
+                    sink.append(csq);
+                    return this;
+                }
+
+                @Override
+                public Appendable append(final CharSequence csq, final int start, final int end) {
+                    sink.append(csq, start, end);
+                    return this;
+                }
+
+                @Override
+                public Appendable append(final char c) {
+                    sink.append(c);
+                    return this;
+                }
+            };
+            matrix.appendTo(plain);
+            assertEquals(expectedMultiline.toString(), sink.toString());
+
+            for (int i = 0; i < 65536; i += 97) {
+                final Writer cell = new StringWriter();
+                CharMatrix.wrap(new char[][] { { (char) i } }).appendTo(cell);
+                assertEquals("[" + referenceEscape((char) i) + "]", cell.toString());
+            }
+
+            for (final char control : new char[] { '\b', '\t', '\n', '\f', '\r' }) {
+                final Writer cell = new StringWriter();
+                CharMatrix.wrap(new char[][] { { control } }).appendTo(cell);
+                assertEquals("[" + referenceEscape(control) + "]", cell.toString());
+            }
+        }
+
+        private String referenceEscape(final char value) {
+            switch (value) {
+                case '\b':
+                    return "'\\b'";
+                case '\t':
+                    return "'\\t'";
+                case '\n':
+                    return "'\\n'";
+                case '\f':
+                    return "'\\f'";
+                case '\r':
+                    return "'\\r'";
+                case '\'':
+                    return "'\\''";
+                case '\\':
+                    return "'\\\\'";
+                default:
+                    return value >= 0x20 && value <= 0x7E ? "'" + value + "'" : String.format("'\\u%04X'", (int) value);
+            }
+        }
+
+        @Test
+        public void testAppendTo_StringBuilderEscapingMatchesGenericAppendableAcrossAllCodeUnits() {
+            final char[][] all = new char[256][256];
+            for (int c = 0; c <= Character.MAX_VALUE; c++) {
+                all[c >>> 8][c & 0xff] = (char) c;
+            }
+            final CharMatrix full = CharMatrix.wrap(all);
+            final StringBuilder viaSb = new StringBuilder();
+            full.appendTo(viaSb);
+            final StringBuffer viaAppendable = new StringBuffer();
+            full.appendTo(viaAppendable);
+            assertEquals(viaAppendable.toString(), viaSb.toString());
         }
     }
 

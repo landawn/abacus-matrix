@@ -10,14 +10,26 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.io.IOException;
+import java.lang.management.ManagementFactory;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
+import java.util.random.RandomGenerator;
 
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -29,9 +41,10 @@ import org.junit.jupiter.params.provider.ValueSource;
 import com.landawn.abacus.util.BooleanList;
 import com.landawn.abacus.util.Sheet.Point;
 import com.landawn.abacus.util.Throwables;
-import com.landawn.abacus.util.u.OptionalBoolean;
 import com.landawn.abacus.util.stream.ObjIteratorEx;
 import com.landawn.abacus.util.stream.Stream;
+import com.landawn.abacus.util.u.OptionalBoolean;
+import com.sun.management.ThreadMXBean;
 
 class BooleanMatrixTest extends MatrixTestSupport {
 
@@ -40,20 +53,95 @@ class BooleanMatrixTest extends MatrixTestSupport {
         assertEquals(expectedColumns, matrix.columnCount());
     }
 
+    private static <T> T under(final ParallelMode mode, final Supplier<T> supplier) {
+        return Matrices.callWithParallelMode(mode, supplier::get);
+    }
+
+    private static BooleanMatrix randomBooleans(final int rows, final int columns, final Random random, final double trueProbability) {
+        final boolean[][] values = new boolean[rows][columns];
+
+        for (final boolean[] row : values) {
+            for (int j = 0; j < columns; j++) {
+                row[j] = random.nextDouble() < trueProbability;
+            }
+        }
+
+        return BooleanMatrix.wrap(values);
+    }
+
+    private static boolean retains(final Object root, final Object target) throws IllegalAccessException {
+        final Set<Object> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        final ArrayDeque<Object> pending = new ArrayDeque<>();
+        pending.add(root);
+
+        while (!pending.isEmpty()) {
+            final Object value = pending.removeFirst();
+
+            if (value == target) {
+                return true;
+            }
+
+            if (!seen.add(value)) {
+                continue;
+            }
+
+            if (value instanceof Object[] arr) {
+                for (final Object element : arr) {
+                    if (element != null) {
+                        pending.add(element);
+                    }
+                }
+                continue;
+            }
+
+            if (!value.getClass().getName().startsWith("com.landawn.")) {
+                continue;
+            }
+
+            for (Class<?> type = value.getClass(); type != null && type != Object.class; type = type.getSuperclass()) {
+                for (final Field field : type.getDeclaredFields()) {
+                    if (!Modifier.isStatic(field.getModifiers()) && !field.getType().isPrimitive() && field.trySetAccessible()) {
+                        final Object child = field.get(value);
+
+                        if (child != null) {
+                            pending.add(child);
+                        }
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /** Counts nextBoolean() calls and fails on any other draw, so the consumption contract is observable. */
+    private static final class CountingGenerator implements RandomGenerator {
+        private final Random delegate;
+        int nextBooleanCalls;
+
+        CountingGenerator(final long seed) {
+            delegate = new Random(seed);
+        }
+
+        @Override
+        public boolean nextBoolean() {
+            nextBooleanCalls++;
+            return delegate.nextBoolean();
+        }
+
+        @Override
+        public long nextLong() {
+            throw new AssertionError("only nextBoolean() is documented to be used");
+        }
+    }
+
+    /** A generator that must never be invoked. */
+    private static final RandomGenerator UNUSABLE_GENERATOR = () -> {
+        throw new AssertionError("the generator must not be invoked for a matrix without cells");
+    };
+
     @Nested
     class ConstructorTests {
-
-        @Test
-        public void testConstructor() {
-            // Test with null array
-            assertThrows(IllegalArgumentException.class, () -> new BooleanMatrix(null));
-
-            // Test with valid array
-            boolean[][] arr = { { true, false }, { false, true } };
-            BooleanMatrix matrix2 = new BooleanMatrix(arr);
-            assertEquals(2, matrix2.rowCount());
-            assertEquals(2, matrix2.columnCount());
-        }
 
         @Test
         public void testConstructor_WithValidArray_Values() {
@@ -145,19 +233,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
     @Nested
     class WrapTests {
 
-        // Test with valid array
-        @Test
-        public void testWrap() {
-            // Test with null/empty
-            assertThrows(IllegalArgumentException.class, () -> BooleanMatrix.wrap((boolean[][]) null));
-
-            // Test with valid array
-            boolean[][] arr = { { true, false }, { false, true } };
-            BooleanMatrix matrix = BooleanMatrix.wrap(arr);
-            assertEquals(2, matrix.rowCount());
-            assertEquals(2, matrix.columnCount());
-        }
-
         @Test
         public void testWrap_WithValidArray() {
             boolean[][] arr = { { true, false }, { false, true } };
@@ -165,6 +240,9 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertEquals(2, m.rowCount());
             assertEquals(2, m.columnCount());
             assertTrue(m.get(0, 0));
+            assertFalse(m.get(0, 1));
+            assertFalse(m.get(1, 0));
+            assertTrue(m.get(1, 1));
         }
 
         @Test
@@ -176,15 +254,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
                     assertFalse(m.get(i, j));
                 }
             }
-        }
-
-        @Test
-        public void testBooleanMatrixWrapGet() {
-            BooleanMatrix matrix = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            assertTrue(matrix.get(0, 0));
-            assertEquals(false, matrix.get(0, 1));
-            assertEquals(false, matrix.get(1, 0));
-            assertTrue(matrix.get(1, 1));
         }
 
         @Test
@@ -206,6 +275,17 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertTrue(m.get(0, 0));
             assertFalse(m.get(0, 1));
             assertTrue(m.get(0, 2));
+        }
+
+        @Test
+        public void testWrap_AliasedRowsAreRejectedAndOuterArrayIsSnapshotted() {
+            boolean[] sharedRow = { true, false };
+            assertThrows(IllegalArgumentException.class, () -> BooleanMatrix.wrap(new boolean[][] { sharedRow, sharedRow }));
+
+            boolean[][] outer = { { true, false }, { false, true } };
+            BooleanMatrix matrix = BooleanMatrix.wrap(outer);
+            outer[0] = new boolean[] { false, false };
+            assertArrayEquals(new boolean[] { true, false }, matrix.rowCopy(0));
         }
     }
 
@@ -260,17 +340,24 @@ class BooleanMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRandomRow_Values_SingleRowDimensions() {
-            BooleanMatrix m = BooleanMatrix.randomRow(5);
-            assertEquals(1, m.rowCount());
-            assertEquals(5, m.columnCount());
-        }
-
-        @Test
         public void testRandom_WithZeroLength() {
             BooleanMatrix m = BooleanMatrix.randomRow(0);
             assertEquals(1, m.rowCount());
             assertEquals(0, m.columnCount());
+        }
+
+        @Test
+        public void testSeededRandomRowDrawsOneNextBooleanPerCellLeftToRight() {
+            final CountingGenerator generator = new CountingGenerator(7L);
+            final BooleanMatrix m = BooleanMatrix.randomRow(70, generator);
+
+            assertEquals(70, generator.nextBooleanCalls);
+
+            final Random expected = new Random(7L);
+
+            for (int j = 0; j < 70; j++) {
+                assertEquals(expected.nextBoolean(), m.get(0, j), "column " + j);
+            }
         }
 
         @Test
@@ -286,11 +373,46 @@ class BooleanMatrixTest extends MatrixTestSupport {
 
         @Test
         public void testRandomGeneratorOverloadsAreReproducibleAndPreserveZeroRowShape() {
-            assertEquals(BooleanMatrix.random(4, 5, new java.util.Random(1234)), BooleanMatrix.random(4, 5, new java.util.Random(1234)));
-            assertEquals(BooleanMatrix.randomRow(5, new java.util.Random(4321)), BooleanMatrix.randomRow(5, new java.util.Random(4321)));
-            assertShape(0, 7, BooleanMatrix.random(0, 7, new java.util.Random(1)));
+            assertEquals(BooleanMatrix.random(4, 5, new Random(1234)), BooleanMatrix.random(4, 5, new Random(1234)));
+            assertEquals(BooleanMatrix.randomRow(5, new Random(4321)), BooleanMatrix.randomRow(5, new Random(4321)));
+            assertShape(0, 7, BooleanMatrix.random(0, 7, new Random(1)));
             assertThrows(IllegalArgumentException.class, () -> BooleanMatrix.random(1, 1, null));
             assertThrows(IllegalArgumentException.class, () -> BooleanMatrix.randomRow(1, null));
+        }
+
+        @Test
+        public void testSeededRandomDrawsOneNextBooleanPerCellInRowMajorOrder() {
+            final int rows = 7;
+            final int cols = 13;
+            final CountingGenerator generator = new CountingGenerator(42L);
+            final BooleanMatrix m = BooleanMatrix.random(rows, cols, generator);
+
+            assertEquals(rows * cols, generator.nextBooleanCalls);
+
+            final Random expected = new Random(42L);
+
+            for (int i = 0; i < rows; i++) {
+                for (int j = 0; j < cols; j++) {
+                    assertEquals(expected.nextBoolean(), m.get(i, j), "cell (" + i + ", " + j + ")");
+                }
+            }
+        }
+
+        @Test
+        public void testSeededRandomDoesNotInvokeTheGeneratorWithoutCells() {
+            assertSame(BooleanMatrix.empty(), BooleanMatrix.random(0, 0, UNUSABLE_GENERATOR));
+
+            final BooleanMatrix zeroRows = BooleanMatrix.random(0, 5, UNUSABLE_GENERATOR);
+            assertEquals(0, zeroRows.rowCount());
+            assertEquals(5, zeroRows.columnCount());
+
+            final BooleanMatrix zeroColumns = BooleanMatrix.random(4, 0, UNUSABLE_GENERATOR);
+            assertEquals(4, zeroColumns.rowCount());
+            assertEquals(0, zeroColumns.columnCount());
+
+            final BooleanMatrix emptyRow = BooleanMatrix.randomRow(0, UNUSABLE_GENERATOR);
+            assertEquals(1, emptyRow.rowCount());
+            assertEquals(0, emptyRow.columnCount());
         }
 
         @Test
@@ -304,37 +426,25 @@ class BooleanMatrixTest extends MatrixTestSupport {
                 }
             }
         }
+
+        @Test
+        public void testRandom_UnseededUnpacksBitsAndParallelCountTrueMatchesSequential() {
+            final BooleanMatrix rnd = BooleanMatrix.random(10, 70);
+            assertEquals(10, rnd.rowCount());
+            assertEquals(70, rnd.columnCount());
+            final long trues = rnd.countTrue();
+            assertTrue(trues > 0 && trues < 700, "Expected mix of true and false, got trueCount=" + trues);
+            assertEquals(trues, under(ParallelMode.FORCE_ON, rnd::countTrue));
+            assertEquals(65, BooleanMatrix.randomRow(65).columnCount());
+        }
     }
 
     @Nested
     class OfMainDiagonalTests {
 
         @Test
-        public void testBooleanMatrixMainDiagonal() {
+        public void testOfMainDiagonal_CreatesSquareMatrix() {
             // BooleanMatrix.java: BooleanMatrix matrix = BooleanMatrix.ofMainDiagonal(new boolean[] {true, false, true});
-            BooleanMatrix matrix = BooleanMatrix.ofMainDiagonal(new boolean[] { true, false, true });
-            assertEquals(3, matrix.rowCount());
-            assertEquals(3, matrix.columnCount());
-            assertTrue(matrix.get(0, 0));
-            assertEquals(false, matrix.get(1, 1));
-            assertTrue(matrix.get(2, 2));
-            assertEquals(false, matrix.get(0, 1));
-        }
-
-        @Test
-        public void testDiagonalLU2RD() {
-            boolean[] diagonal = { true, false, true };
-            BooleanMatrix matrix = BooleanMatrix.ofMainDiagonal(diagonal);
-            assertEquals(3, matrix.rowCount());
-            assertEquals(3, matrix.columnCount());
-            assertTrue(matrix.get(0, 0));
-            assertFalse(matrix.get(1, 1));
-            assertTrue(matrix.get(2, 2));
-            assertFalse(matrix.get(0, 1));
-        }
-
-        @Test
-        public void testDiagonalLU2RD_Values() {
             BooleanMatrix m = BooleanMatrix.ofMainDiagonal(new boolean[] { true, false, true });
             assertEquals(3, m.rowCount());
             assertEquals(3, m.columnCount());
@@ -352,7 +462,7 @@ class BooleanMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testDiagonalLU2RD_SingleElement() {
+        public void testOfMainDiagonal_SingleElement() {
             BooleanMatrix m = BooleanMatrix.ofMainDiagonal(new boolean[] { true });
             assertEquals(1, m.rowCount());
             assertEquals(1, m.columnCount());
@@ -364,18 +474,7 @@ class BooleanMatrixTest extends MatrixTestSupport {
     class OfAntiDiagonalTests {
 
         @Test
-        public void testDiagonalRU2LD() {
-            boolean[] diagonal = { true, false, true };
-            BooleanMatrix matrix = BooleanMatrix.ofAntiDiagonal(diagonal);
-            assertEquals(3, matrix.rowCount());
-            assertEquals(3, matrix.columnCount());
-            assertTrue(matrix.get(0, 2));
-            assertFalse(matrix.get(1, 1));
-            assertTrue(matrix.get(2, 0));
-        }
-
-        @Test
-        public void testDiagonalRU2LD_Values() {
+        public void testOfAntiDiagonal_CreatesSquareMatrix() {
             BooleanMatrix m = BooleanMatrix.ofAntiDiagonal(new boolean[] { true, false, true });
             assertEquals(3, m.rowCount());
             assertEquals(3, m.columnCount());
@@ -387,7 +486,7 @@ class BooleanMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testDiagonalRU2LD_Empty() {
+        public void testOfAntiDiagonal_Empty() {
             BooleanMatrix m = BooleanMatrix.ofAntiDiagonal(new boolean[0]);
             assertTrue(m.isEmpty());
         }
@@ -441,11 +540,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testDiagonal_WithDifferentLengths() {
-            assertThrows(IllegalArgumentException.class, () -> BooleanMatrix.ofDiagonals(new boolean[] { true, false }, new boolean[] { true, false, true }));
-        }
-
-        @Test
         public void testDiagonal_WithBothDiagonals_Values() {
             BooleanMatrix m = BooleanMatrix.ofDiagonals(new boolean[] { true, true, true }, new boolean[] { false, false, false });
             assertEquals(3, m.rowCount());
@@ -467,8 +561,9 @@ class BooleanMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testDiagonal_DifferentLengths() {
-            assertThrows(IllegalArgumentException.class, () -> BooleanMatrix.ofDiagonals(new boolean[] { true, true }, new boolean[] { false, false, false }));
+        public void testOfDiagonals_DifferentLengthsThrow() {
+            assertThrows(IllegalArgumentException.class, () -> BooleanMatrix.ofDiagonals(new boolean[] { true }, new boolean[] { true, false }));
+            assertThrows(IllegalArgumentException.class, () -> BooleanMatrix.ofDiagonals(new boolean[] { true, false }, new boolean[] { true, false, true }));
         }
 
         @Test
@@ -495,18 +590,9 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertEquals(2, unboxed.rowCount());
             assertEquals(2, unboxed.columnCount());
             assertTrue(unboxed.get(0, 0));
-            assertTrue(unboxed.get(1, 1));
-        }
-
-        @Test
-        public void testUnbox_Values() {
-            Boolean[][] boxed = { { true, false }, { false, true } };
-            Matrix<Boolean> boxedMatrix = Matrix.wrap(boxed);
-            BooleanMatrix unboxed = BooleanMatrix.unbox(boxedMatrix);
-            assertEquals(2, unboxed.rowCount());
-            assertEquals(2, unboxed.columnCount());
-            assertTrue(unboxed.get(0, 0));
             assertFalse(unboxed.get(0, 1));
+            assertFalse(unboxed.get(1, 0));
+            assertTrue(unboxed.get(1, 1));
         }
 
         @Test
@@ -524,21 +610,12 @@ class BooleanMatrixTest extends MatrixTestSupport {
             Boolean[][] boxed = { { true, null }, { null, false } };
             Matrix<Boolean> boxedMatrix = Matrix.wrap(boxed);
             BooleanMatrix unboxed = BooleanMatrix.unbox(boxedMatrix);
+            assertEquals(2, unboxed.rowCount());
+            assertEquals(2, unboxed.columnCount());
             assertTrue(unboxed.get(0, 0));
             assertFalse(unboxed.get(0, 1)); // null -> false
             assertFalse(unboxed.get(1, 0)); // null -> false
             assertFalse(unboxed.get(1, 1));
-        }
-
-        @Test
-        public void testUnbox_WithNullElements() {
-            Boolean[][] boxed = { { true, null }, { null, false } };
-            Matrix<Boolean> boxedMatrix = Matrix.wrap(boxed);
-            BooleanMatrix unboxed = BooleanMatrix.unbox(boxedMatrix);
-            assertEquals(2, unboxed.rowCount());
-            assertTrue(unboxed.get(0, 0));
-            assertFalse(unboxed.get(0, 1));
-            assertFalse(unboxed.get(1, 0));
         }
 
         @Test
@@ -570,22 +647,38 @@ class BooleanMatrixTest extends MatrixTestSupport {
             expandedTypeNeutral.set(0, 1, true);
             assertEquals(BooleanMatrix.wrap(new boolean[][] { { false, true }, { false, false } }), BooleanMatrix.unbox(expandedTypeNeutral));
         }
+
+        @Test
+        public void testUnbox_GivesSameResultInEveryParallelMode() {
+            final int rows = 300;
+            final int cols = 301;
+            final Random rnd = new Random(5L);
+            final Boolean[][] cells = new Boolean[rows][cols];
+
+            for (int i = 0; i < rows; i++) {
+                for (int j = 0; j < cols; j++) {
+                    final int pick = rnd.nextInt(3);
+                    cells[i][j] = pick == 0 ? null : pick == 1;
+                }
+            }
+
+            final Matrix<Boolean> boxed = Matrix.wrap(Boolean.class, cells);
+            final BooleanMatrix sequential = under(ParallelMode.FORCE_OFF, () -> BooleanMatrix.unbox(boxed));
+
+            for (final ParallelMode mode : new ParallelMode[] { ParallelMode.AUTO, ParallelMode.FORCE_ON }) {
+                assertEquals(sequential, under(mode, () -> BooleanMatrix.unbox(boxed)), mode.name());
+            }
+
+            for (int i = 0; i < rows; i++) {
+                for (int j = 0; j < cols; j++) {
+                    assertEquals(Boolean.TRUE.equals(cells[i][j]), sequential.get(i, j));
+                }
+            }
+        }
     }
 
     @Nested
     class GetTests {
-
-        @Test
-        public void testGet() {
-            boolean[][] arr = { { true, false }, { false, true } };
-            BooleanMatrix matrix = BooleanMatrix.wrap(arr);
-            assertTrue(matrix.get(0, 0));
-            assertFalse(matrix.get(0, 1));
-            assertFalse(matrix.get(1, 0));
-            assertTrue(matrix.get(1, 1));
-
-            assertThrows(ArrayIndexOutOfBoundsException.class, () -> matrix.get(2, 0));
-        }
 
         @Test
         public void testGet_Shape2By3() {
@@ -593,14 +686,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertTrue(m.get(0, 0));
             assertTrue(m.get(1, 1));
             assertFalse(m.get(1, 2));
-        }
-
-        @Test
-        public void testGetWithPoint_Shape2By2() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            assertTrue(m.get(Point.of(0, 0)));
-            assertTrue(m.get(Point.of(1, 1)));
-            assertFalse(m.get(Point.of(0, 1)));
         }
 
         @Test
@@ -635,15 +720,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testGet_ByIndices_Shape2By2() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            assertTrue(m.get(0, 0));
-            assertFalse(m.get(0, 1));
-            assertFalse(m.get(1, 0));
-            assertTrue(m.get(1, 1));
-        }
-
-        @Test
         public void testGet_OutOfBounds() {
             BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
             assertThrows(ArrayIndexOutOfBoundsException.class, () -> m.get(-1, 0));
@@ -655,16 +731,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
 
     @Nested
     class SetTests {
-
-        @Test
-        public void testSet() {
-            boolean[][] arr = { { true, false }, { false, true } };
-            BooleanMatrix matrix = BooleanMatrix.wrap(arr);
-            matrix.set(0, 0, false);
-            assertFalse(matrix.get(0, 0));
-
-            assertThrows(ArrayIndexOutOfBoundsException.class, () -> matrix.set(2, 0, true));
-        }
 
         @Test
         public void testSetWithPoint() {
@@ -682,14 +748,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
 
             m.set(1, 1, false);
             assertFalse(m.get(1, 1));
-        }
-
-        // Leftmost column has no element to the left
-        @Test
-        public void testSetWithPoint_Shape2By2() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            m.set(Point.of(0, 0), false);
-            assertFalse(m.get(Point.of(0, 0)));
         }
 
         @Test
@@ -748,15 +806,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
     class ValueAboveTests {
 
         @Test
-        public void testValueAbove() {
-            boolean[][] arr = { { true, false }, { false, true } };
-            BooleanMatrix matrix = BooleanMatrix.wrap(arr);
-
-            assertTrue(matrix.valueAbove(0, 0).isEmpty());
-            assertEquals(true, matrix.valueAbove(1, 0).orElse(false));
-        }
-
-        @Test
         public void testValueAbove_Shape2By2() {
             BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
 
@@ -766,6 +815,7 @@ class BooleanMatrixTest extends MatrixTestSupport {
 
             // Top row has no element above
             OptionalBoolean empty = m.valueAbove(0, 0);
+            assertTrue(empty.isEmpty());
             assertFalse(empty.isPresent());
         }
 
@@ -776,34 +826,10 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertTrue(up.isPresent());
             assertTrue(up.get());
         }
-
-        @Test
-        public void testValueAbove_Exists() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            OptionalBoolean up = m.valueAbove(1, 0);
-            assertTrue(up.isPresent());
-            assertTrue(up.get());
-        }
-
-        @Test
-        public void testValueAbove_NotExists() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            OptionalBoolean up = m.valueAbove(0, 0);
-            assertFalse(up.isPresent());
-        }
     }
 
     @Nested
     class ValueBelowTests {
-
-        @Test
-        public void testValueBelow() {
-            boolean[][] arr = { { true, false }, { false, true } };
-            BooleanMatrix matrix = BooleanMatrix.wrap(arr);
-
-            assertEquals(false, matrix.valueBelow(0, 0).orElse(true));
-            assertTrue(matrix.valueBelow(1, 0).isEmpty());
-        }
 
         @Test
         public void testValueBelow_Shape2By2() {
@@ -815,14 +841,8 @@ class BooleanMatrixTest extends MatrixTestSupport {
 
             // Bottom row has no element below
             OptionalBoolean empty = m.valueBelow(1, 0);
+            assertTrue(empty.isEmpty());
             assertFalse(empty.isPresent());
-        }
-
-        @Test
-        public void testValueBelow_AtBottomEdge() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            OptionalBoolean down = m.valueBelow(1, 0);
-            assertFalse(down.isPresent());
         }
 
         @Test
@@ -832,27 +852,10 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertTrue(down.isPresent());
             assertFalse(down.get());
         }
-
-        @Test
-        public void testValueBelow_Exists() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            OptionalBoolean down = m.valueBelow(0, 0);
-            assertTrue(down.isPresent());
-            assertFalse(down.get());
-        }
     }
 
     @Nested
     class ValueLeftTests {
-
-        @Test
-        public void testValueLeft() {
-            boolean[][] arr = { { true, false }, { false, true } };
-            BooleanMatrix matrix = BooleanMatrix.wrap(arr);
-
-            assertTrue(matrix.valueLeft(0, 0).isEmpty());
-            assertEquals(true, matrix.valueLeft(0, 1).orElse(false));
-        }
 
         @Test
         public void testValueLeft_Shape2By2() {
@@ -864,14 +867,8 @@ class BooleanMatrixTest extends MatrixTestSupport {
 
             // Leftmost column has no element to the left
             OptionalBoolean empty = m.valueLeft(0, 0);
+            assertTrue(empty.isEmpty());
             assertFalse(empty.isPresent());
-        }
-
-        @Test
-        public void testValueLeft_AtLeftEdge() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            OptionalBoolean left = m.valueLeft(0, 0);
-            assertFalse(left.isPresent());
         }
 
         @Test
@@ -881,27 +878,10 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertTrue(left.isPresent());
             assertFalse(left.get());
         }
-
-        @Test
-        public void testValueLeft_Exists() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            OptionalBoolean left = m.valueLeft(0, 1);
-            assertTrue(left.isPresent());
-            assertTrue(left.get());
-        }
     }
 
     @Nested
     class ValueRightTests {
-
-        @Test
-        public void testValueRight() {
-            boolean[][] arr = { { true, false }, { false, true } };
-            BooleanMatrix matrix = BooleanMatrix.wrap(arr);
-
-            assertEquals(false, matrix.valueRight(0, 0).orElse(true));
-            assertTrue(matrix.valueRight(0, 1).isEmpty());
-        }
 
         @Test
         public void testValueRight_Shape2By2() {
@@ -913,27 +893,13 @@ class BooleanMatrixTest extends MatrixTestSupport {
 
             // Rightmost column has no element to the right
             OptionalBoolean empty = m.valueRight(0, 1);
+            assertTrue(empty.isEmpty());
             assertFalse(empty.isPresent());
-        }
-
-        @Test
-        public void testValueRight_AtRightEdge() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            OptionalBoolean right = m.valueRight(0, 1);
-            assertFalse(right.isPresent());
         }
 
         @Test
         public void testValueRight_MultipleColumns() {
             BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false, true } });
-            OptionalBoolean right = m.valueRight(0, 0);
-            assertTrue(right.isPresent());
-            assertFalse(right.get());
-        }
-
-        @Test
-        public void testValueRight_Exists() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
             OptionalBoolean right = m.valueRight(0, 0);
             assertTrue(right.isPresent());
             assertFalse(right.get());
@@ -952,9 +918,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertEquals(2, row.length);
             assertTrue(row[0]);
             assertFalse(row[1]);
-
-            assertThrows(IndexOutOfBoundsException.class, () -> matrix.rowView(-1));
-            assertThrows(IndexOutOfBoundsException.class, () -> matrix.rowView(2));
         }
 
         @Test
@@ -962,23 +925,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
             BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false, true }, { false, true, false } });
             assertArrayEquals(new boolean[] { true, false, true }, m.rowView(0));
             assertArrayEquals(new boolean[] { false, true, false }, m.rowView(1));
-        }
-
-        @Test
-        public void testRowView_ArrayValues() {
-            boolean[][] arr = { { true, false, true }, { false, true, false } };
-            BooleanMatrix m = BooleanMatrix.wrap(arr);
-            boolean[] row0 = m.rowView(0);
-            assertArrayEquals(new boolean[] { true, false, true }, row0);
-            boolean[] row1 = m.rowView(1);
-            assertArrayEquals(new boolean[] { false, true, false }, row1);
-        }
-
-        @Test
-        public void testRowView_Shape2By3_ArrayValues_FirstRowView() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false, true }, { false, true, false } });
-            boolean[] row = m.rowView(0);
-            assertArrayEquals(new boolean[] { true, false, true }, row);
         }
 
         @Test
@@ -1001,17 +947,11 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertThrows(IndexOutOfBoundsException.class, () -> m.rowView(2));
         }
 
-        @Test
-        public void testRowView_InvalidIndex() {
+        @ParameterizedTest
+        @ValueSource(ints = { -1, 1, 5 })
+        public void testRowView_InvalidIndex(final int index) {
             BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.rowView(-1));
-            assertThrows(IndexOutOfBoundsException.class, () -> m.rowView(1));
-        }
-
-        @Test
-        public void testRowView_InvalidIndex_Shape1By2_Validation() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.rowView(5));
+            assertThrows(IndexOutOfBoundsException.class, () -> m.rowView(index));
         }
     }
 
@@ -1037,17 +977,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.rowCopy(-1));
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.rowCopy(2));
         }
-
-        @Test
-        public void testAliasedRowsAreRejected() {
-            boolean[] sharedRow = { true, false };
-            assertThrows(IllegalArgumentException.class, () -> BooleanMatrix.wrap(new boolean[][] { sharedRow, sharedRow }));
-
-            boolean[][] outer = { { true, false }, { false, true } };
-            BooleanMatrix matrix = BooleanMatrix.wrap(outer);
-            outer[0] = new boolean[] { false, false };
-            assertArrayEquals(new boolean[] { true, false }, matrix.rowCopy(0));
-        }
     }
 
     @Nested
@@ -1062,9 +991,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertEquals(2, col.length);
             assertTrue(col[0]);
             assertFalse(col[1]);
-
-            assertThrows(IndexOutOfBoundsException.class, () -> matrix.columnCopy(-1));
-            assertThrows(IndexOutOfBoundsException.class, () -> matrix.columnCopy(2));
         }
 
         @Test
@@ -1073,23 +999,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertArrayEquals(new boolean[] { true, false }, m.columnCopy(0));
             assertArrayEquals(new boolean[] { false, true }, m.columnCopy(1));
             assertArrayEquals(new boolean[] { true, false }, m.columnCopy(2));
-        }
-
-        @Test
-        public void testColumnCopy_ArrayValues() {
-            boolean[][] arr = { { true, false, true }, { false, true, false } };
-            BooleanMatrix m = BooleanMatrix.wrap(arr);
-            boolean[] col0 = m.columnCopy(0);
-            assertArrayEquals(new boolean[] { true, false }, col0);
-            boolean[] col1 = m.columnCopy(1);
-            assertArrayEquals(new boolean[] { false, true }, col1);
-        }
-
-        @Test
-        public void testColumnCopy_Shape2By3_ArrayValues_FirstColumnSnapshot() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false, true }, { false, true, false } });
-            boolean[] col = m.columnCopy(0);
-            assertArrayEquals(new boolean[] { true, false }, col);
         }
 
         @Test
@@ -1112,17 +1021,11 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertThrows(IndexOutOfBoundsException.class, () -> m.columnCopy(2));
         }
 
-        @Test
-        public void testColumnCopy_InvalidIndex() {
+        @ParameterizedTest
+        @ValueSource(ints = { -1, 2, 5 })
+        public void testColumnCopy_InvalidIndex(final int index) {
             BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.columnCopy(-1));
-            assertThrows(IndexOutOfBoundsException.class, () -> m.columnCopy(2));
-        }
-
-        @Test
-        public void testColumnCopy_InvalidIndex_Shape1By2_Validation() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.columnCopy(5));
+            assertThrows(IndexOutOfBoundsException.class, () -> m.columnCopy(index));
         }
     }
 
@@ -1166,14 +1069,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testSetRow_Shape2By2() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            m.setRow(0, new boolean[] { false, false });
-            assertFalse(m.get(0, 0));
-            assertFalse(m.get(0, 1));
-        }
-
-        @Test
         public void testSetRow_InvalidLength() {
             BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { false, false, false } });
             assertThrows(IllegalArgumentException.class, () -> m.setRow(0, new boolean[] { true, true }));
@@ -1184,12 +1079,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
             BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { false, false } });
             assertThrows(IndexOutOfBoundsException.class, () -> m.setRow(-1, new boolean[] { true, true }));
             assertThrows(IndexOutOfBoundsException.class, () -> m.setRow(1, new boolean[] { true, true }));
-        }
-
-        @Test
-        public void testSetRow_InvalidLength_Shape1By2_Validation() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false } });
-            assertThrows(IllegalArgumentException.class, () -> m.setRow(0, new boolean[] { true }));
         }
     }
 
@@ -1233,14 +1122,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testSetColumn_Shape2By2() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            m.setColumn(0, new boolean[] { false, false });
-            assertFalse(m.get(0, 0));
-            assertFalse(m.get(1, 0));
-        }
-
-        @Test
         public void testAliasedArraySourcesAreSnapshotted() {
             BooleanMatrix columnMatrix = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
             columnMatrix.setColumn(1, columnMatrix.rowView(0));
@@ -1254,12 +1135,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
             BooleanMatrix fillMatrix = BooleanMatrix.wrap(backing);
             fillMatrix.copyFrom(1, 0, backing);
             assertArrayEquals(new boolean[] { false, true }, fillMatrix.rowCopy(2));
-        }
-
-        @Test
-        public void testSetColumn_InvalidLength() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { false, false }, { false, false } });
-            assertThrows(IllegalArgumentException.class, () -> m.setColumn(0, new boolean[] { true }));
         }
 
         @Test
@@ -1310,16 +1185,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testUpdateRow() {
-            boolean[][] arr = { { true, false }, { false, true } };
-            BooleanMatrix matrix = BooleanMatrix.wrap(arr);
-
-            matrix.updateRow(0, val -> !val);
-            assertFalse(matrix.get(0, 0));
-            assertTrue(matrix.get(0, 1));
-        }
-
-        @Test
         public void testUpdateRow_Shape2By2_ArrayValues() {
             BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
             m.updateRow(0, x -> !x);
@@ -1327,7 +1192,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertArrayEquals(new boolean[] { false, true }, m.rowView(1)); // unchanged
         }
 
-        // Test rotate270() with tall matrix
         @Test
         public void testUpdateRow_AllElements() {
             BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false, true }, { false, true, false } });
@@ -1353,15 +1217,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertArrayEquals(new boolean[] { true, true }, m.rowView(2));
         }
 
-        // Original unchanged
-        @Test
-        public void testUpdateRow_Shape2By2() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            m.updateRow(0, val -> !val);
-            assertFalse(m.get(0, 0));
-            assertTrue(m.get(0, 1));
-        }
-
         @Test
         public void testUpdateRowAndUpdateColumnNullOperator() {
             boolean[][] arr = { { true, false }, { false, true } };
@@ -1385,16 +1240,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
     class UpdateColumnTests {
 
         @Test
-        public void testUpdateColumn() {
-            boolean[][] arr = { { true, false }, { false, true } };
-            BooleanMatrix matrix = BooleanMatrix.wrap(arr);
-
-            matrix.updateColumn(0, val -> !val);
-            assertFalse(matrix.get(0, 0));
-            assertTrue(matrix.get(1, 0));
-        }
-
-        @Test
         public void testUpdateColumn_Shape2By2_ArrayValues() {
             BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
             m.updateColumn(0, x -> !x);
@@ -1402,7 +1247,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertArrayEquals(new boolean[] { false, true }, m.columnCopy(1)); // unchanged
         }
 
-        // Test transpose() with tall matrix
         @Test
         public void testUpdateColumn_AllElements() {
             BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true }, { true, false } });
@@ -1425,14 +1269,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
             m.updateColumn(2, val -> !val);
             assertArrayEquals(new boolean[] { true, false, false }, m.rowView(0));
             assertArrayEquals(new boolean[] { false, false, true }, m.rowView(1));
-        }
-
-        @Test
-        public void testUpdateColumn_Shape2By2() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            m.updateColumn(0, val -> !val);
-            assertFalse(m.get(0, 0));
-            assertTrue(m.get(1, 0));
         }
     }
 
@@ -1464,13 +1300,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
         public void testGetLU2RD_nonSquare() {
             BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false } });
             assertArrayEquals(new boolean[] { true }, m.mainDiagonalCopy());
-        }
-
-        @Test
-        public void testMainDiagonalCopy_Shape3By3_ArrayValues_AlternatingBooleanDiagonal() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false, true }, { false, true, false }, { true, false, true } });
-            boolean[] diag = m.mainDiagonalCopy();
-            assertArrayEquals(new boolean[] { true, true, true }, diag);
         }
 
         @Test
@@ -1567,18 +1396,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
             BooleanMatrix m = BooleanMatrix.empty();
             assertThrows(IllegalArgumentException.class, () -> m.setMainDiagonal(null));
             assertThrows(IllegalArgumentException.class, () -> m.setAntiDiagonal(null));
-        }
-
-        @Test
-        public void testSetLU2RD_invalidLength() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[3][3]);
-            assertThrows(IllegalArgumentException.class, () -> m.setMainDiagonal(new boolean[] { true, true }));
-        }
-
-        @Test
-        public void testSetMainDiagonal_InvalidLength() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            assertThrows(IllegalArgumentException.class, () -> m.setMainDiagonal(new boolean[] { true }));
         }
     }
 
@@ -1724,12 +1541,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertFalse(m.get(1, 1));
             assertFalse(m.get(2, 0));
         }
-
-        @Test
-        public void testSetAntiDiagonal_InvalidLength() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[3][3]);
-            assertThrows(IllegalArgumentException.class, () -> m.setAntiDiagonal(new boolean[] { true, true }));
-        }
     }
 
     @Nested
@@ -1870,16 +1681,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testUpdateAll_BiFunction() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            m.updateAll((i, j) -> i == j);
-            assertTrue(m.get(0, 0));
-            assertFalse(m.get(0, 1));
-            assertFalse(m.get(1, 0));
-            assertTrue(m.get(1, 1));
-        }
-
-        @Test
         public void testUpdateAll_WithConstant() {
             BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
             m.updateAll(val -> true);
@@ -1887,16 +1688,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertTrue(m.get(0, 1));
             assertTrue(m.get(1, 0));
             assertTrue(m.get(1, 1));
-        }
-
-        @Test
-        public void testUpdateAll_UnaryOperator() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            m.updateAll(val -> !val);
-            assertFalse(m.get(0, 0));
-            assertTrue(m.get(0, 1));
-            assertTrue(m.get(1, 0));
-            assertFalse(m.get(1, 1));
         }
 
         @ParameterizedTest
@@ -2044,16 +1835,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testReplaceIf_Predicate_Shape2By2() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            m.replaceIf(val -> !val, true);
-            assertTrue(m.get(0, 0));
-            assertTrue(m.get(0, 1));
-            assertTrue(m.get(1, 0));
-            assertTrue(m.get(1, 1));
-        }
-
-        @Test
         public void testReplaceIf_BiPredicate_Shape3By3() {
             BooleanMatrix m = BooleanMatrix.wrap(new boolean[3][3]);
             m.replaceIf((i, j) -> i == j, true);
@@ -2081,22 +1862,11 @@ class BooleanMatrixTest extends MatrixTestSupport {
     class MapTests {
 
         @Test
-        public void testMap() {
-            boolean[][] arr = { { true, false }, { false, true } };
-            BooleanMatrix matrix = BooleanMatrix.wrap(arr);
-
-            BooleanMatrix mapped = matrix.map(val -> !val);
-            assertFalse(mapped.get(0, 0));
-            assertTrue(mapped.get(0, 1));
-            assertTrue(mapped.get(1, 0));
-            assertFalse(mapped.get(1, 1));
-        }
-
-        @Test
         public void testMap_IdentityFunction() {
             BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
             BooleanMatrix result = m.map(x -> x);
             assertEquals(m, result);
+            assertNotSame(m, result);
         }
 
         @Test
@@ -2111,32 +1881,12 @@ class BooleanMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testMap_Identity() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            BooleanMatrix mapped = m.map(val -> val);
-            assertTrue(mapped.get(0, 0));
-            assertFalse(mapped.get(0, 1));
-            assertNotSame(m, mapped);
-        }
-
-        @Test
         public void testMapNullMapper() {
             boolean[][] arr = { { true, false }, { false, true } };
             BooleanMatrix matrix = BooleanMatrix.wrap(arr);
 
             assertThrows(IllegalArgumentException.class, () -> matrix.map((Throwables.BooleanUnaryOperator<RuntimeException>) null));
             assertThrows(IllegalArgumentException.class, () -> matrix.mapToObj((Throwables.BooleanFunction<String, RuntimeException>) null, String.class));
-        }
-
-        @Test
-        public void testBooleanMatrixRowsForZeroColumnMatrix() {
-            final BooleanMatrix matrix = BooleanMatrix.wrap(new boolean[][] { {}, {}, {} });
-            final List<List<Boolean>> rows = matrix.rowStreams().map(row -> row.toList()).toList();
-
-            assertEquals(3, rows.size());
-            assertTrue(rows.get(0).isEmpty());
-            assertTrue(rows.get(1).isEmpty());
-            assertTrue(rows.get(2).isEmpty());
         }
     }
 
@@ -2224,21 +1974,15 @@ class BooleanMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testMapToObj_Shape2By2_MapsBooleanWords() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            Matrix<String> stringMatrix = m.mapToObj(val -> val ? "YES" : "NO", String.class);
-            assertEquals("YES", stringMatrix.get(0, 0));
-            assertEquals("NO", stringMatrix.get(0, 1));
-        }
-
-        @Test
-        public void testMapToObj_NullHandling() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            Matrix<Integer> result = m.mapToObj(x -> x ? 1 : 0, Integer.class);
-            assertEquals(Integer.valueOf(1), result.get(0, 0));
-            assertEquals(Integer.valueOf(0), result.get(0, 1));
-            assertEquals(Integer.valueOf(0), result.get(1, 0));
-            assertEquals(Integer.valueOf(1), result.get(1, 1));
+        public void testMapToObj_WideSingleRowSplitsParallelBandsMatchingSequential() {
+            final boolean[][] wideBool = new boolean[1][200];
+            for (int j = 0; j < 200; j++) {
+                wideBool[0][j] = (j & 1) == 0;
+            }
+            final BooleanMatrix bmWide = BooleanMatrix.wrap(wideBool);
+            final Matrix<String> mappedSeq = under(ParallelMode.FORCE_OFF, () -> bmWide.mapToObj(b -> b ? "T" : "F", String.class));
+            final Matrix<String> mappedPar = under(ParallelMode.FORCE_ON, () -> bmWide.mapToObj(b -> b ? "T" : "F", String.class));
+            assertEquals(mappedSeq, mappedPar);
         }
     }
 
@@ -2258,29 +2002,8 @@ class BooleanMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testFill_WithValue() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            m.fill(true);
-            for (int i = 0; i < m.rowCount(); i++) {
-                for (int j = 0; j < m.columnCount(); j++) {
-                    assertTrue(m.get(i, j));
-                }
-            }
-        }
-
-        @Test
         public void testFill_SingleValue() {
             BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { false, false }, { false, false } });
-            m.fill(true);
-            assertTrue(m.get(0, 0));
-            assertTrue(m.get(0, 1));
-            assertTrue(m.get(1, 0));
-            assertTrue(m.get(1, 1));
-        }
-
-        @Test
-        public void testFill_SingleValue_Shape2By2() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
             m.fill(true);
             assertTrue(m.get(0, 0));
             assertTrue(m.get(0, 1));
@@ -2305,7 +2028,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertFalse(matrix.get(1, 1));
         }
 
-        // Pins the fill(int, int, boolean[][]) javadoc example: a source row extending past the
         @Test
         public void testCopyFromWithIndices() {
             boolean[][] arr = { { true, false, true }, { false, true, false } };
@@ -2377,17 +2099,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testCopyFrom_Shape2By2_PreservesCellsOutsideCopiedRegion() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[3][3]);
-            m.copyFrom(new boolean[][] { { true, true }, { true, true } });
-            assertTrue(m.get(0, 0));
-            assertTrue(m.get(0, 1));
-            assertTrue(m.get(1, 0));
-            assertTrue(m.get(1, 1));
-            assertFalse(m.get(2, 2));
-        }
-
-        @Test
         public void testCopyFromWithPosition() {
             BooleanMatrix m = BooleanMatrix.wrap(new boolean[4][4]);
             m.copyFrom(1, 1, new boolean[][] { { true, true }, { true, true } });
@@ -2419,6 +2130,7 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertTrue(m.get(1, 1));
             assertFalse(m.get(1, 2));
             assertFalse(m.get(2, 0));
+            assertFalse(m.get(2, 2));
         }
 
         @Test
@@ -2440,13 +2152,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
             m.copyFrom(new boolean[0][0]);
             assertTrue(m.get(0, 0));
             assertFalse(m.get(0, 1));
-        }
-
-        @Test
-        public void testCopyFrom_OutOfBounds() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            boolean[][] patch = { { true, false }, { false, true } };
-            assertThrows(IndexOutOfBoundsException.class, () -> m.copyFrom(-1, 0, patch));
         }
 
         @Test
@@ -2483,48 +2188,12 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertEquals(matrix.rowCount(), copy.rowCount());
             assertEquals(matrix.columnCount(), copy.columnCount());
             assertTrue(copy.get(0, 0));
+            assertFalse(copy.get(0, 1));
 
             // Ensure it's a deep copy
             copy.set(0, 0, false);
             assertTrue(matrix.get(0, 0));
-        }
-
-        @Test
-        public void testCopy_Shape2By2() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            BooleanMatrix copy = m.copy();
-            assertEquals(m.rowCount(), copy.rowCount());
-            assertEquals(m.columnCount(), copy.columnCount());
-            assertTrue(copy.get(0, 0));
-
-            // Modify copy shouldn't affect original
-            copy.set(0, 0, false);
-            assertTrue(m.get(0, 0));
             assertFalse(copy.get(0, 0));
-        }
-
-        @Test
-        public void testCopy_Shape2By2_FirstRowAndIndependentStorage() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            BooleanMatrix copy = m.copy();
-            assertEquals(2, copy.rowCount());
-            assertEquals(2, copy.columnCount());
-            assertTrue(copy.get(0, 0));
-            assertFalse(copy.get(0, 1));
-            copy.set(0, 0, false);
-            assertTrue(m.get(0, 0));
-        }
-
-        @Test
-        public void testCopy_Shape2By2_DimensionsAndIndependentStorage() {
-            BooleanMatrix original = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            BooleanMatrix copy = original.copy();
-            assertEquals(original.rowCount(), copy.rowCount());
-            assertEquals(original.columnCount(), copy.columnCount());
-            assertTrue(copy.get(0, 0));
-            // Modify copy
-            copy.set(0, 0, false);
-            assertTrue(original.get(0, 0)); // Original unchanged
         }
 
         @Test
@@ -2532,6 +2201,37 @@ class BooleanMatrixTest extends MatrixTestSupport {
             BooleanMatrix m = BooleanMatrix.empty();
             BooleanMatrix copy = m.copy();
             assertTrue(copy.isEmpty());
+        }
+
+        @Test
+        public void testZeroRowResultMethodsPreserveLogicalColumnCount() {
+            BooleanMatrix matrix = new BooleanMatrix(new boolean[0][], 3);
+            BooleanMatrix other = new BooleanMatrix(new boolean[0][], 3);
+
+            assertShape(0, 3, matrix.copy());
+            assertShape(0, 3, matrix.copyRows(0, 0));
+            assertShape(0, 2, matrix.copyRegion(0, 0, 1, 3));
+            assertShape(0, 3, matrix.map(value -> !value));
+            assertShape(0, 3, matrix.mapToObj(Boolean::valueOf, Boolean.class));
+            assertShape(0, 5, matrix.resize(0, 5));
+            assertShape(0, 5, matrix.pad(0, 0, 1, 1));
+            assertShape(3, 0, matrix.rotate90());
+            assertShape(0, 3, matrix.rotate180());
+            assertShape(3, 0, matrix.rotate270());
+            assertShape(3, 0, matrix.transpose());
+            assertShape(0, 4, matrix.reshapeAndPad(0, 4));
+            assertShape(0, 6, matrix.repeatElements(2, 2));
+            assertShape(0, 6, matrix.repeatMatrix(2, 2));
+            assertShape(0, 3, matrix.and(other));
+            assertShape(0, 3, matrix.or(other));
+            assertShape(0, 3, matrix.xor(other));
+            assertShape(0, 3, matrix.not());
+            assertShape(0, 3, matrix.stackVertically(other));
+            assertShape(0, 6, matrix.stackHorizontally(other));
+            assertShape(0, 3, matrix.boxed());
+            assertShape(0, 3, matrix.toIntMatrix());
+            assertShape(0, 3, matrix.zipWith(other, (left, right) -> left));
+            assertShape(0, 3, matrix.zipWith(other, other, (first, second, third) -> first));
         }
     }
 
@@ -2635,8 +2335,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertTrue(m.get(0, 0));
         }
 
-        // An empty row slice keeps the column count (0 x N) and an empty column slice keeps the row
-        // count (N x 0); only an empty range in BOTH dimensions collapses to 0 x 0.
         @Test
         public void testCopyRegion() {
             boolean[][] arr = { { true, false, true }, { false, true, false } };
@@ -2813,17 +2511,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testResize() {
-            boolean[][] arr = { { true, false }, { false, true } };
-            BooleanMatrix matrix = BooleanMatrix.wrap(arr);
-
-            BooleanMatrix extended = matrix.resize(3, 3);
-            assertEquals(3, extended.rowCount());
-            assertEquals(3, extended.columnCount());
-            assertFalse(extended.get(2, 2));
-        }
-
-        @Test
         public void testResizeWithDefault() {
             boolean[][] arr = { { true, false }, { false, true } };
             BooleanMatrix matrix = BooleanMatrix.wrap(arr);
@@ -2831,6 +2518,7 @@ class BooleanMatrixTest extends MatrixTestSupport {
             BooleanMatrix extended = matrix.resize(3, 3, true);
             assertEquals(3, extended.rowCount());
             assertEquals(3, extended.columnCount());
+            assertTrue(extended.get(0, 0));
             assertTrue(extended.get(2, 2));
 
             assertThrows(IllegalArgumentException.class, () -> matrix.resize(-1, 3, true));
@@ -2855,16 +2543,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertEquals(2, truncated.columnCount());
             assertTrue(truncated.get(0, 0));
             assertTrue(truncated.get(1, 1));
-        }
-
-        @Test
-        public void testResize_WithDefaultValue_Shape2By2() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            BooleanMatrix extended = m.resize(3, 3, true);
-            assertEquals(3, extended.rowCount());
-            assertEquals(3, extended.columnCount());
-            assertTrue(extended.get(0, 0));
-            assertTrue(extended.get(2, 2)); // new cell
         }
 
         @Test
@@ -2946,6 +2624,19 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertEquals(1, extended.rowCount());
             assertEquals(1, extended.columnCount());
         }
+
+        @Test
+        public void testResize_GrowingRowsWithZeroColumnsProducesDistinctRows() {
+            final BooleanMatrix resized = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } }).resize(4, 0, true);
+            assertEquals(4, resized.rowCount());
+            assertEquals(0, resized.columnCount());
+            for (int i = 0; i < 4; i++) {
+                for (int j = i + 1; j < 4; j++) {
+                    assertNotSame(resized.rowView(i), resized.rowView(j));
+                }
+            }
+            assertEquals(resized, BooleanMatrix.wrap(resized.unsafeBackingArray()));
+        }
     }
 
     @Nested
@@ -2960,6 +2651,7 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertEquals(4, extended.rowCount());
             assertEquals(4, extended.columnCount());
             assertFalse(extended.get(0, 0));
+            assertTrue(extended.get(1, 1));
         }
 
         @Test
@@ -2971,6 +2663,7 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertEquals(4, extended.rowCount());
             assertEquals(4, extended.columnCount());
             assertTrue(extended.get(0, 0));
+            assertTrue(extended.get(3, 3));
 
             assertThrows(IllegalArgumentException.class, () -> matrix.pad(-1, 1, 1, 1, true));
         }
@@ -3023,25 +2716,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertEquals(3, extended.columnCount());
             assertFalse(extended.get(1, 1));
             assertTrue(extended.get(0, 0));
-        }
-
-        @Test
-        public void testPad_FourParams() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            BooleanMatrix extended = m.pad(1, 1, 1, 1);
-            assertEquals(4, extended.rowCount());
-            assertEquals(4, extended.columnCount());
-            assertTrue(extended.get(1, 1));
-        }
-
-        @Test
-        public void testPad_FourParamsWithDefault() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            BooleanMatrix extended = m.pad(1, 1, 1, 1, true);
-            assertEquals(4, extended.rowCount());
-            assertEquals(4, extended.columnCount());
-            assertTrue(extended.get(0, 0));
-            assertTrue(extended.get(3, 3));
         }
 
         @Test
@@ -3143,38 +2817,11 @@ class BooleanMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testFlipHorizontallyInPlace_Shape2By3() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false, true }, { false, true, false } });
-            m.flipHorizontallyInPlace();
-            assertTrue(m.get(0, 0));
-            assertFalse(m.get(0, 1));
-            assertTrue(m.get(0, 2));
-            assertFalse(m.get(1, 0));
-        }
-
-        @Test
-        public void testFlipHorizontallyInPlace_Shape2By3_ReversesFirstRow() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false, true }, { false, true, false } });
-            m.flipHorizontallyInPlace();
-            assertTrue(m.get(0, 2));
-            assertFalse(m.get(0, 1));
-            assertTrue(m.get(0, 0));
-        }
-
-        @Test
         public void testFlipHorizontallyInPlace_Shape2By3_ArrayValues() {
             BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false, true }, { false, true, false } });
             m.flipHorizontallyInPlace();
             assertArrayEquals(new boolean[] { true, false, true }, m.rowView(0));
             assertArrayEquals(new boolean[] { false, true, false }, m.rowView(1));
-        }
-
-        @Test
-        public void testFlipHorizontallyInPlace() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            m.flipHorizontallyInPlace();
-            assertFalse(m.get(0, 0));
-            assertTrue(m.get(0, 1));
         }
 
         @Test
@@ -3219,89 +2866,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
     }
 
     @Nested
-    class FlipVerticallyInPlaceTests {
-
-        @Test
-        public void testReverseV() {
-            boolean[][] arr = { { true, false }, { false, true } };
-            BooleanMatrix matrix = BooleanMatrix.wrap(arr);
-
-            matrix.flipVerticallyInPlace();
-            assertFalse(matrix.get(0, 0));
-            assertTrue(matrix.get(1, 0));
-        }
-
-        @Test
-        public void testFlipVerticallyInPlace_Shape3By2() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true }, { true, false } });
-            m.flipVerticallyInPlace();
-            assertTrue(m.get(0, 0));
-            assertFalse(m.get(0, 1));
-            assertFalse(m.get(1, 0));
-            assertTrue(m.get(2, 0));
-        }
-
-        @Test
-        public void testFlipVerticallyInPlace_Shape2By2() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            m.flipVerticallyInPlace();
-            assertFalse(m.get(0, 0));
-            assertTrue(m.get(0, 1));
-            assertTrue(m.get(1, 0));
-            assertFalse(m.get(1, 1));
-        }
-
-        @Test
-        public void testFlipVerticallyInPlace_Shape3By2_ArrayValues() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true }, { true, true } });
-            m.flipVerticallyInPlace();
-            assertArrayEquals(new boolean[] { true, false, true }, m.columnCopy(0));
-            assertArrayEquals(new boolean[] { true, true, false }, m.columnCopy(1));
-        }
-
-        @Test
-        public void testFlipVerticallyInPlace() {
-            BooleanMatrix matrix = BooleanMatrix.wrap(new boolean[][] { { true, false }, { true, true }, { false, true } });
-            matrix.flipVerticallyInPlace();
-            // matrix is now [[false, true], [true, true], [true, false]]
-            assertFalse(matrix.get(0, 0));
-            assertTrue(matrix.get(0, 1));
-            assertTrue(matrix.get(1, 0));
-            assertTrue(matrix.get(1, 1));
-            assertTrue(matrix.get(2, 0));
-            assertFalse(matrix.get(2, 1));
-        }
-
-        @Test
-        public void testFlipInPlaceVertically() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true }, { true, true } });
-            m.flipVerticallyInPlace();
-            assertTrue(m.get(0, 0));
-            assertTrue(m.get(0, 1));
-            assertFalse(m.get(1, 0));
-            assertTrue(m.get(1, 1));
-            assertTrue(m.get(2, 0));
-            assertFalse(m.get(2, 1));
-        }
-
-        @Test
-        public void testFlipVerticallyInPlace_SingleColumn() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true }, { false }, { true } });
-            m.flipVerticallyInPlace();
-            assertArrayEquals(new boolean[] { true, false, true }, m.columnCopy(0));
-        }
-
-        @Test
-        public void testFlipInPlaceVertically_SingleRow() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false, true } });
-            m.flipVerticallyInPlace();
-            assertTrue(m.get(0, 0));
-            assertFalse(m.get(0, 1));
-            assertTrue(m.get(0, 2));
-        }
-    }
-
-    @Nested
     class FlipHorizontallyTests {
 
         @Test
@@ -3318,28 +2882,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testFlipHorizontally_Shape2By3() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false, true }, { false, true, false } });
-            BooleanMatrix flipped = m.flipHorizontally();
-            assertTrue(flipped.get(0, 0));
-            assertFalse(flipped.get(0, 1));
-            assertTrue(flipped.get(0, 2));
-
-            // Original unchanged
-            assertTrue(m.get(0, 0));
-        }
-
-        @Test
-        public void testFlipHorizontally_Shape2By3_ReversesFirstRowAndPreservesSource() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false, true }, { false, true, false } });
-            BooleanMatrix flipped = m.flipHorizontally();
-            assertTrue(flipped.get(0, 2));
-            assertFalse(flipped.get(0, 1));
-            assertTrue(flipped.get(0, 0));
-            assertTrue(m.get(0, 0));
-        }
-
-        @Test
         public void testFlipHorizontally_Shape2By3_IndependentStorage_ArrayValues() {
             BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false, true }, { false, true, false } });
             BooleanMatrix flipped = m.flipHorizontally();
@@ -3348,32 +2890,12 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertArrayEquals(new boolean[] { true, false, true }, flipped.rowView(0));
             assertArrayEquals(new boolean[] { false, true, false }, flipped.rowView(1));
             assertNotSame(m, flipped);
-        }
-
-        @Test
-        public void testFlipHorizontally() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            BooleanMatrix flipped = m.flipHorizontally();
-            assertFalse(flipped.get(0, 0));
-            assertTrue(flipped.get(0, 1));
+            assertTrue(m.get(0, 0));
         }
     }
 
     @Nested
     class FlipVerticallyTests {
-
-        @Test
-        public void testFlipVertically() {
-            boolean[][] arr = { { true, false }, { false, true } };
-            BooleanMatrix matrix = BooleanMatrix.wrap(arr);
-
-            BooleanMatrix flipped = matrix.flipVertically();
-            assertFalse(flipped.get(0, 0));
-            assertTrue(flipped.get(1, 0));
-
-            // Original unchanged
-            assertTrue(matrix.get(0, 0));
-        }
 
         @Test
         public void testFlipVertically_Shape3By2() {
@@ -3414,18 +2936,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
     class Rotate90Tests {
 
         @Test
-        public void testRotate90() {
-            boolean[][] arr = { { true, false }, { false, true } };
-            BooleanMatrix matrix = BooleanMatrix.wrap(arr);
-
-            BooleanMatrix rotated = matrix.rotate90();
-            assertEquals(2, rotated.rowCount());
-            assertEquals(2, rotated.columnCount());
-            assertFalse(rotated.get(0, 0));
-            assertTrue(rotated.get(0, 1));
-        }
-
-        @Test
         public void testRotate90_Shape2By2() {
             BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
             BooleanMatrix rotated = m.rotate90();
@@ -3459,18 +2969,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
 
     @Nested
     class Rotate180Tests {
-
-        @Test
-        public void testRotate180() {
-            boolean[][] arr = { { true, false }, { false, true } };
-            BooleanMatrix matrix = BooleanMatrix.wrap(arr);
-
-            BooleanMatrix rotated = matrix.rotate180();
-            assertEquals(2, rotated.rowCount());
-            assertEquals(2, rotated.columnCount());
-            assertTrue(rotated.get(0, 0));
-            assertFalse(rotated.get(0, 1));
-        }
 
         @Test
         public void testRotate180_Shape2By2() {
@@ -3513,18 +3011,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
     class Rotate270Tests {
 
         @Test
-        public void testRotate270() {
-            boolean[][] arr = { { true, false }, { false, true } };
-            BooleanMatrix matrix = BooleanMatrix.wrap(arr);
-
-            BooleanMatrix rotated = matrix.rotate270();
-            assertEquals(2, rotated.rowCount());
-            assertEquals(2, rotated.columnCount());
-            assertFalse(rotated.get(0, 0));
-            assertTrue(rotated.get(1, 0));
-        }
-
-        @Test
         public void testRotate270_Shape2By2() {
             BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
             BooleanMatrix rotated = m.rotate270();
@@ -3550,19 +3036,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
 
     @Nested
     class TransposeTests {
-
-        // Test reshape with too-small dimensions throws exception
-        @Test
-        public void testTranspose() {
-            boolean[][] arr = { { true, false, true }, { false, true, false } };
-            BooleanMatrix matrix = BooleanMatrix.wrap(arr);
-
-            BooleanMatrix transposed = matrix.transpose();
-            assertEquals(3, transposed.rowCount());
-            assertEquals(2, transposed.columnCount());
-            assertTrue(transposed.get(0, 0));
-            assertFalse(transposed.get(0, 1));
-        }
 
         @Test
         public void testTranspose_Shape2By3() {
@@ -3677,22 +3150,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
     class RepeatElementsTests {
 
         @Test
-        public void testRepeatElements() {
-            boolean[][] arr = { { true, false } };
-            BooleanMatrix matrix = BooleanMatrix.wrap(arr);
-
-            BooleanMatrix repeated = matrix.repeatElements(2, 3);
-            assertEquals(2, repeated.rowCount());
-            assertEquals(6, repeated.columnCount());
-            assertTrue(repeated.get(0, 0));
-            assertTrue(repeated.get(0, 1));
-            assertTrue(repeated.get(0, 2));
-            assertFalse(repeated.get(0, 3));
-
-            assertThrows(IllegalArgumentException.class, () -> matrix.repeatElements(0, 1));
-        }
-
-        @Test
         public void testRepeatElements_Shape1By2() {
             BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false } });
             BooleanMatrix repeated = m.repeatElements(2, 3);
@@ -3787,13 +3244,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertThrows(IllegalArgumentException.class, () -> m.repeatElements(1, 0));
         }
 
-        @Test
-        public void testRepeatElements_InvalidRepeats() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true } });
-            assertThrows(IllegalArgumentException.class, () -> m.repeatElements(0, 1));
-            assertThrows(IllegalArgumentException.class, () -> m.repeatElements(1, 0));
-        }
-
         @ParameterizedTest
         @CsvSource({ "2147483647, 1", "1, 2147483647" })
         public void testRepeatElements_RejectsOverflowBeforeAllocation(final int rows, final int columns) {
@@ -3874,7 +3324,7 @@ class BooleanMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRepeatMatrix_Shape2By2_VerticalTileBoundary() {
+        public void testRepeatMatrix_Shape2By2_VerticalAndDiagonalTileBoundary() {
             BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
             BooleanMatrix result = m.repeatMatrix(2, 2);
             assertEquals(4, result.rowCount());
@@ -3883,17 +3333,7 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertFalse(result.get(0, 1));
             assertTrue(result.get(2, 0));
             assertFalse(result.get(2, 1));
-        }
-
-        @Test
-        public void testRepeatMatrix_Shape2By2_DiagonalTileBoundary() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            BooleanMatrix repeated = m.repeatMatrix(2, 2);
-            assertEquals(4, repeated.rowCount());
-            assertEquals(4, repeated.columnCount());
-            assertTrue(repeated.get(0, 0));
-            assertFalse(repeated.get(0, 1));
-            assertTrue(repeated.get(2, 2));
+            assertTrue(result.get(2, 2));
         }
 
         @Test
@@ -3947,13 +3387,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertThrows(IllegalArgumentException.class, () -> m.repeatMatrix(1, 0));
         }
 
-        @Test
-        public void testRepeatMatrix_InvalidRepeats() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true } });
-            assertThrows(IllegalArgumentException.class, () -> m.repeatMatrix(0, 1));
-            assertThrows(IllegalArgumentException.class, () -> m.repeatMatrix(1, 0));
-        }
-
         @ParameterizedTest
         @CsvSource({ "2147483647, 1", "1, 2147483647" })
         public void testRepeatMatrix_RejectsOverflowBeforeAllocation(final int rows, final int columns) {
@@ -3991,43 +3424,16 @@ class BooleanMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testFlatten_Shape2By2_EveryListElement() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            BooleanList flat = m.flatten();
-            assertEquals(4, flat.size());
-            assertTrue(flat.get(0));
-            assertFalse(flat.get(1));
-            assertFalse(flat.get(2));
-            assertTrue(flat.get(3));
-        }
-
-        @Test
         public void testFlatten_Empty() {
             BooleanMatrix empty = BooleanMatrix.empty();
             BooleanList flat = empty.flatten();
             assertTrue(flat.isEmpty());
-        }
-
-        @Test
-        public void testFlatten_EmptyMatrix() {
-            BooleanMatrix m = BooleanMatrix.empty();
-            BooleanList flattened = m.flatten();
-            assertEquals(0, flattened.size());
+            assertEquals(0, flat.size());
         }
     }
 
     @Nested
     class MutateViaFlatArrayTests {
-
-        @Test
-        public void testFlatOp() {
-            boolean[][] arr = { { true, false }, { false, true } };
-            BooleanMatrix matrix = BooleanMatrix.wrap(arr);
-
-            int[] count = { 0 };
-            matrix.mutateViaFlatArray(array -> count[0] += array.length);
-            assertEquals(4, count[0]);
-        }
 
         @Test
         public void testMutateViaFlatArray_Shape3By3() {
@@ -4136,11 +3542,42 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertThrows(IllegalArgumentException.class, () -> a.and(b));
         }
 
-        // Exercise the custom object iterators used by horizontal and vertical boxed streams.
         @Test
         public void testAnd_NullThrows() {
             BooleanMatrix a = BooleanMatrix.wrap(new boolean[][] { { true } });
             assertThrows(IllegalArgumentException.class, () -> a.and(null));
+        }
+
+        @Test
+        public void testAnd_MatchesLogicalOperatorAcrossModesAndShapes() {
+            final BooleanMatrix left = BooleanMatrix.wrap(new boolean[][] { { true, true, false, false } });
+            final BooleanMatrix right = BooleanMatrix.wrap(new boolean[][] { { true, false, true, false } });
+
+            for (final ParallelMode mode : new ParallelMode[] { ParallelMode.FORCE_OFF, ParallelMode.FORCE_ON }) {
+                assertEquals(BooleanMatrix.wrap(new boolean[][] { { true, false, false, false } }), under(mode, () -> left.and(right)), mode.name());
+            }
+
+            final Random random = new Random(27);
+
+            for (final int[] shape : new int[][] { { 0, 0 }, { 0, 4 }, { 4, 0 }, { 1, 1 }, { 3, 70 }, { 70, 3 }, { 33, 33 } }) {
+                final BooleanMatrix a = randomBooleans(shape[0], shape[1], random, 0.5);
+                final BooleanMatrix b = randomBooleans(shape[0], shape[1], random, 0.5);
+                final BooleanMatrix expectedAnd = a.zipWith(b, (x, y) -> x && y);
+
+                for (final ParallelMode mode : new ParallelMode[] { ParallelMode.FORCE_OFF, ParallelMode.FORCE_ON }) {
+                    final String label = shape[0] + "x" + shape[1] + " " + mode;
+                    assertEquals(expectedAnd, under(mode, () -> a.and(b)), "and " + label);
+                    assertEquals(a, under(mode, () -> a.and(a)), "self and " + label);
+                }
+            }
+        }
+
+        @Test
+        public void testAnd_SelfReturnsIndependentEqualCopy() {
+            final BooleanMatrix bm = BooleanMatrix.wrap(new boolean[][] { { true, false, true }, { false, true, false } });
+            final BooleanMatrix selfAnd = bm.and(bm);
+            assertEquals(bm, selfAnd);
+            assertNotSame(bm.rowView(0), selfAnd.rowView(0));
         }
     }
 
@@ -4168,39 +3605,42 @@ class BooleanMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testZeroRowResultMethodsPreserveLogicalColumnCount() {
-            BooleanMatrix matrix = new BooleanMatrix(new boolean[0][], 3);
-            BooleanMatrix other = new BooleanMatrix(new boolean[0][], 3);
-
-            assertShape(0, 3, matrix.copy());
-            assertShape(0, 3, matrix.copyRows(0, 0));
-            assertShape(0, 2, matrix.copyRegion(0, 0, 1, 3));
-            assertShape(0, 3, matrix.map(value -> !value));
-            assertShape(0, 3, matrix.mapToObj(Boolean::valueOf, Boolean.class));
-            assertShape(0, 5, matrix.resize(0, 5));
-            assertShape(0, 5, matrix.pad(0, 0, 1, 1));
-            assertShape(3, 0, matrix.rotate90());
-            assertShape(0, 3, matrix.rotate180());
-            assertShape(3, 0, matrix.rotate270());
-            assertShape(3, 0, matrix.transpose());
-            assertShape(0, 4, matrix.reshapeAndPad(0, 4));
-            assertShape(0, 6, matrix.repeatElements(2, 2));
-            assertShape(0, 6, matrix.repeatMatrix(2, 2));
-            assertShape(0, 3, matrix.and(other));
-            assertShape(0, 3, matrix.or(other));
-            assertShape(0, 3, matrix.xor(other));
-            assertShape(0, 3, matrix.stackVertically(other));
-            assertShape(0, 6, matrix.stackHorizontally(other));
-            assertShape(0, 3, matrix.boxed());
-            assertShape(0, 3, matrix.zipWith(other, (left, right) -> left));
-            assertShape(0, 3, matrix.zipWith(other, other, (first, second, third) -> first));
-        }
-
-        @Test
         public void testOr_DifferentShapeThrows() {
             BooleanMatrix a = BooleanMatrix.wrap(new boolean[][] { { true, false } });
             BooleanMatrix b = BooleanMatrix.wrap(new boolean[][] { { true }, { false } });
             assertThrows(IllegalArgumentException.class, () -> a.or(b));
+        }
+
+        @Test
+        public void testOr_MatchesLogicalOperatorAcrossModesAndShapes() {
+            final BooleanMatrix left = BooleanMatrix.wrap(new boolean[][] { { true, true, false, false } });
+            final BooleanMatrix right = BooleanMatrix.wrap(new boolean[][] { { true, false, true, false } });
+
+            for (final ParallelMode mode : new ParallelMode[] { ParallelMode.FORCE_OFF, ParallelMode.FORCE_ON }) {
+                assertEquals(BooleanMatrix.wrap(new boolean[][] { { true, true, true, false } }), under(mode, () -> left.or(right)), mode.name());
+            }
+
+            final Random random = new Random(27);
+
+            for (final int[] shape : new int[][] { { 0, 0 }, { 0, 4 }, { 4, 0 }, { 1, 1 }, { 3, 70 }, { 70, 3 }, { 33, 33 } }) {
+                final BooleanMatrix a = randomBooleans(shape[0], shape[1], random, 0.5);
+                final BooleanMatrix b = randomBooleans(shape[0], shape[1], random, 0.5);
+                final BooleanMatrix expectedOr = a.zipWith(b, (x, y) -> x || y);
+
+                for (final ParallelMode mode : new ParallelMode[] { ParallelMode.FORCE_OFF, ParallelMode.FORCE_ON }) {
+                    final String label = shape[0] + "x" + shape[1] + " " + mode;
+                    assertEquals(expectedOr, under(mode, () -> a.or(b)), "or " + label);
+                    assertEquals(a, under(mode, () -> a.or(a)), "self or " + label);
+                }
+            }
+        }
+
+        @Test
+        public void testOr_SelfReturnsIndependentEqualCopy() {
+            final BooleanMatrix bm = BooleanMatrix.wrap(new boolean[][] { { true, false, true }, { false, true, false } });
+            final BooleanMatrix selfOr = bm.or(bm);
+            assertEquals(bm, selfOr);
+            assertNotSame(bm.rowView(0), selfOr.rowView(0));
         }
     }
 
@@ -4234,16 +3674,86 @@ class BooleanMatrixTest extends MatrixTestSupport {
             BooleanMatrix b = BooleanMatrix.wrap(new boolean[][] { { true }, { false } });
             assertThrows(IllegalArgumentException.class, () -> a.xor(b));
         }
+
+        @Test
+        public void testXor_SelfReturnsAllFalseMatrixOfSameShape() {
+            final BooleanMatrix bm = BooleanMatrix.wrap(new boolean[][] { { true, false, true }, { false, true, false } });
+            assertEquals(BooleanMatrix.wrap(new boolean[2][3]), bm.xor(bm));
+        }
+    }
+
+    @Nested
+    class NotTests {
+
+        @ParameterizedTest
+        @EnumSource(value = ParallelMode.class, names = { "FORCE_OFF", "FORCE_ON" })
+        public void testNot_ExplicitModesInvertCellsAndPreserveSource(final ParallelMode mode) {
+            final BooleanMatrix matrix = BooleanMatrix.wrap(new boolean[][] { { true, false, true }, { false, true, false } });
+            final BooleanMatrix inverted = under(mode, matrix::not);
+
+            assertEquals(BooleanMatrix.wrap(new boolean[][] { { false, true, false }, { true, false, true } }), inverted);
+            assertEquals(BooleanMatrix.wrap(new boolean[][] { { true, false, true }, { false, true, false } }), matrix);
+            assertNotSame(matrix, inverted);
+        }
+
+        @Test
+        public void testNot_EmptyAndDegenerateShapes() {
+            assertSame(BooleanMatrix.empty(), BooleanMatrix.empty().not());
+            assertShape(0, 4, BooleanMatrix.random(0, 4).not());
+            assertShape(3, 0, BooleanMatrix.wrap(new boolean[3][0]).not());
+        }
+
+        @Test
+        public void testNot_LargeMatrixParallelParityAndZeroByThree() {
+            final BooleanMatrix zx3 = BooleanMatrix.random(0, 3, new Random(1));
+            assertShape(0, 3, zx3.not());
+
+            final BooleanMatrix large = BooleanMatrix.random(400, 400, new Random(7));
+            assertEquals(under(ParallelMode.FORCE_OFF, large::not), under(ParallelMode.FORCE_ON, large::not));
+        }
+    }
+
+    @Nested
+    class NotInPlaceTests {
+
+        @ParameterizedTest
+        @EnumSource(value = ParallelMode.class, names = { "FORCE_OFF", "FORCE_ON" })
+        public void testNotInPlace_ExplicitModesInvertCellsInSharedBackingRows(final ParallelMode mode) {
+            final boolean[][] backing = { { true, false, true }, { false, true, false } };
+            final BooleanMatrix matrix = BooleanMatrix.wrap(backing);
+            final boolean[] firstRowView = matrix.rowView(0);
+
+            Matrices.runWithParallelMode(mode, matrix::notInPlace);
+
+            assertEquals(BooleanMatrix.wrap(new boolean[][] { { false, true, false }, { true, false, true } }), matrix);
+            assertArrayEquals(new boolean[] { false, true, false }, firstRowView);
+            assertArrayEquals(new boolean[] { true, false, true }, backing[1]);
+        }
+
+        @Test
+        public void testNotInPlace_EmptyAndDegenerateShapesAreNoOps() {
+            BooleanMatrix.empty().notInPlace();
+            final BooleanMatrix zeroRows = BooleanMatrix.random(0, 4);
+            zeroRows.notInPlace();
+            assertShape(0, 4, zeroRows);
+
+            final BooleanMatrix zeroCols = BooleanMatrix.wrap(new boolean[3][0]);
+            zeroCols.notInPlace();
+            assertShape(3, 0, zeroCols);
+        }
+
+        @Test
+        public void testNotInPlace_LargeMatrixParallelMatchesSequentialNot() {
+            final BooleanMatrix large = BooleanMatrix.random(400, 400, new Random(7));
+            final BooleanMatrix expectedNot = under(ParallelMode.FORCE_OFF, large::not);
+            final BooleanMatrix largeInPlace = large.copy();
+            Matrices.runWithParallelMode(ParallelMode.FORCE_ON, largeInPlace::notInPlace);
+            assertEquals(expectedNot, largeInPlace);
+        }
     }
 
     @Nested
     class CountTrueTests {
-
-        @Test
-        public void testCountTrue() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false, true }, { false, true, false } });
-            assertEquals(3, m.countTrue());
-        }
 
         @Test
         public void testCountTrue_AllTrue() {
@@ -4275,12 +3785,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testCountTrue_Empty() {
-            BooleanMatrix m = BooleanMatrix.empty();
-            assertEquals(0, m.countTrue());
-        }
-
-        @Test
         public void testCountTrue_ReturnTypeIsLong_AvoidsIntOverflow() throws NoSuchMethodException {
             // The whole purpose of the fix is to widen the return type so callers
             // and the accumulator cannot silently overflow at int range.
@@ -4292,6 +3796,68 @@ class BooleanMatrixTest extends MatrixTestSupport {
         public void testCountTrue_EmptyMatrixReturnsZeroLong() {
             // 0x0 — must produce 0L without throwing.
             assertEquals(0L, BooleanMatrix.empty().countTrue());
+        }
+
+        @Test
+        public void testCountTrue_MatchesElementByElementCountAcrossShapesAndProbabilities() {
+            final Random random = new Random(28);
+
+            for (final int[] shape : new int[][] { { 0, 0 }, { 0, 5 }, { 5, 0 }, { 1, 1 }, { 7, 300 }, { 300, 7 }, { 64, 64 } }) {
+                for (final double p : new double[] { 0, 0.05, 0.5, 0.95, 1 }) {
+                    final BooleanMatrix m = randomBooleans(shape[0], shape[1], random, p);
+                    final long[] expected = { 0 };
+                    m.forEach(value -> {
+                        if (value) {
+                            expected[0]++;
+                        }
+                    });
+
+                    assertEquals(expected[0], m.countTrue(), shape[0] + "x" + shape[1] + " p=" + p);
+                }
+            }
+
+            final boolean[][] allTrue = new boolean[3][100_000];
+
+            for (final boolean[] row : allTrue) {
+                Arrays.fill(row, true);
+            }
+
+            assertEquals(300_000L, BooleanMatrix.wrap(allTrue).countTrue());
+        }
+
+        @Test
+        public void testCountTrue_MatchesSequentialAroundAutoThresholds() {
+            final Random random = new Random(32);
+
+            for (final int[] shape : new int[][] { { 91, 91 }, { 300, 300 }, { 800, 800 } }) {
+                final BooleanMatrix m = BooleanMatrix.random(shape[0], shape[1], random);
+                final long sequential = under(ParallelMode.FORCE_OFF, m::countTrue);
+                assertEquals(sequential, (long) under(ParallelMode.AUTO, m::countTrue), Arrays.toString(shape));
+                assertEquals(sequential, (long) under(ParallelMode.FORCE_ON, m::countTrue), Arrays.toString(shape));
+            }
+        }
+    }
+
+    @Nested
+    class CountFalseTests {
+
+        @Test
+        public void testCountFalse_MixedAllTrueAllFalseAndEmpty() {
+            final BooleanMatrix mixed = BooleanMatrix.wrap(new boolean[][] { { true, false, true }, { false, false, false } });
+            assertEquals(4L, mixed.countFalse());
+            assertEquals(0L, BooleanMatrix.wrap(new boolean[][] { { true, true } }).countFalse());
+            assertEquals(4L, BooleanMatrix.wrap(new boolean[][] { { false, false }, { false, false } }).countFalse());
+            assertEquals(0L, BooleanMatrix.empty().countFalse());
+        }
+
+        @Test
+        public void testCountFalse_DegenerateZeroRowsAndBalancedMatrix() {
+            final BooleanMatrix zx3 = BooleanMatrix.random(0, 3, new Random(1));
+            assertEquals(0L, zx3.countFalse());
+
+            final BooleanMatrix small = BooleanMatrix.wrap(new boolean[][] { { true, false, true }, { false, false, true } });
+            assertEquals(3L, small.countTrue());
+            assertEquals(3L, small.countFalse());
         }
     }
 
@@ -4340,22 +3906,220 @@ class BooleanMatrixTest extends MatrixTestSupport {
     }
 
     @Nested
-    class StackVerticallyTests {
+    class ContainsValueTests {
+
+        /** The documented AUTO threshold of countTrue/allTrue/anyTrue: 64 x Matrices.MIN_COUNT_FOR_PARALLEL cells. */
+        private static final int SCAN_PARALLEL_THRESHOLD = 64 * Matrices.MIN_COUNT_FOR_PARALLEL;
+
+        /** Row lengths around the switch to the bulk comparison (32), the parallel probe (64) and the parallel chunk (4096). */
+        private static final int[] BOUNDARY_ROW_LENGTHS = { 1, 2, 3, 31, 32, 33, 34, 63, 64, 65, 66, 4095, 4096, 4097, 4098, 8193 };
 
         @Test
-        public void testStackVertically() {
-            BooleanMatrix a = BooleanMatrix.wrap(new boolean[][] { { true, false } });
-            BooleanMatrix b = BooleanMatrix.wrap(new boolean[][] { { false, true } });
+        public void testScanReductionsAgreeAcrossModesAroundAutoThreshold() {
+            final int[][] shapes = { { 1, SCAN_PARALLEL_THRESHOLD - 1 }, { 1, SCAN_PARALLEL_THRESHOLD }, { 725, 725 }, { SCAN_PARALLEL_THRESHOLD + 3, 1 } };
 
-            BooleanMatrix stacked = a.stackVertically(b);
-            assertEquals(2, stacked.rowCount());
-            assertEquals(2, stacked.columnCount());
-            assertTrue(stacked.get(0, 0));
-            assertFalse(stacked.get(1, 0));
+            for (final int[] shape : shapes) {
+                final int rows = shape[0];
+                final int cols = shape[1];
+                final String tag = rows + " x " + cols;
 
-            BooleanMatrix c = BooleanMatrix.wrap(new boolean[][] { { true } });
-            assertThrows(IllegalArgumentException.class, () -> a.stackVertically(c));
+                final BooleanMatrix allTrue = BooleanMatrix.wrap(new boolean[rows][cols]);
+                allTrue.fill(true);
+                final BooleanMatrix allFalse = BooleanMatrix.wrap(new boolean[rows][cols]);
+
+                // A single differing cell in the last position must be found by every block split.
+                final BooleanMatrix oneFalse = allTrue.copy();
+                oneFalse.set(rows - 1, cols - 1, false);
+                final BooleanMatrix oneTrue = allFalse.copy();
+                oneTrue.set(rows - 1, cols - 1, true);
+
+                final long cells = (long) rows * cols;
+
+                for (final ParallelMode mode : new ParallelMode[] { ParallelMode.FORCE_OFF, ParallelMode.AUTO, ParallelMode.FORCE_ON }) {
+                    final String label = tag + " " + mode;
+
+                    assertEquals(cells, (long) under(mode, allTrue::countTrue), label);
+                    assertEquals(0L, (long) under(mode, allFalse::countTrue), label);
+                    assertEquals(cells - 1, (long) under(mode, oneFalse::countTrue), label);
+                    assertEquals(1L, (long) under(mode, oneTrue::countTrue), label);
+                    assertEquals(1L, (long) under(mode, oneFalse::countFalse), label);
+
+                    assertTrue(under(mode, allTrue::allTrue), label);
+                    assertFalse(under(mode, oneFalse::allTrue), label);
+                    assertFalse(under(mode, allFalse::anyTrue), label);
+                    assertTrue(under(mode, oneTrue::anyTrue), label);
+                    assertTrue(under(mode, allFalse::noneTrue), label);
+                    assertFalse(under(mode, oneTrue::noneTrue), label);
+                }
+            }
         }
+
+        @ParameterizedTest
+        @EnumSource(ParallelMode.class)
+        public void testScanReductionsHandleEmptyShapesInEveryMode(final ParallelMode mode) {
+            for (final BooleanMatrix m : new BooleanMatrix[] { BooleanMatrix.empty(), BooleanMatrix.random(0, 4), BooleanMatrix.wrap(new boolean[4][0]) }) {
+                final String label = m.rowCount() + " x " + m.columnCount() + " " + mode;
+
+                assertEquals(0L, (long) under(mode, m::countTrue), label);
+                assertEquals(0L, (long) under(mode, m::countFalse), label);
+                assertTrue(under(mode, m::allTrue), label);
+                assertFalse(under(mode, m::anyTrue), label);
+                assertTrue(under(mode, m::noneTrue), label);
+            }
+        }
+
+        @ParameterizedTest
+        @EnumSource(ParallelMode.class)
+        public void testSingleOutlierIsFoundAtEveryBoundaryPosition(final ParallelMode mode) throws Exception {
+            Matrices.runWithParallelMode(mode, () -> {
+                for (final int columnCount : BOUNDARY_ROW_LENGTHS) {
+                    for (final int rowCount : new int[] { 1, 3 }) {
+                        checkOutliers(rowCount, columnCount, mode);
+                    }
+                }
+            });
+        }
+
+        /** The bulk comparison is about four times as fast as reading cell by cell, so it needs four times the cells to run in parallel. */
+        @Test
+        public void testAutoModeRunsInParallelFromTheThresholdOfEachScan() {
+            assumeTrue(parallelWorkersAvailable(), "needs parallel workers");
+            assumeTrue(ManagementFactory.getThreadMXBean() instanceof final ThreadMXBean threads && threads.isThreadAllocatedMemorySupported()
+                    && threads.isThreadAllocatedMemoryEnabled(), "needs allocation measurement");
+
+            // Cell by cell: 524,288 cells. Bulk comparison: 2,097,152 cells.
+            assertEquals(0, leastBytesOfFullScan(16_912, 31));
+            assertTrue(leastBytesOfFullScan(16_913, 31) > 0);
+            assertEquals(0, leastBytesOfFullScan(20_000, 32));
+            assertEquals(0, leastBytesOfFullScan(1024, 2047));
+            assertTrue(leastBytesOfFullScan(1024, 2048) > 0);
+        }
+
+        /**
+         * Returns the bytes the calling thread allocates: none for a sequential scan, but a parallel one has tasks to set up. The
+         * least of several runs leaves out one-time allocations. {@link #allocatedBy} would add its own arrays to the count.
+         */
+        private static long leastBytesOfFullScan(final int rowCount, final int columnCount) {
+            final BooleanMatrix matrix = BooleanMatrix.wrap(BooleanMatrix.newRows(rowCount, columnCount));
+            final ThreadMXBean threads = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+            Matrices.setParallelMode(ParallelMode.AUTO);
+            long least = Long.MAX_VALUE;
+
+            for (int i = 0; i < 5; i++) {
+                final long before = threads.getCurrentThreadAllocatedBytes();
+                final boolean noneTrue = matrix.noneTrue();
+                least = Math.min(least, threads.getCurrentThreadAllocatedBytes() - before);
+                assertTrue(noneTrue);
+            }
+
+            return least;
+        }
+
+        private static void checkOutliers(final int rowCount, final int columnCount, final ParallelMode mode) {
+            final BooleanMatrix matrix = BooleanMatrix.wrap(BooleanMatrix.newRows(rowCount, columnCount));
+
+            for (final boolean outlier : new boolean[] { true, false }) {
+                matrix.fill(!outlier);
+                final String shape = rowCount + "x" + columnCount + " outlier=" + outlier + " " + mode;
+
+                assertTrue(outlier ? matrix.noneTrue() : matrix.allTrue(), shape);
+                assertFalse(outlier ? matrix.anyTrue() : !matrix.allTrue(), shape);
+
+                for (int i = 0; i < rowCount; i++) {
+                    for (final int candidate : new int[] { 0, 1, 30, 31, 32, 63, 64, 4095, 4096, columnCount - 2, columnCount - 1 }) {
+                        if (candidate < 0 || candidate >= columnCount) {
+                            continue;
+                        }
+
+                        matrix.set(i, candidate, outlier);
+                        final String position = shape + " at (" + i + ", " + candidate + ")";
+                        assertTrue(outlier ? matrix.anyTrue() : !matrix.allTrue(), position);
+                        assertFalse(outlier ? matrix.noneTrue() : matrix.allTrue(), position);
+                        matrix.set(i, candidate, !outlier);
+                    }
+                }
+            }
+        }
+
+        @ParameterizedTest
+        @EnumSource(value = ParallelMode.class, names = { "FORCE_OFF", "FORCE_ON" })
+        public void testContainsValue_PrefixProbeBoundariesAndParallelBlockScan(final ParallelMode mode) {
+            final boolean[][] wide = new boolean[2][20_000];
+            final BooleanMatrix bm = BooleanMatrix.wrap(wide);
+
+            Matrices.runWithParallelMode(mode, () -> {
+                assertFalse(bm.anyTrue());
+                assertTrue(bm.noneTrue());
+                assertFalse(bm.allTrue());
+
+                // Row 0 hits directly test the 64-cell prefix probe boundaries (0, 63 inside probe; 64 just past probe).
+                for (final int pos : new int[] { 0, 63, 64, 5_000, 19_999 }) {
+                    wide[0][pos] = true;
+                    assertTrue(bm.anyTrue(), "Expected row-0 hit at col " + pos + " under " + mode);
+                    assertFalse(bm.noneTrue(), "Expected noneTrue=false at row-0 col " + pos + " under " + mode);
+                    wide[0][pos] = false;
+                }
+
+                // Row 1 hit exercises parallel block scanning well beyond the prefix probe.
+                wide[1][15_000] = true;
+                assertTrue(bm.anyTrue(), "Expected row-1 hit under " + mode);
+                wide[1][15_000] = false;
+
+                // Small matrices <= 64 cells and 65 cells (exhausting probe without restarting sequential scan).
+                assertFalse(BooleanMatrix.wrap(new boolean[4][16]).anyTrue());
+                assertFalse(BooleanMatrix.wrap(new boolean[1][65]).anyTrue());
+                final boolean[][] sixtyFiveHit = new boolean[1][65];
+                sixtyFiveHit[0][64] = true;
+                assertTrue(BooleanMatrix.wrap(sixtyFiveHit).anyTrue());
+            });
+        }
+    }
+
+    @Nested
+    class NoneTrueTests {
+
+        @Test
+        public void testNoneTrue_AllFalse() {
+            BooleanMatrix allFalse = BooleanMatrix.wrap(new boolean[][] { { false, false }, { false, false } });
+            assertTrue(allFalse.noneTrue());
+        }
+
+        @Test
+        public void testNoneTrue_WithTrue() {
+            BooleanMatrix mixed = BooleanMatrix.wrap(new boolean[][] { { false, true }, { false, false } });
+            assertFalse(mixed.noneTrue());
+        }
+
+        @Test
+        public void testNoneTrue_Empty() {
+            assertTrue(BooleanMatrix.empty().noneTrue());
+        }
+
+        @Test
+        public void testNoneTrue_DegenerateAndParallelPredicatesOnLargeMatrices() {
+            final BooleanMatrix zx3 = BooleanMatrix.random(0, 3, new Random(1));
+            assertTrue(zx3.noneTrue());
+
+            final boolean[][] allOnes = new boolean[300][300];
+            for (final boolean[] row : allOnes) {
+                Arrays.fill(row, true);
+            }
+            final BooleanMatrix allTrueMat = BooleanMatrix.wrap(allOnes);
+            assertTrue(under(ParallelMode.FORCE_ON, allTrueMat::allTrue));
+            assertTrue(under(ParallelMode.FORCE_ON, allTrueMat::anyTrue));
+            assertFalse(under(ParallelMode.FORCE_ON, allTrueMat::noneTrue));
+            allOnes[250][250] = false;
+            assertFalse(under(ParallelMode.FORCE_ON, allTrueMat::allTrue));
+            assertTrue(under(ParallelMode.FORCE_ON, allTrueMat::anyTrue));
+
+            final BooleanMatrix allFalseMat = BooleanMatrix.wrap(new boolean[300][300]);
+            assertFalse(under(ParallelMode.FORCE_ON, allFalseMat::anyTrue));
+            assertTrue(under(ParallelMode.FORCE_ON, allFalseMat::noneTrue));
+        }
+    }
+
+    @Nested
+    class StackVerticallyTests {
 
         @Test
         public void testStackVertically_Shape2By3() {
@@ -4398,13 +4162,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testStackVertically_DifferentCols() {
-            BooleanMatrix m1 = BooleanMatrix.wrap(new boolean[][] { { true, false } });
-            BooleanMatrix m2 = BooleanMatrix.wrap(new boolean[][] { { false, true, false } });
-            assertThrows(IllegalArgumentException.class, () -> m1.stackVertically(m2));
-        }
-
-        @Test
         public void testStackVertically_WithEmpty() {
             BooleanMatrix m1 = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
             BooleanMatrix empty = BooleanMatrix.wrap(new boolean[0][0]);
@@ -4425,21 +4182,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
 
     @Nested
     class StackHorizontallyTests {
-
-        @Test
-        public void testStackHorizontally() {
-            BooleanMatrix a = BooleanMatrix.wrap(new boolean[][] { { true }, { false } });
-            BooleanMatrix b = BooleanMatrix.wrap(new boolean[][] { { false }, { true } });
-
-            BooleanMatrix stacked = a.stackHorizontally(b);
-            assertEquals(2, stacked.rowCount());
-            assertEquals(2, stacked.columnCount());
-            assertTrue(stacked.get(0, 0));
-            assertFalse(stacked.get(0, 1));
-
-            BooleanMatrix c = BooleanMatrix.wrap(new boolean[][] { { true } });
-            assertThrows(IllegalArgumentException.class, () -> a.stackHorizontally(c));
-        }
 
         @Test
         public void testStackHorizontally_Shape2By2() {
@@ -4497,13 +4239,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testStackHorizontally_InvalidRows() {
-            BooleanMatrix m1 = BooleanMatrix.wrap(new boolean[][] { { true } });
-            BooleanMatrix m2 = BooleanMatrix.wrap(new boolean[][] { { false }, { true } });
-            assertThrows(IllegalArgumentException.class, () -> m1.stackHorizontally(m2));
-        }
-
-        @Test
         public void testStackHorizontally_RejectsLogicalWidthOverflowWithoutAllocation() {
             final var huge = BooleanMatrix.wrap(new boolean[0][0]).resize(0, Integer.MAX_VALUE);
             final var extra = BooleanMatrix.wrap(new boolean[0][0]).resize(0, 1);
@@ -4514,18 +4249,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
 
     @Nested
     class BoxedTests {
-
-        @Test
-        public void testBoxed() {
-            boolean[][] arr = { { true, false }, { false, true } };
-            BooleanMatrix matrix = BooleanMatrix.wrap(arr);
-
-            Matrix<Boolean> boxed = matrix.boxed();
-            assertEquals(2, boxed.rowCount());
-            assertEquals(2, boxed.columnCount());
-            assertEquals(Boolean.TRUE, boxed.get(0, 0));
-            assertEquals(Boolean.FALSE, boxed.get(0, 1));
-        }
 
         @Test
         public void testBoxed_Shape2By3() {
@@ -4554,6 +4277,48 @@ class BooleanMatrixTest extends MatrixTestSupport {
             BooleanMatrix m = BooleanMatrix.empty();
             Matrix<Boolean> boxed = m.boxed();
             assertTrue(boxed.isEmpty());
+        }
+
+        @Test
+        public void testBoxed_MatchesSequentialAroundAutoThresholds() {
+            final Random random = new Random(32);
+
+            for (final int[] shape : new int[][] { { 91, 91 }, { 300, 300 }, { 800, 800 } }) {
+                final BooleanMatrix m = BooleanMatrix.random(shape[0], shape[1], random);
+                assertEquals(under(ParallelMode.FORCE_OFF, m::boxed), under(ParallelMode.AUTO, m::boxed), Arrays.toString(shape));
+            }
+        }
+    }
+
+    @Nested
+    class ToIntMatrixTests {
+
+        @ParameterizedTest
+        @EnumSource(value = ParallelMode.class, names = { "FORCE_OFF", "FORCE_ON" })
+        public void testToIntMatrix_ExplicitModesConvertTrueToOneAndFalseToZero(final ParallelMode mode) {
+            final BooleanMatrix mask = BooleanMatrix.wrap(new boolean[][] { { true, false, true }, { false, true, false } });
+            final IntMatrix indicators = under(mode, mask::toIntMatrix);
+
+            assertEquals(IntMatrix.wrap(new int[][] { { 1, 0, 1 }, { 0, 1, 0 } }), indicators);
+        }
+
+        @Test
+        public void testToIntMatrix_SingleColumnAndEmptyShapes() {
+            final BooleanMatrix singleColumn = BooleanMatrix.wrap(new boolean[][] { { true }, { false }, { true } });
+            assertEquals(IntMatrix.wrap(new int[][] { { 1 }, { 0 }, { 1 } }), singleColumn.toIntMatrix());
+
+            assertSame(IntMatrix.empty(), BooleanMatrix.empty().toIntMatrix());
+            assertShape(0, 3, BooleanMatrix.random(0, 3).toIntMatrix());
+            assertShape(2, 0, BooleanMatrix.wrap(new boolean[2][0]).toIntMatrix());
+        }
+
+        @Test
+        public void testToIntMatrix_ConvertsToZeroOneBackingArrayAndMatchesParallelOnLargeMatrix() {
+            final IntMatrix converted = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } }).toIntMatrix();
+            assertArrayEquals(new int[][] { { 1, 0 }, { 0, 1 } }, converted.unsafeBackingArray());
+
+            final BooleanMatrix large = BooleanMatrix.random(400, 400, new Random(7));
+            assertEquals(under(ParallelMode.FORCE_OFF, large::toIntMatrix), under(ParallelMode.FORCE_ON, large::toIntMatrix));
         }
     }
 
@@ -4817,12 +4582,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testMainDiagonalStream_Empty() {
-            BooleanMatrix empty = BooleanMatrix.empty();
-            assertEquals(0, empty.mainDiagonalStream().count());
-        }
-
-        @Test
         public void testDiagonalStream_Nx0MatrixIsEmpty() {
             BooleanMatrix m = BooleanMatrix.wrap(new boolean[3][0]);
             assertEquals(3, m.rowCount());
@@ -4960,7 +4719,7 @@ class BooleanMatrixTest extends MatrixTestSupport {
 
         @SuppressWarnings("unchecked")
         @Test
-        public void testRowMajorStreamorizontalIteratorAdvanceAndToArray_EdgeCase() {
+        public void testRowMajorStream_IteratorAdvanceAndToArray() {
             BooleanMatrix matrix = BooleanMatrix.wrap(new boolean[][] { { true, false, true }, { false, true, false } });
             var iterator = matrix.rowMajorStream(0, 2).iterator();
 
@@ -5076,7 +4835,7 @@ class BooleanMatrixTest extends MatrixTestSupport {
 
         @SuppressWarnings("unchecked")
         @Test
-        public void testRowMajorStreamorizontalIteratorOversizedArrayIsNullTerminated_EdgeCase() {
+        public void testRowMajorStream_OversizedArrayIsNullTerminated() {
             BooleanMatrix matrix = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
             var iterator = matrix.rowMajorStream(0, 2).iterator();
 
@@ -5148,6 +4907,17 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertTrue(rows.next());
             assertTrue(columns.next());
         }
+
+        @Test
+        public void testRowMajorStream_ToArrayRejectsNullAndIncompatibleTargetPreservingCursor() {
+            final BooleanMatrix rnd = BooleanMatrix.random(10, 70);
+            try (Stream<Boolean> stream = rnd.rowMajorStream()) {
+                final ObjIteratorEx<Boolean> it = matrixIterator(stream);
+                assertThrows(NullPointerException.class, () -> it.toArray((Boolean[]) null));
+                assertThrows(ArrayStoreException.class, () -> it.toArray(new String[0]));
+                assertEquals(700L, it.count());
+            }
+        }
     }
 
     @Nested
@@ -5205,7 +4975,7 @@ class BooleanMatrixTest extends MatrixTestSupport {
 
         @SuppressWarnings("unchecked")
         @Test
-        public void testColumnMajorStreamerticalIteratorAdvanceAndToArray_EdgeCase() {
+        public void testColumnMajorStream_IteratorAdvanceAndToArray() {
             BooleanMatrix matrix = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true }, { true, true } });
             var iterator = matrix.columnMajorStream(0, 2).iterator();
 
@@ -5284,10 +5054,9 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertEquals(List.of(false, true), col);
         }
 
-        // Behavioral regression: ensure the small-matrix path was not broken by widening.
         @SuppressWarnings("unchecked")
         @Test
-        public void testColumnMajorStreamerticalIteratorOversizedArrayIsNullTerminated_EdgeCase() {
+        public void testColumnMajorStream_OversizedArrayIsNullTerminated() {
             BooleanMatrix matrix = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
             var iterator = matrix.columnMajorStream(0, 2).iterator();
 
@@ -5321,6 +5090,42 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertThrows(IndexOutOfBoundsException.class, () -> m.columnMajorStream(-1, 2));
             assertThrows(IndexOutOfBoundsException.class, () -> m.columnMajorStream(0, 3));
             assertThrows(IndexOutOfBoundsException.class, () -> m.columnMajorStream(2, 1));
+        }
+
+        @Test
+        public void testColumnMajorStream_SingleRowToArrayAndToList() {
+            final BooleanMatrix singleRow = BooleanMatrix.wrap(new boolean[][] { { true, false, true, true, false } });
+            assertArrayEquals(new Boolean[] { true, false, true, true, false }, singleRow.columnMajorStream().toArray(Boolean[]::new));
+            assertEquals(List.of(true, false, true, true, false), singleRow.columnMajorStream().toList());
+        }
+
+        @Test
+        public void testColumnMajorStream_ToListAllocatesSingleBackingArrayOnLargeMatrix() {
+            final BooleanMatrix largeBools = BooleanMatrix.wrap(new boolean[1024][1024]);
+            final List<Boolean> warm = largeBools.columnMajorStream().toList();
+            assertEquals(1024 * 1024, warm.size());
+
+            final java.lang.management.ThreadMXBean mx = ManagementFactory.getThreadMXBean();
+            if (mx instanceof ThreadMXBean sunMx && sunMx.isThreadAllocatedMemorySupported() && sunMx.isThreadAllocatedMemoryEnabled()) {
+                final long tid = Thread.currentThread().threadId();
+
+                final long baseBefore = sunMx.getThreadAllocatedBytes(tid);
+                final Object[] baselineArray = new Object[1024 * 1024];
+                final long baseAfter = sunMx.getThreadAllocatedBytes(tid);
+                assertEquals(1024 * 1024, baselineArray.length);
+                assertTrue(baseBefore >= 0 && baseAfter > baseBefore, "Thread allocation tracking must report positive bytes");
+                final long oneArrayBytes = baseAfter - baseBefore;
+
+                final long before = sunMx.getThreadAllocatedBytes(tid);
+                final List<Boolean> colList = largeBools.columnMajorStream().toList();
+                final long after = sunMx.getThreadAllocatedBytes(tid);
+                assertEquals(1024 * 1024, colList.size());
+                assertTrue(before >= 0 && after > before, "Thread allocation tracking must report positive bytes");
+                final long allocated = after - before;
+                assertTrue(allocated >= oneArrayBytes, "Measured allocation unexpectedly below one backing array: " + allocated);
+                assertTrue(allocated < oneArrayBytes + (1L << 20),
+                        "Expected single backing-array allocation (< " + (oneArrayBytes + (1L << 20)) + " bytes), got " + allocated);
+            }
         }
     }
 
@@ -5412,36 +5217,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertEquals(2, rows.get(0).count());
         }
 
-        @Test
-        public void testRowStreams_RowRange() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true }, { true, true } });
-            List<Stream<Boolean>> rows = m.rowStreams(1, 3).toList();
-            assertEquals(2, rows.size());
-        }
-
-        @Test
-        public void testRowStreams_Shape2By2_OuterAndInnerStreamSizes() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            List<Stream<Boolean>> rows = m.rowStreams().toList();
-            assertEquals(2, rows.size());
-            assertEquals(2, rows.get(0).toList().size());
-        }
-
-        @Test
-        public void testRowStreams() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            List<List<Boolean>> rows = m.rowStreams().map(Stream::toList).toList();
-            assertEquals(2, rows.size());
-            assertEquals(2, rows.get(0).size());
-        }
-
-        @Test
-        public void testRowStreams_RowRange_Shape3By2() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true }, { true, true } });
-            List<List<Boolean>> rows = m.rowStreams(1, 3).map(Stream::toList).toList();
-            assertEquals(2, rows.size());
-        }
-
         @ParameterizedTest
         @ValueSource(longs = { -1, 0, 1, 3, Long.MAX_VALUE })
         public void testRowStreams_OuterCursorAdvanceCountAndExhaustion(final long amount) {
@@ -5490,6 +5265,45 @@ class BooleanMatrixTest extends MatrixTestSupport {
             BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
             assertThrows(IndexOutOfBoundsException.class, () -> m.rowStreams(-1, 2));
             assertThrows(IndexOutOfBoundsException.class, () -> m.rowStreams(0, 3));
+        }
+
+        @Test
+        public void testRowStreams_KeepSelectedRowUntilExhaustionAndRetryFailedArrayStores() throws Exception {
+            final boolean[] first = { true, false, false };
+            final BooleanMatrix matrix = BooleanMatrix.wrap(first, new boolean[3]);
+            try (Stream<Boolean> stream = matrix.rowStreams().first().get()) {
+                final ObjIteratorEx<Boolean> iterator = matrixIterator(stream);
+                assertTrue(retains(iterator, first));
+                assertFalse(retains(iterator, matrix.a));
+                assertTrue(iterator.next());
+                matrix.flipVerticallyInPlace();
+                first[2] = true;
+                assertThrows(ArrayStoreException.class, () -> iterator.toArray(new String[0]));
+                assertArrayEquals(new Boolean[] { false, true }, iterator.toArray(new Boolean[0]));
+                assertFalse(retains(iterator, first));
+                assertFalse(iterator.hasNext());
+            }
+        }
+
+        @Test
+        public void testRowStreams_IndependentCursorsAdvanceToListAndRetryIncompatibleToArray() {
+            final BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false, true, false }, { false, true, false, true } });
+            final List<Stream<Boolean>> rows = m.rowStreams().toList();
+            assertEquals(2, rows.size());
+
+            try (Stream<Boolean> row0 = rows.get(0);
+                 Stream<Boolean> row1 = rows.get(1)) {
+                final ObjIteratorEx<Boolean> it0 = matrixIterator(row0);
+                assertTrue(it0.hasNext());
+                assertEquals(Boolean.TRUE, it0.next());
+                it0.advance(1);
+                assertEquals(List.of(Boolean.TRUE, Boolean.FALSE), it0.toList());
+                assertFalse(it0.hasNext());
+
+                final ObjIteratorEx<Boolean> it1 = matrixIterator(row1);
+                assertThrows(ArrayStoreException.class, () -> it1.toArray(new String[0]));
+                assertEquals(4L, it1.count());
+            }
         }
     }
 
@@ -5546,30 +5360,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
             List<Stream<Boolean>> columnCount = m.columnStreams().toList();
             assertEquals(2, columnCount.size());
             assertEquals(2, columnCount.get(0).count());
-        }
-
-        @Test
-        public void testColumnStreams_ColumnRange() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false, true }, { false, true, false } });
-            List<Stream<Boolean>> columnCount = m.columnStreams(1, 3).toList();
-            assertEquals(2, columnCount.size());
-        }
-
-        @Test
-        public void testColumnStreams_Shape2By2_OuterAndInnerStreamSizes() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            List<Stream<Boolean>> columnCount = m.columnStreams().toList();
-            assertEquals(2, columnCount.size());
-            assertEquals(2, columnCount.get(0).toList().size());
-        }
-
-        // Result: [[true], [false], [false]]
-        @Test
-        public void testColumnStreams() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            List<List<Boolean>> columnCount = m.columnStreams().map(Stream::toList).toList();
-            assertEquals(2, columnCount.size());
-            assertEquals(2, columnCount.get(0).size());
         }
 
         @Test
@@ -5741,18 +5531,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertFalse(values.get(1));
         }
 
-        @Test
-        public void testForEach_Shape2By2_CountsTrueValues() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            AtomicInteger count = new AtomicInteger(0);
-            m.forEach(val -> {
-                if (val) {
-                    count.incrementAndGet();
-                }
-            });
-            assertEquals(2, count.get());
-        }
-
         @ParameterizedTest
         @EnumSource(value = ParallelMode.class, names = { "FORCE_OFF", "FORCE_ON" })
         public void testForEach_ExplicitModesVisitSelectedRegionExactlyOnce(final ParallelMode mode) {
@@ -5814,15 +5592,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
     class ToMultilineStringTests {
 
         @Test
-        public void testToMultilineString_Shape2By2_ContainsElementText() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            String result = m.toMultilineString();
-            assertNotNull(result);
-            assertTrue(result.contains("true"));
-            assertTrue(result.contains("false"));
-        }
-
-        @Test
         public void testToMultilineStringEmptyReturnsBracketString() {
             // Empty path returns "[]" directly.
             BooleanMatrix empty = BooleanMatrix.empty();
@@ -5845,6 +5614,49 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertNotNull(s);
             assertTrue(s.contains("[true, false]"));
             assertTrue(s.contains("[false, true]"));
+        }
+
+        @Test
+        public void testMultilineRenderingMatchesAppendToForEveryShape() {
+            final Random rnd = new Random(31L);
+            final int[][] shapes = { { 0, 0 }, { 0, 4 }, { 3, 0 }, { 1, 1 }, { 1, 5 }, { 5, 1 }, { 3, 4 }, { 17, 9 } };
+
+            for (final int[] shape : shapes) {
+                final BooleanMatrix m = shape[0] == 0 ? BooleanMatrix.random(0, shape[1]) : BooleanMatrix.random(shape[0], shape[1], rnd);
+                final String rendered = m.toMultilineString();
+
+                final StringBuilder sb = new StringBuilder();
+                m.appendTo(sb);
+                assertEquals(sb.toString(), rendered, shape[0] + " x " + shape[1] + " (StringBuilder)");
+
+                // A non-StringBuilder Appendable takes the generic rendering path.
+                final StringBuilder viaAppendable = new StringBuilder();
+                m.appendTo(new Appendable() {
+                    @Override
+                    public Appendable append(final CharSequence csq) {
+                        viaAppendable.append(csq);
+                        return this;
+                    }
+
+                    @Override
+                    public Appendable append(final CharSequence csq, final int start, final int end) {
+                        viaAppendable.append(csq, start, end);
+                        return this;
+                    }
+
+                    @Override
+                    public Appendable append(final char c) throws IOException {
+                        viaAppendable.append(c);
+                        return this;
+                    }
+                });
+                assertEquals(viaAppendable.toString(), rendered, shape[0] + " x " + shape[1] + " (Appendable)");
+            }
+
+            assertEquals("[]", BooleanMatrix.empty().toMultilineString());
+            assertEquals("[]", BooleanMatrix.random(0, 3).toMultilineString());
+            assertEquals("[]\n[]\n[]", BooleanMatrix.wrap(new boolean[3][0]).toMultilineString());
+            assertEquals("[true, false]\n[false, true]", BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } }).toMultilineString());
         }
     }
 
@@ -5877,60 +5689,16 @@ class BooleanMatrixTest extends MatrixTestSupport {
             int hash2 = m1.hashCode();
             assertEquals(hash1, hash2); // Same object should have same hash
         }
-
-        // Center element should be from main diagonal (set second)
-        @Test
-        public void testHashCode_Equal() {
-            BooleanMatrix m1 = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            BooleanMatrix m2 = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            assertEquals(m1.hashCode(), m2.hashCode());
-        }
     }
 
     @Nested
     class EqualsTests {
 
         @Test
-        public void testEquals() {
-            boolean[][] arr1 = { { true, false }, { false, true } };
-            boolean[][] arr2 = { { true, false }, { false, true } };
-            boolean[][] arr3 = { { true, false }, { true, false } };
-
-            BooleanMatrix matrix1 = BooleanMatrix.wrap(arr1);
-            BooleanMatrix matrix2 = BooleanMatrix.wrap(arr2);
-            BooleanMatrix matrix3 = BooleanMatrix.wrap(arr3);
-
-            assertTrue(matrix1.equals(matrix1));
-            assertTrue(matrix1.equals(matrix2));
-            assertFalse(matrix1.equals(matrix3));
-            assertFalse(matrix1.equals(null));
-            assertFalse(matrix1.equals("not a matrix"));
-        }
-
-        @Test
-        public void testEquals_Same() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false } });
-            assertTrue(m.equals(m));
-        }
-
-        @Test
-        public void testEquals_Equal() {
-            BooleanMatrix m1 = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            BooleanMatrix m2 = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            assertEquals(m1, m2);
-        }
-
-        @Test
         public void testEquals_NotEqual() {
             BooleanMatrix m1 = BooleanMatrix.wrap(new boolean[][] { { true, false } });
             BooleanMatrix m2 = BooleanMatrix.wrap(new boolean[][] { { false, true } });
             assertNotEquals(m1, m2);
-        }
-
-        @Test
-        public void testEquals_DifferentType() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true } });
-            assertNotEquals(m, "string");
         }
 
         @Test
@@ -5975,12 +5743,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testEquals_Null() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true } });
-            assertNotEquals(m, null);
-        }
-
-        @Test
         public void testEquals_EmptyMatrices_EmptyMatrix() {
             BooleanMatrix m1 = BooleanMatrix.empty();
             BooleanMatrix m2 = BooleanMatrix.empty();
@@ -5997,23 +5759,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
             BooleanMatrix matrix = BooleanMatrix.wrap(arr);
 
             String str = matrix.toString();
-            assertNotNull(str);
-            assertTrue(str.contains("true"));
-            assertTrue(str.contains("false"));
-        }
-
-        @Test
-        public void testToString_Shape2By2() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            String str = m.toString();
-            assertNotNull(str);
-            assertTrue(str.contains("true") || str.contains("false"));
-        }
-
-        @Test
-        public void testToString_Shape2By2_ContainsElementText() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            String str = m.toString();
             assertNotNull(str);
             assertTrue(str.contains("true"));
             assertTrue(str.contains("false"));
@@ -6097,12 +5842,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertTrue(empty.isEmpty());
             BooleanMatrix notEmpty = BooleanMatrix.wrap(new boolean[][] { { true } });
             assertFalse(notEmpty.isEmpty());
-        }
-
-        @Test
-        public void testIsEmpty_Shape1By1() {
-            assertTrue(BooleanMatrix.empty().isEmpty());
-            assertFalse(BooleanMatrix.wrap(new boolean[][] { { true } }).isEmpty());
         }
     }
 
@@ -6224,6 +5963,71 @@ class BooleanMatrixTest extends MatrixTestSupport {
             assertFalse(reshaped.get(0, 1));
             assertTrue(reshaped.get(1, 0));
             assertFalse(reshaped.get(1, 1));
+        }
+    }
+
+    @Nested
+    class FlipVerticallyInPlaceTests {
+
+        @Test
+        public void testFlipVerticallyInPlace_Shape3By2() {
+            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true }, { true, false } });
+            m.flipVerticallyInPlace();
+            assertTrue(m.get(0, 0));
+            assertFalse(m.get(0, 1));
+            assertFalse(m.get(1, 0));
+            assertTrue(m.get(2, 0));
+        }
+
+        @Test
+        public void testFlipVerticallyInPlace_Shape2By2() {
+            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
+            m.flipVerticallyInPlace();
+            assertFalse(m.get(0, 0));
+            assertTrue(m.get(0, 1));
+            assertTrue(m.get(1, 0));
+            assertFalse(m.get(1, 1));
+        }
+
+        @Test
+        public void testFlipVerticallyInPlace() {
+            BooleanMatrix matrix = BooleanMatrix.wrap(new boolean[][] { { true, false }, { true, true }, { false, true } });
+            matrix.flipVerticallyInPlace();
+            // matrix is now [[false, true], [true, true], [true, false]]
+            assertFalse(matrix.get(0, 0));
+            assertTrue(matrix.get(0, 1));
+            assertTrue(matrix.get(1, 0));
+            assertTrue(matrix.get(1, 1));
+            assertTrue(matrix.get(2, 0));
+            assertFalse(matrix.get(2, 1));
+        }
+
+        @Test
+        public void testFlipInPlaceVertically() {
+            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true }, { true, true } });
+            m.flipVerticallyInPlace();
+            assertTrue(m.get(0, 0));
+            assertTrue(m.get(0, 1));
+            assertFalse(m.get(1, 0));
+            assertTrue(m.get(1, 1));
+            assertTrue(m.get(2, 0));
+            assertFalse(m.get(2, 1));
+        }
+
+        @Test
+        public void testFlipVerticallyInPlace_SingleColumn() {
+            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true }, { false }, { true } });
+            m.flipVerticallyInPlace();
+            assertArrayEquals(new boolean[] { true, false, true }, m.columnCopy(0));
+        }
+
+        @Test
+        public void testFlipInPlaceVertically_SingleRow() {
+            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false, true } });
+            m.flipVerticallyInPlace();
+            assertTrue(m.get(0, 0));
+            assertFalse(m.get(0, 1));
+            assertTrue(m.get(0, 2));
         }
     }
 
@@ -6429,13 +6233,6 @@ class BooleanMatrixTest extends MatrixTestSupport {
 
             assertFalse(matrix.isEmpty());
             org.junit.jupiter.api.Assertions.assertDoesNotThrow(() -> matrix.println());
-        }
-
-        @Test
-        public void testPrintln_Shape2By2() {
-            BooleanMatrix m = BooleanMatrix.wrap(new boolean[][] { { true, false }, { false, true } });
-            assertFalse(m.isEmpty());
-            org.junit.jupiter.api.Assertions.assertDoesNotThrow(() -> m.println());
         }
 
         @Test

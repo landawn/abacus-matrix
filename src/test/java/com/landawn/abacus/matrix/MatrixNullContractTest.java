@@ -28,6 +28,8 @@ import java.util.random.RandomGenerator;
 
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import com.landawn.abacus.util.Sheet.Point;
 import com.landawn.abacus.util.Throwables;
@@ -182,6 +184,30 @@ class MatrixNullContractTest extends MatrixTestSupport {
             // Tripwire: bump this whenever a public method gains a functional-interface parameter, so that a
             // silently non-matching reflection filter cannot make this test vacuous.
             assertEquals(216, validatedParameterCount);
+        }
+
+        @Test
+        void typedNullJavadocExamplesCompileAndThrowIllegalArgumentException() {
+            final BooleanMatrix bm = BooleanMatrix.wrap(new boolean[][] { { true } });
+            final ByteMatrix bym = ByteMatrix.wrap(new byte[][] { { 1 } });
+            final CharMatrix cm = CharMatrix.wrap(new char[][] { { 'a' } });
+            final ShortMatrix sm = ShortMatrix.wrap(new short[][] { { 1 } });
+            final IntMatrix im = IntMatrix.wrap(new int[][] { { 1 } });
+            final LongMatrix lm = LongMatrix.wrap(new long[][] { { 1L } });
+            final FloatMatrix fm = FloatMatrix.wrap(new float[][] { { 1f } });
+            final DoubleMatrix dm = DoubleMatrix.wrap(new double[][] { { 1d } });
+            final Matrix<String> om = Matrix.wrap(String.class, new String[][] { { "a" } });
+
+            assertThrows(IllegalArgumentException.class, () -> bm.updateRow(0, (Throwables.BooleanUnaryOperator<RuntimeException>) null));
+            assertThrows(IllegalArgumentException.class, () -> bym.updateRow(0, (Throwables.ByteUnaryOperator<RuntimeException>) null));
+            assertThrows(IllegalArgumentException.class, () -> cm.updateRow(0, (Throwables.CharUnaryOperator<RuntimeException>) null));
+            assertThrows(IllegalArgumentException.class, () -> sm.updateRow(0, (Throwables.ShortUnaryOperator<RuntimeException>) null));
+            assertThrows(IllegalArgumentException.class, () -> im.updateRow(0, (Throwables.IntUnaryOperator<RuntimeException>) null));
+            assertThrows(IllegalArgumentException.class, () -> lm.updateRow(0, (Throwables.LongUnaryOperator<RuntimeException>) null));
+            assertThrows(IllegalArgumentException.class, () -> fm.updateRow(0, (Throwables.FloatUnaryOperator<RuntimeException>) null));
+            assertThrows(IllegalArgumentException.class, () -> dm.updateRow(0, (Throwables.DoubleUnaryOperator<RuntimeException>) null));
+            assertThrows(IllegalArgumentException.class, () -> om.updateRow(0, (Throwables.UnaryOperator<String, RuntimeException>) null));
+            assertThrows(IllegalArgumentException.class, () -> om.map((Throwables.UnaryOperator<String, RuntimeException>) null));
         }
     }
 
@@ -449,28 +475,27 @@ class MatrixNullContractTest extends MatrixTestSupport {
             assertTrue(checked >= 90, "checked " + checked);
         }
 
-        @Test
-        public void testBoxedMapperReturningNullThrowsNullPointerExceptionInBothModes() {
-            for (final ParallelMode mode : new ParallelMode[] { ParallelMode.FORCE_OFF, ParallelMode.FORCE_ON }) {
-                Matrices.runWithParallelMode(mode, () -> {
-                    assertThrows(NullPointerException.class, () -> new BooleanMatrix(new boolean[4][4]).updateAll((i, j) -> (Boolean) null));
-                    assertThrows(NullPointerException.class, () -> new ByteMatrix(new byte[4][4]).updateAll((i, j) -> (Byte) null));
-                    assertThrows(NullPointerException.class, () -> new CharMatrix(new char[4][4]).updateAll((i, j) -> (Character) null));
-                    assertThrows(NullPointerException.class, () -> new ShortMatrix(new short[4][4]).updateAll((i, j) -> (Short) null));
-                    assertThrows(NullPointerException.class, () -> new IntMatrix(new int[4][4]).updateAll((i, j) -> (Integer) null));
-                    assertThrows(NullPointerException.class, () -> new LongMatrix(new long[4][4]).updateAll((i, j) -> (Long) null));
-                    assertThrows(NullPointerException.class, () -> new FloatMatrix(new float[4][4]).updateAll((i, j) -> (Float) null));
-                    assertThrows(NullPointerException.class, () -> new DoubleMatrix(new double[4][4]).updateAll((i, j) -> (Double) null));
+        @ParameterizedTest
+        @EnumSource(value = ParallelMode.class, names = { "FORCE_OFF", "FORCE_ON" })
+        public void testBoxedMapperReturningNullThrowsNullPointerExceptionInBothModes(final ParallelMode mode) {
+            Matrices.runWithParallelMode(mode, () -> {
+                assertThrows(NullPointerException.class, () -> new BooleanMatrix(new boolean[4][4]).updateAll((i, j) -> (Boolean) null));
+                assertThrows(NullPointerException.class, () -> new ByteMatrix(new byte[4][4]).updateAll((i, j) -> (Byte) null));
+                assertThrows(NullPointerException.class, () -> new CharMatrix(new char[4][4]).updateAll((i, j) -> (Character) null));
+                assertThrows(NullPointerException.class, () -> new ShortMatrix(new short[4][4]).updateAll((i, j) -> (Short) null));
+                assertThrows(NullPointerException.class, () -> new IntMatrix(new int[4][4]).updateAll((i, j) -> (Integer) null));
+                assertThrows(NullPointerException.class, () -> new LongMatrix(new long[4][4]).updateAll((i, j) -> (Long) null));
+                assertThrows(NullPointerException.class, () -> new FloatMatrix(new float[4][4]).updateAll((i, j) -> (Float) null));
+                assertThrows(NullPointerException.class, () -> new DoubleMatrix(new double[4][4]).updateAll((i, j) -> (Double) null));
 
-                    final IntMatrix a = new IntMatrix(new int[4][4]);
-                    assertThrows(NullPointerException.class, () -> Matrices.zipToLong(a, a, a, (x, y, z) -> (Long) null));
-                    assertThrows(NullPointerException.class, () -> Matrices.zipToLong(List.of(a, a), xs -> (Long) null));
-                    assertThrows(NullPointerException.class, () -> Matrices.zipToDouble(List.of(a, a), xs -> (Double) null));
+                final IntMatrix a = new IntMatrix(new int[4][4]);
+                assertThrows(NullPointerException.class, () -> Matrices.zipToLong(a, a, a, (x, y, z) -> (Long) null));
+                assertThrows(NullPointerException.class, () -> Matrices.zipToLong(List.of(a, a), xs -> (Long) null));
+                assertThrows(NullPointerException.class, () -> Matrices.zipToDouble(List.of(a, a), xs -> (Double) null));
 
-                    final ByteMatrix b = new ByteMatrix(new byte[4][4]);
-                    assertThrows(NullPointerException.class, () -> Matrices.zipToInt(b, b, b, (x, y, z) -> (Integer) null));
-                });
-            }
+                final ByteMatrix b = new ByteMatrix(new byte[4][4]);
+                assertThrows(NullPointerException.class, () -> Matrices.zipToInt(b, b, b, (x, y, z) -> (Integer) null));
+            });
         }
 
         @Test
@@ -489,6 +514,28 @@ class MatrixNullContractTest extends MatrixTestSupport {
             // null or duplicate column names are rejected by the Dataset contract, not by an NPE
             assertThrows(IllegalArgumentException.class, () -> m.toDataset(Arrays.asList("A", null)));
             assertThrows(IllegalArgumentException.class, () -> m.toTransposedDataset(Arrays.asList("A", null)));
+        }
+
+        @Test
+        public void nullMatrixArraysAndDiagonalsReportTheParameterNames() {
+            final List<Runnable> nullArrays = List.of(() -> BooleanMatrix.wrap((boolean[][]) null), () -> ByteMatrix.wrap((byte[][]) null),
+                    () -> CharMatrix.wrap((char[][]) null), () -> ShortMatrix.wrap((short[][]) null), () -> IntMatrix.wrap((int[][]) null),
+                    () -> LongMatrix.wrap((long[][]) null), () -> FloatMatrix.wrap((float[][]) null), () -> DoubleMatrix.wrap((double[][]) null),
+                    () -> Matrix.wrap((String[][]) null), () -> IntMatrix.copyOf((int[][]) null), () -> IntMatrix.from((byte[][]) null),
+                    () -> LongMatrix.from((int[][]) null), () -> FloatMatrix.from((long[][]) null), () -> DoubleMatrix.from((float[][]) null));
+
+            for (final Runnable call : nullArrays) {
+                assertEquals("'a' cannot be null", assertThrows(IllegalArgumentException.class, call::run).getMessage());
+            }
+
+            final List<Runnable> nullDiagonals = List.of(() -> BooleanMatrix.ofDiagonals(null, null), () -> ByteMatrix.ofDiagonals(null, null),
+                    () -> CharMatrix.ofDiagonals(null, null), () -> ShortMatrix.ofDiagonals(null, null), () -> IntMatrix.ofDiagonals(null, null),
+                    () -> LongMatrix.ofDiagonals(null, null), () -> FloatMatrix.ofDiagonals(null, null), () -> DoubleMatrix.ofDiagonals(null, null),
+                    () -> Matrix.ofDiagonals((String[]) null, (String[]) null));
+
+            for (final Runnable call : nullDiagonals) {
+                assertEquals("Both 'mainDiagonal' and 'antiDiagonal' cannot be null", assertThrows(IllegalArgumentException.class, call::run).getMessage());
+            }
         }
     }
 

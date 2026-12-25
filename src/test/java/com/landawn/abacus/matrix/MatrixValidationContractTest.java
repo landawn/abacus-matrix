@@ -2,20 +2,33 @@ package com.landawn.abacus.matrix;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.IOException;
 import java.lang.reflect.Array;
+import java.net.URISyntaxException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.function.Supplier;
 import java.util.random.RandomGenerator;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 
+import com.landawn.abacus.util.IntIterator;
+import com.landawn.abacus.util.Sheet.Point;
 import com.landawn.abacus.util.Throwables;
 
 /** Shared contracts intentionally exercised across matrix implementations. */
@@ -141,6 +154,21 @@ class MatrixValidationContractTest extends MatrixTestSupport {
             assertThrows(IllegalArgumentException.class, () -> ByteMatrix.rangeClosed((byte) 7, (byte) 7, (byte) 0));
             assertThrows(IllegalArgumentException.class, () -> ShortMatrix.rangeClosed((short) 7, (short) 7, (short) 0));
             assertThrows(IllegalArgumentException.class, () -> CharMatrix.rangeClosed('x', 'x', 0));
+        }
+
+        @Test
+        void rangeAndRangeClosedReportStepParameterNameWhenZeroAcrossAllFiveTypes() {
+            final List<Supplier<?>> zeroStepCalls = List.of(() -> ByteMatrix.range((byte) 0, (byte) 4, (byte) 0),
+                    () -> ByteMatrix.rangeClosed((byte) 0, (byte) 4, (byte) 0), () -> ShortMatrix.range((short) 0, (short) 4, (short) 0),
+                    () -> ShortMatrix.rangeClosed((short) 0, (short) 4, (short) 0), () -> CharMatrix.range('a', 'e', 0),
+                    () -> CharMatrix.rangeClosed('a', 'e', 0), () -> IntMatrix.range(0, 4, 0), () -> IntMatrix.rangeClosed(0, 4, 0),
+                    () -> LongMatrix.range(0L, 4L, 0L), () -> LongMatrix.rangeClosed(0L, 4L, 0L));
+
+            for (final Supplier<?> call : zeroStepCalls) {
+                final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, call::get);
+                assertTrue(ex.getMessage().contains("step"), ex.getMessage());
+                assertFalse(ex.getMessage().contains("'by'"), ex.getMessage());
+            }
         }
     }
 
@@ -341,6 +369,123 @@ class MatrixValidationContractTest extends MatrixTestSupport {
 
             final IllegalArgumentException e3 = assertThrows(IllegalArgumentException.class, () -> a.zipWith(a, null, (x, y, z) -> x));
             assertTrue(e3.getMessage().contains("third"), e3.getMessage());
+        }
+    }
+
+    @Nested
+    class ExceptionContracts {
+
+        @Test
+        public void invalidArgumentValuesThrowIllegalArgumentException() {
+            final IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
+
+            assertThrows(IllegalArgumentException.class, () -> m.resize(-1, 0));
+            assertThrows(IllegalArgumentException.class, () -> IntMatrix.range(0, 5, 0));
+            assertThrows(IllegalArgumentException.class, () -> m.add(IntMatrix.wrap(new int[][] { { 1 } })));
+            assertThrows(IllegalArgumentException.class, () -> m.matrixMultiply(m));
+            assertThrows(IllegalArgumentException.class, () -> m.repeatMatrix(Integer.MAX_VALUE, 1));
+            assertThrows(IllegalArgumentException.class, () -> m.pad(Integer.MAX_VALUE, 0, 0, 0));
+            assertThrows(IllegalArgumentException.class, () -> IntMatrix.wrap(new int[] { 1 }, new int[] { 1, 2 }));
+
+            final int[] row = { 1, 2 };
+            assertThrows(IllegalArgumentException.class, () -> IntMatrix.wrap(row, row));
+            assertEquals(2, IntMatrix.copyOf(row, row).rowCount());
+        }
+
+        @Test
+        public void indexesOutsideMatrixThrowIndexOutOfBoundsAndGetSetThrowArraySubclass() {
+            final IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
+
+            assertEquals(IndexOutOfBoundsException.class, assertThrows(IndexOutOfBoundsException.class, () -> m.rowView(2)).getClass());
+            assertEquals(IndexOutOfBoundsException.class, assertThrows(IndexOutOfBoundsException.class, () -> m.columnCopy(-1)).getClass());
+            assertEquals(IndexOutOfBoundsException.class, assertThrows(IndexOutOfBoundsException.class, () -> m.copyRows(2, 1)).getClass());
+            assertEquals(IndexOutOfBoundsException.class, assertThrows(IndexOutOfBoundsException.class, () -> m.valueAbove(9, 0)).getClass());
+            assertEquals(IndexOutOfBoundsException.class,
+                    assertThrows(IndexOutOfBoundsException.class, () -> m.copyFrom(-1, 0, new int[][] { { 1 } })).getClass());
+
+            assertThrows(ArrayIndexOutOfBoundsException.class, () -> m.get(2, 0));
+            assertThrows(ArrayIndexOutOfBoundsException.class, () -> m.set(0, 3, 1));
+            assertThrows(ArrayIndexOutOfBoundsException.class, () -> m.get(Point.of(2, 0)));
+            assertThrows(ArrayIndexOutOfBoundsException.class, () -> m.set(Point.of(0, 3), 1));
+        }
+
+        @Test
+        @SuppressWarnings({ "unchecked", "rawtypes" })
+        public void exactOverflowArrayStoreAndExhaustedIteratorThrowDocumentedExceptions() {
+            final IntMatrix max = IntMatrix.wrap(new int[][] { { Integer.MAX_VALUE } });
+            final IntMatrix one = IntMatrix.wrap(new int[][] { { 1 } });
+            assertThrows(ArithmeticException.class, () -> max.addExact(one));
+            assertThrows(ArithmeticException.class, () -> max.matrixMultiplyExact(IntMatrix.wrap(new int[][] { { 2 } })));
+
+            final Matrix<Object> raw = (Matrix) Matrix.wrap(String.class, new String[][] { { "a" } });
+            assertThrows(ArrayStoreException.class, () -> raw.set(0, 0, Integer.valueOf(1)));
+
+            final IntIterator it = one.rowMajorStream().iterator();
+            assertEquals(1, it.nextInt());
+            assertFalse(it.hasNext());
+            assertThrows(NoSuchElementException.class, it::nextInt);
+        }
+    }
+
+    @Nested
+    class SourceComments {
+
+        // Built by concatenation so this source file itself contains no backslash-u sequence (javac would translate it).
+        private static final Pattern UNICODE_ESCAPE = Pattern.compile("\\\\" + "u+[0-9A-Fa-f]{4}");
+
+        /** Finds the main source package from the working directory, or else from where the test classes were compiled. */
+        private static Path mainSourcePackage() throws URISyntaxException {
+            final Path relative = Path.of("src", "main", "java", "com", "landawn", "abacus", "matrix");
+
+            if (Files.isDirectory(relative)) {
+                return relative;
+            }
+
+            // Maven compiles tests to target/test-classes, two levels below the project root.
+            Path dir = Path.of(MatrixValidationContractTest.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+
+            for (int up = 0; up < 3 && dir != null; up++, dir = dir.getParent()) {
+                if (Files.isDirectory(dir.resolve(relative))) {
+                    return dir.resolve(relative);
+                }
+            }
+
+            return null;
+        }
+
+        /**
+         * javac translates Unicode escapes before tokenizing (JLS 3.3), so an escape written in a comment or Javadoc example
+         * reaches the rendered documentation as the raw character: FloatMatrix's {@code from(char[][])} example and, in an
+         * earlier pass, 65 CharMatrix examples rendered that way.
+         */
+        @Test
+        public void mainSourceCommentsContainNoUnicodeEscapes() throws IOException, URISyntaxException {
+            final Path sources = mainSourcePackage();
+            assumeTrue(sources != null, "main sources not found from " + Path.of("").toAbsolutePath());
+
+            final List<String> offending = new ArrayList<>();
+            final List<Path> files;
+
+            try (Stream<Path> listing = Files.list(sources)) {
+                files = listing.filter(file -> file.toString().endsWith(".java")).sorted().toList();
+            }
+
+            assertFalse(files.isEmpty(), "no sources in " + sources);
+
+            for (final Path file : files) {
+                final List<String> lines = Files.readAllLines(file, StandardCharsets.UTF_8);
+
+                for (int i = 0; i < lines.size(); i++) {
+                    final String trimmed = lines.get(i).trim();
+                    final boolean comment = trimmed.startsWith("*") || trimmed.startsWith("/*") || trimmed.startsWith("//");
+
+                    if (comment && UNICODE_ESCAPE.matcher(trimmed).find()) {
+                        offending.add(file.getFileName() + ":" + (i + 1) + ": " + trimmed);
+                    }
+                }
+            }
+
+            assertTrue(offending.isEmpty(), "Unicode escapes in comments: " + offending);
         }
     }
 }

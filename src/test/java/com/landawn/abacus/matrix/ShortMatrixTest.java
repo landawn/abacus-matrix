@@ -16,9 +16,12 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Random;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -47,6 +50,54 @@ class ShortMatrixTest extends MatrixTestSupport {
     public void setUp() {
         matrix = ShortMatrix.wrap(new short[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
         emptyMatrix = ShortMatrix.empty();
+    }
+
+    private static <T> T under(final ParallelMode mode, final Supplier<T> supplier) {
+        return Matrices.callWithParallelMode(mode, supplier::get);
+    }
+
+    private static ShortMatrix randomShortMatrix(final Random rnd, final int rows, final int columns, final int bound) {
+        final short[][] data = new short[rows][columns];
+
+        for (final short[] row : data) {
+            for (int j = 0; j < columns; j++) {
+                row[j] = (short) (rnd.nextInt(2 * bound + 1) - bound);
+            }
+        }
+
+        return rows == 0 ? new ShortMatrix(data, columns) : ShortMatrix.wrap(data);
+    }
+
+    private static ShortMatrix filledShortMatrix(final int rows, final int columns, final short value) {
+        final short[][] data = new short[rows][columns];
+
+        for (final short[] row : data) {
+            Arrays.fill(row, value);
+        }
+
+        return ShortMatrix.wrap(data);
+    }
+
+    private static void assertSameCells(final String label, final IntMatrix expected, final ShortMatrix actual) {
+        assertEquals(expected.rowCount(), actual.rowCount(), label);
+        assertEquals(expected.columnCount(), actual.columnCount(), label);
+
+        for (int i = 0; i < expected.rowCount(); i++) {
+            for (int j = 0; j < expected.columnCount(); j++) {
+                assertEquals(expected.get(i, j), actual.get(i, j), label + " at (" + i + ", " + j + ")");
+            }
+        }
+    }
+
+    private static void assertSameCells(final String label, final LongMatrix expected, final ShortMatrix actual) {
+        assertEquals(expected.rowCount(), actual.rowCount(), label);
+        assertEquals(expected.columnCount(), actual.columnCount(), label);
+
+        for (int i = 0; i < expected.rowCount(); i++) {
+            for (int j = 0; j < expected.columnCount(); j++) {
+                assertEquals(expected.get(i, j), actual.get(i, j), label + " at (" + i + ", " + j + ")");
+            }
+        }
     }
 
     @Nested
@@ -92,16 +143,6 @@ class ShortMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testConstructor_WithValidArray_Values() {
-            short[][] arr = { { 1, 2 }, { 3, 4 } };
-            ShortMatrix m = new ShortMatrix(arr);
-            assertEquals(2, m.rowCount());
-            assertEquals(2, m.columnCount());
-            assertEquals(1, m.get(0, 0));
-            assertEquals(4, m.get(1, 1));
-        }
-
-        @Test
         public void testConstructor_WithEmptyArray() {
             ShortMatrix m = new ShortMatrix(new short[0][0]);
             assertEquals(0, m.rowCount());
@@ -117,20 +158,6 @@ class ShortMatrixTest extends MatrixTestSupport {
             assertEquals((short) 42, m.get(0, 0));
         }
 
-        @Test
-        public void testConstructor_WithNullArray() {
-            assertThrows(IllegalArgumentException.class, () -> new ShortMatrix(null));
-        }
-
-        @Test
-        public void testConstructor_WithSingleElement_Shape1By1() {
-            ShortMatrix m = new ShortMatrix(new short[][] { { 42 } });
-            assertEquals(1, m.rowCount());
-            assertEquals(1, m.columnCount());
-            assertEquals(42, m.get(0, 0));
-        }
-
-        // The exact short product validates the final mathematical dot product, not a narrowed partial sum.
         @Test
         public void testDuplicateRowsAreRejected() {
             short[] sharedRow = { 1, 2, 3, 4 };
@@ -177,30 +204,13 @@ class ShortMatrixTest extends MatrixTestSupport {
             ShortMatrix m = ShortMatrix.wrap(arr);
             assertEquals(2, m.rowCount());
             assertEquals(2, m.columnCount());
+            assertEquals((short) 1, m.get(0, 0));
 
             // Test with null/empty
             assertThrows(IllegalArgumentException.class, () -> ShortMatrix.wrap((short[][]) null));
 
             ShortMatrix empty2 = ShortMatrix.wrap(new short[0][0]);
             assertTrue(empty2.isEmpty());
-        }
-
-        @Test
-        public void testWrap_withValidArray() {
-            short[][] arr = { { 1, 2 }, { 3, 4 } };
-            ShortMatrix m = ShortMatrix.wrap(arr);
-            assertEquals(2, m.rowCount());
-            assertEquals(2, m.columnCount());
-            assertEquals(1, m.get(0, 0));
-        }
-
-        @Test
-        public void testWrap_WithValidArray_Values() {
-            short[][] arr = { { 1, 2 }, { 3, 4 } };
-            ShortMatrix m = ShortMatrix.wrap(arr);
-            assertEquals(2, m.rowCount());
-            assertEquals(2, m.columnCount());
-            assertEquals((short) 1, m.get(0, 0));
         }
 
         @Test
@@ -226,17 +236,6 @@ class ShortMatrixTest extends MatrixTestSupport {
             assertEquals(3, m.columnCount());
             assertEquals(1, m.get(0, 0));
             assertEquals(6, m.get(1, 2));
-        }
-
-        @Test
-        public void testWrap_WithNullArray() {
-            assertThrows(IllegalArgumentException.class, () -> ShortMatrix.wrap((short[][]) null));
-        }
-
-        @Test
-        public void testWrap_withEmptyArray() {
-            ShortMatrix m = ShortMatrix.wrap(new short[0][0]);
-            assertTrue(m.isEmpty());
         }
 
         @Test
@@ -319,14 +318,6 @@ class ShortMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRandom_Values() {
-            ShortMatrix m = ShortMatrix.randomRow(5);
-            assertEquals(1, m.rowCount());
-            assertEquals(5, m.columnCount());
-            assertNotNull(m.rowView(0));
-        }
-
-        @Test
         public void testRandom_ZeroLength() {
             ShortMatrix m = ShortMatrix.randomRow(0);
             assertEquals(1, m.rowCount());
@@ -389,6 +380,13 @@ class ShortMatrixTest extends MatrixTestSupport {
             ShortMatrix zeroByTwo = ShortMatrix.random(0, 2);
             assertEquals(0, zeroByTwo.rowCount());
             assertEquals(2, zeroByTwo.columnCount());
+        }
+
+        @Test
+        public void testRandom_UnseededOddColumnCountCarriesLeftoverBitsAcrossRows() {
+            final ShortMatrix randShorts = ShortMatrix.random(7, 3);
+            assertEquals(7, randShorts.rowCount());
+            assertEquals(3, randShorts.columnCount());
         }
     }
 
@@ -456,37 +454,12 @@ class ShortMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRange_ArrayValues() {
-            ShortMatrix m = ShortMatrix.range((short) 0, (short) 5);
-            assertEquals(1, m.rowCount());
-            assertEquals(5, m.columnCount());
-            assertArrayEquals(new short[] { 0, 1, 2, 3, 4 }, m.rowView(0));
-        }
-
-        @Test
-        public void testRange_WithStep() {
-            ShortMatrix m = ShortMatrix.range((short) 0, (short) 10, (short) 2);
-            assertEquals(1, m.rowCount());
-            assertEquals(5, m.columnCount());
-            assertArrayEquals(new short[] { 0, 2, 4, 6, 8 }, m.rowView(0));
-        }
-
-        @Test
         public void testRange_WithTwoParameters() {
             ShortMatrix m = ShortMatrix.range((short) 1, (short) 5);
             assertEquals(1, m.rowCount());
             assertEquals(4, m.columnCount());
             assertEquals(1, m.get(0, 0));
             assertEquals(4, m.get(0, 3));
-        }
-
-        @Test
-        public void testRange_WithThreeParameters() {
-            ShortMatrix m = ShortMatrix.range((short) 0, (short) 10, (short) 2);
-            assertEquals(1, m.rowCount());
-            assertEquals(5, m.columnCount());
-            assertEquals(0, m.get(0, 0));
-            assertEquals(8, m.get(0, 4));
         }
 
         @Test
@@ -539,31 +512,6 @@ class ShortMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRangeClosed_ArrayValues() {
-            ShortMatrix m = ShortMatrix.rangeClosed((short) 0, (short) 4);
-            assertEquals(1, m.rowCount());
-            assertEquals(5, m.columnCount());
-            assertArrayEquals(new short[] { 0, 1, 2, 3, 4 }, m.rowView(0));
-        }
-
-        @Test
-        public void testRangeClosed_WithStep() {
-            ShortMatrix m = ShortMatrix.rangeClosed((short) 0, (short) 10, (short) 2);
-            assertEquals(1, m.rowCount());
-            assertEquals(6, m.columnCount());
-            assertArrayEquals(new short[] { 0, 2, 4, 6, 8, 10 }, m.rowView(0));
-        }
-
-        @Test
-        public void testRangeClosed_WithTwoParameters() {
-            ShortMatrix m = ShortMatrix.rangeClosed((short) 1, (short) 4);
-            assertEquals(1, m.rowCount());
-            assertEquals(4, m.columnCount());
-            assertEquals(1, m.get(0, 0));
-            assertEquals(4, m.get(0, 3));
-        }
-
-        @Test
         public void testRangeClosed_WithThreeParameters() {
             ShortMatrix m = ShortMatrix.rangeClosed((short) 1, (short) 9, (short) 2);
             assertEquals(1, m.rowCount());
@@ -583,30 +531,6 @@ class ShortMatrixTest extends MatrixTestSupport {
 
     @Nested
     class OfMainDiagonalTests {
-
-        @Test
-        public void testOfMainDiagonal_CreatesMainDiagonal() {
-            short[] diag = { 1, 2, 3 };
-            ShortMatrix m = ShortMatrix.ofMainDiagonal(diag);
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals(1, m.get(0, 0));
-            assertEquals(2, m.get(1, 1));
-            assertEquals(3, m.get(2, 2));
-            assertEquals(0, m.get(0, 1));
-        }
-
-        @Test
-        public void testDiagonalLU2RD() {
-            ShortMatrix m = ShortMatrix.ofMainDiagonal(new short[] { 1, 2, 3 });
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals(1, m.get(0, 0));
-            assertEquals(2, m.get(1, 1));
-            assertEquals(3, m.get(2, 2));
-            assertEquals(0, m.get(0, 1));
-            assertEquals(0, m.get(1, 0));
-        }
 
         @Test
         public void testDiagonalLU2RD_Values() {
@@ -633,17 +557,6 @@ class ShortMatrixTest extends MatrixTestSupport {
     class OfAntiDiagonalTests {
 
         @Test
-        public void testOfAntiDiagonal_CreatesAntiDiagonal() {
-            short[] diag = { 1, 2, 3 };
-            ShortMatrix m = ShortMatrix.ofAntiDiagonal(diag);
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals(1, m.get(0, 2));
-            assertEquals(2, m.get(1, 1));
-            assertEquals(3, m.get(2, 0));
-        }
-
-        @Test
         public void testDiagonalRU2LD() {
             ShortMatrix m = ShortMatrix.ofAntiDiagonal(new short[] { 1, 2, 3 });
             assertEquals(3, m.rowCount());
@@ -653,18 +566,6 @@ class ShortMatrixTest extends MatrixTestSupport {
             assertEquals((short) 3, m.get(2, 0));
             assertEquals((short) 0, m.get(0, 0));
             assertEquals((short) 0, m.get(2, 2));
-        }
-
-        @Test
-        public void testDiagonalRU2LD_Values() {
-            ShortMatrix m = ShortMatrix.ofAntiDiagonal(new short[] { 1, 2, 3 });
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals(1, m.get(0, 2));
-            assertEquals(2, m.get(1, 1));
-            assertEquals(3, m.get(2, 0));
-            assertEquals(0, m.get(0, 0));
-            assertEquals(0, m.get(2, 2));
         }
 
         @Test
@@ -712,43 +613,6 @@ class ShortMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testDiagonal_WithBothDiagonals() {
-            ShortMatrix m = ShortMatrix.ofDiagonals(new short[] { 1, 2, 3 }, new short[] { 4, 5, 6 });
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals(1, m.get(0, 0));
-            assertEquals(2, m.get(1, 1));
-            assertEquals(3, m.get(2, 2));
-            assertEquals(4, m.get(0, 2));
-            assertEquals(6, m.get(2, 0));
-        }
-
-        @Test
-        public void testDiagonal_WithOnlyMainDiagonal() {
-            ShortMatrix m = ShortMatrix.ofDiagonals(new short[] { 1, 2, 3 }, null);
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals(1, m.get(0, 0));
-            assertEquals(2, m.get(1, 1));
-            assertEquals(3, m.get(2, 2));
-        }
-
-        @Test
-        public void testDiagonal_WithOnlyAntiDiagonal() {
-            ShortMatrix m = ShortMatrix.ofDiagonals(null, new short[] { 4, 5, 6 });
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals(4, m.get(0, 2));
-            assertEquals(5, m.get(1, 1));
-            assertEquals(6, m.get(2, 0));
-        }
-
-        @Test
-        public void testDiagonal_WithDifferentLengths() {
-            assertThrows(IllegalArgumentException.class, () -> ShortMatrix.ofDiagonals(new short[] { 1, 2 }, new short[] { 3, 4, 5 }));
-        }
-
-        @Test
         public void testOfDiagonals_MainDiagonalWinsAtSharedCenter() {
             final ShortMatrix matrix = ShortMatrix.ofDiagonals(new short[] { 1, 2, 3 }, new short[] { 4, 5, 6 });
             // At the shared center, the main diagonal wins.
@@ -756,41 +620,10 @@ class ShortMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testDiagonal_DifferentLengths() {
-            assertThrows(IllegalArgumentException.class, () -> ShortMatrix.ofDiagonals(new short[] { 1, 2 }, new short[] { 1, 2, 3 }));
-        }
-
-        @Test
-        public void testDiagonal_WithBothDiagonals_Values() {
-            short[] lu = { 1, 2, 3 };
-            short[] ru = { 4, 5, 6 };
-            ShortMatrix m = ShortMatrix.ofDiagonals(lu, ru);
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals(1, m.get(0, 0));
-            assertEquals(2, m.get(1, 1));
-            assertEquals(3, m.get(2, 2));
-            assertEquals(4, m.get(0, 2));
-            assertEquals(6, m.get(2, 0));
-        }
-
-        @Test
-        public void testDiagonal_WithBothNull() {
-            assertThrows(IllegalArgumentException.class, () -> ShortMatrix.ofDiagonals(null, null));
-        }
-
-        @Test
         public void testOfDiagonals_EmptyAndNullSidesPreserveEmptyShape() {
             assertTrue(ShortMatrix.ofDiagonals(new short[0], new short[0]).isEmpty());
             assertTrue(ShortMatrix.ofDiagonals(new short[0], null).isEmpty());
             assertTrue(ShortMatrix.ofDiagonals(null, new short[0]).isEmpty());
-        }
-
-        @Test
-        public void testDiagonal_WithDifferentLengths_ThrowsException() {
-            short[] lu = { 1, 2 };
-            short[] ru = { 3, 4, 5 };
-            assertThrows(IllegalArgumentException.class, () -> ShortMatrix.ofDiagonals(lu, ru));
         }
     }
 
@@ -899,14 +732,6 @@ class ShortMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testGetWithPoint_Shape2By2() {
-            ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
-            assertEquals(1, m.get(Point.of(0, 0)));
-            assertEquals(4, m.get(Point.of(1, 1)));
-            assertEquals(2, m.get(Point.of(0, 1)));
-        }
-
-        @Test
         public void testGet_Shape2By2() {
             ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
             assertEquals((short) 1, m.get(0, 0));
@@ -966,7 +791,6 @@ class ShortMatrixTest extends MatrixTestSupport {
             assertThrows(ArrayIndexOutOfBoundsException.class, () -> m.set(3, 0, (short) 0));
         }
 
-        // Test top row
         @Test
         public void testSetWithPoint() {
             ShortMatrix m = matrix.copy();
@@ -975,7 +799,6 @@ class ShortMatrixTest extends MatrixTestSupport {
             assertEquals((short) 50, m.get(p));
         }
 
-        // Leftmost column has no element to the left
         @Test
         public void testSet_Shape2By2() {
             ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
@@ -984,22 +807,6 @@ class ShortMatrixTest extends MatrixTestSupport {
 
             m.set(1, 1, (short) 20);
             assertEquals(20, m.get(1, 1));
-        }
-
-        @Test
-        public void testSetWithPoint_Shape2By2() {
-            ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
-            m.set(Point.of(0, 0), (short) 50);
-            assertEquals(50, m.get(Point.of(0, 0)));
-        }
-
-        @Test
-        public void testSet_Shape2By2_ChangesBothDiagonalCells() {
-            ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
-            m.set(0, 0, (short) 10);
-            assertEquals((short) 10, m.get(0, 0));
-            m.set(1, 1, (short) 20);
-            assertEquals((short) 20, m.get(1, 1));
         }
 
         @Test
@@ -1070,32 +877,6 @@ class ShortMatrixTest extends MatrixTestSupport {
             assertTrue(result.isPresent());
             assertEquals(1, result.getAsShort());
         }
-
-        @Test
-        public void testValueAbove_Shape2By2_InteriorValueAndMissingBoundary() {
-            ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
-            OptionalShort up = m.valueAbove(1, 0);
-            assertTrue(up.isPresent());
-            assertEquals((short) 1, up.get());
-
-            OptionalShort noUp = m.valueAbove(0, 0);
-            assertFalse(noUp.isPresent());
-        }
-
-        @Test
-        public void testValueAbove_EmptyMatrix() {
-            ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
-            OptionalShort up = m.valueAbove(0, 1);
-            assertFalse(up.isPresent());
-        }
-
-        @Test
-        public void testValueAbove_AtTopRow_ReturnsEmpty() {
-            short[][] arr = { { 1, 2 }, { 3, 4 } };
-            ShortMatrix m = new ShortMatrix(arr);
-            OptionalShort result = m.valueAbove(0, 0);
-            assertFalse(result.isPresent());
-        }
     }
 
     @Nested
@@ -1126,38 +907,12 @@ class ShortMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testValueBelow_BottomRow() {
-            ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
-            OptionalShort down = m.valueBelow(1, 1);
-            assertFalse(down.isPresent());
-        }
-
-        @Test
         public void testValueBelow_WithElementBelow() {
             short[][] arr = { { 1, 2 }, { 3, 4 } };
             ShortMatrix m = new ShortMatrix(arr);
             OptionalShort result = m.valueBelow(0, 1);
             assertTrue(result.isPresent());
             assertEquals(4, result.getAsShort());
-        }
-
-        @Test
-        public void testValueBelow_Shape2By2_InteriorValueAndMissingBoundary() {
-            ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
-            OptionalShort down = m.valueBelow(0, 0);
-            assertTrue(down.isPresent());
-            assertEquals((short) 3, down.get());
-
-            OptionalShort noDown = m.valueBelow(1, 0);
-            assertFalse(noDown.isPresent());
-        }
-
-        @Test
-        public void testValueBelow_AtBottomRow_ReturnsEmpty() {
-            short[][] arr = { { 1, 2 }, { 3, 4 } };
-            ShortMatrix m = new ShortMatrix(arr);
-            OptionalShort result = m.valueBelow(1, 1);
-            assertFalse(result.isPresent());
         }
     }
 
@@ -1189,38 +944,12 @@ class ShortMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testValueLeft_LeftmostColumn() {
-            ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
-            OptionalShort left = m.valueLeft(1, 0);
-            assertFalse(left.isPresent());
-        }
-
-        @Test
         public void testValueLeft_WithElementToLeft() {
             short[][] arr = { { 1, 2 }, { 3, 4 } };
             ShortMatrix m = new ShortMatrix(arr);
             OptionalShort result = m.valueLeft(0, 1);
             assertTrue(result.isPresent());
             assertEquals(1, result.getAsShort());
-        }
-
-        @Test
-        public void testValueLeft_Shape2By2_InteriorValueAndMissingBoundary() {
-            ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
-            OptionalShort left = m.valueLeft(0, 1);
-            assertTrue(left.isPresent());
-            assertEquals((short) 1, left.get());
-
-            OptionalShort noLeft = m.valueLeft(0, 0);
-            assertFalse(noLeft.isPresent());
-        }
-
-        @Test
-        public void testValueLeft_AtLeftColumn_ReturnsEmpty() {
-            short[][] arr = { { 1, 2 }, { 3, 4 } };
-            ShortMatrix m = new ShortMatrix(arr);
-            OptionalShort result = m.valueLeft(1, 0);
-            assertFalse(result.isPresent());
         }
     }
 
@@ -1252,38 +981,12 @@ class ShortMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testValueRight_RightmostColumn() {
-            ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
-            OptionalShort right = m.valueRight(1, 1);
-            assertFalse(right.isPresent());
-        }
-
-        @Test
         public void testValueRight_WithElementToRight() {
             short[][] arr = { { 1, 2 }, { 3, 4 } };
             ShortMatrix m = new ShortMatrix(arr);
             OptionalShort result = m.valueRight(1, 0);
             assertTrue(result.isPresent());
             assertEquals(4, result.getAsShort());
-        }
-
-        @Test
-        public void testValueRight_Shape2By2_InteriorValueAndMissingBoundary() {
-            ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
-            OptionalShort right = m.valueRight(0, 0);
-            assertTrue(right.isPresent());
-            assertEquals((short) 2, right.get());
-
-            OptionalShort noRight = m.valueRight(0, 1);
-            assertFalse(noRight.isPresent());
-        }
-
-        @Test
-        public void testValueRight_AtRightColumn_ReturnsEmpty() {
-            short[][] arr = { { 1, 2 }, { 3, 4 } };
-            ShortMatrix m = new ShortMatrix(arr);
-            OptionalShort result = m.valueRight(0, 1);
-            assertFalse(result.isPresent());
         }
     }
 
@@ -3386,69 +3089,6 @@ class ShortMatrixTest extends MatrixTestSupport {
     }
 
     @Nested
-    class FlipVerticallyInPlaceTests {
-
-        @Test
-        public void testReverseV() {
-            ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
-            m.flipVerticallyInPlace();
-            assertEquals((short) 5, m.get(0, 0));
-            assertEquals((short) 6, m.get(0, 1));
-            assertEquals((short) 3, m.get(1, 0));
-            assertEquals((short) 4, m.get(1, 1));
-            assertEquals((short) 1, m.get(2, 0));
-            assertEquals((short) 2, m.get(2, 1));
-        }
-
-        @Test
-        public void testFlipVerticallyInPlace() {
-            ShortMatrix matrix = ShortMatrix.wrap(new short[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            matrix.flipVerticallyInPlace();
-            // matrix is now [[7, 8, 9], [4, 5, 6], [1, 2, 3]]
-            assertArrayEquals(new short[] { 7, 8, 9 }, matrix.rowView(0));
-            assertArrayEquals(new short[] { 4, 5, 6 }, matrix.rowView(1));
-            assertArrayEquals(new short[] { 1, 2, 3 }, matrix.rowView(2));
-        }
-
-        @Test
-        public void testFlipVerticallyInPlace_Shape3By2() {
-            ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
-            m.flipVerticallyInPlace();
-            assertEquals(5, m.get(0, 0));
-            assertEquals(6, m.get(0, 1));
-            assertEquals(3, m.get(1, 0));
-            assertEquals(1, m.get(2, 0));
-        }
-
-        @Test
-        public void testFlipVerticallyInPlace_ReversesVertically() {
-            short[][] arr = { { 1, 2 }, { 3, 4 }, { 5, 6 } };
-            ShortMatrix m = new ShortMatrix(arr);
-            m.flipVerticallyInPlace();
-            assertEquals(5, m.get(0, 0));
-            assertEquals(6, m.get(0, 1));
-            assertEquals(1, m.get(2, 0));
-        }
-
-        @Test
-        public void testFlipVerticallyInPlace_OddRowCount() {
-            ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
-            m.flipVerticallyInPlace();
-            assertArrayEquals(new short[] { 5, 6 }, m.rowCopy(0));
-            assertArrayEquals(new short[] { 3, 4 }, m.rowCopy(1));
-            assertArrayEquals(new short[] { 1, 2 }, m.rowCopy(2));
-        }
-
-        @Test
-        public void testFlipVerticallyInPlace_SingleRow() {
-            ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2 } });
-            m.flipVerticallyInPlace();
-            assertEquals(1, m.get(0, 0));
-            assertEquals(2, m.get(0, 1));
-        }
-    }
-
-    @Nested
     class FlipHorizontallyTests {
 
         @Test
@@ -4678,36 +4318,6 @@ class ShortMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testAdd_SquareAdditionChecksEveryCell() {
-            ShortMatrix matrix1 = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
-            ShortMatrix matrix2 = ShortMatrix.wrap(new short[][] { { 5, 6 }, { 7, 8 } });
-            ShortMatrix sum = matrix1.add(matrix2);
-            // Result: [[6, 8], [10, 12]]
-            assertEquals((short) 6, sum.get(0, 0));
-            assertEquals((short) 8, sum.get(0, 1));
-            assertEquals((short) 10, sum.get(1, 0));
-            assertEquals((short) 12, sum.get(1, 1));
-        }
-
-        @Test
-        public void testAdd_DifferentDimensions() {
-            ShortMatrix m1 = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
-            ShortMatrix m2 = ShortMatrix.wrap(new short[][] { { 1, 2, 3 } });
-            assertThrows(IllegalArgumentException.class, () -> m1.add(m2));
-        }
-
-        @Test
-        public void testAdd_Shape2By2_EveryCellSum() {
-            ShortMatrix m1 = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
-            ShortMatrix m2 = ShortMatrix.wrap(new short[][] { { 5, 6 }, { 7, 8 } });
-            ShortMatrix result = m1.add(m2);
-            assertEquals(6, result.get(0, 0));
-            assertEquals(8, result.get(0, 1));
-            assertEquals(10, result.get(1, 0));
-            assertEquals(12, result.get(1, 1));
-        }
-
-        @Test
         public void testAdd_DifferentDimensions_Shape1By2_Validation() {
             ShortMatrix m1 = ShortMatrix.wrap(new short[][] { { 1, 2 } });
             ShortMatrix m2 = ShortMatrix.wrap(new short[][] { { 3, 4 }, { 5, 6 } });
@@ -4785,27 +4395,59 @@ class ShortMatrixTest extends MatrixTestSupport {
     class AddWidenedTests {
 
         @Test
-        public void testExactAndWidenedArithmetic() {
+        public void testAddWidened_PreservesOutOfRangeShortSum() {
             ShortMatrix max = ShortMatrix.wrap(new short[][] { { Short.MAX_VALUE } });
             ShortMatrix one = ShortMatrix.wrap(new short[][] { { 1 } });
             assertEquals(32_768, max.addWidened(one).get(0, 0));
+        }
+    }
+
+    @Nested
+    class AddExactTests {
+
+        @Test
+        public void testAddExact_AcceptsInRangeSumAndRejectsOverflow() {
+            ShortMatrix max = ShortMatrix.wrap(new short[][] { { Short.MAX_VALUE } });
+            ShortMatrix one = ShortMatrix.wrap(new short[][] { { 1 } });
+            assertEquals(ShortMatrix.wrap(new short[][] { { 2 } }), one.addExact(one));
             ArithmeticException addOverflow = assertThrows(ArithmeticException.class, () -> max.addExact(one));
             assertTrue(addOverflow.getMessage().contains("short overflow"));
+        }
 
-            ShortMatrix min = ShortMatrix.wrap(new short[][] { { Short.MIN_VALUE } });
-            assertEquals(-32_769, min.subtractWidened(one).get(0, 0));
-            assertThrows(ArithmeticException.class, () -> min.subtractExact(one));
-            assertEquals(ShortMatrix.wrap(new short[][] { { 2 } }), one.addExact(one));
+        @ParameterizedTest
+        @EnumSource(ParallelMode.class)
+        public void testAddExact_MatchesWidenedResultInEveryParallelMode(final ParallelMode mode) {
+            final Random rnd = new Random(31);
+            final int[][] shapes = { { 1, 1 }, { 3, 700 }, { 700, 3 }, { 64, 64 }, { 257, 129 }, { 0, 5 }, { 5, 0 } };
 
-            ShortMatrix overflowLeft = ShortMatrix.wrap(new short[][] { { 30_000 } });
-            ShortMatrix twice = ShortMatrix.wrap(new short[][] { { 2 } });
-            assertEquals(60_000L, overflowLeft.matrixMultiplyWidened(twice).get(0, 0));
-            assertThrows(ArithmeticException.class, () -> overflowLeft.matrixMultiplyExact(twice));
+            for (final int[] shape : shapes) {
+                // |x| + |y| <= 32000, so no sum overflows.
+                final ShortMatrix left = randomShortMatrix(rnd, shape[0], shape[1], 16_000);
+                final ShortMatrix right = randomShortMatrix(rnd, shape[0], shape[1], 16_000);
+                final IntMatrix sums = left.addWidened(right);
+                final String label = shape[0] + " x " + shape[1] + " under " + mode;
 
-            // The exact short product validates the final mathematical dot product, not a narrowed partial sum.
-            ShortMatrix cancellationLeft = ShortMatrix.wrap(new short[][] { { 30_000, 30_000 } });
-            ShortMatrix cancellationRight = ShortMatrix.wrap(new short[][] { { 2 }, { -1 } });
-            assertEquals((short) 30_000, cancellationLeft.matrixMultiplyExact(cancellationRight).get(0, 0));
+                final ShortMatrix exact = under(mode, () -> left.addExact(right));
+                assertSameCells("addExact " + label, sums, exact);
+                assertEquals(left.add(right), exact, label);
+            }
+
+            assertSame(ShortMatrix.empty(), under(mode, () -> ShortMatrix.empty().addExact(ShortMatrix.empty())), mode.toString());
+        }
+
+        @ParameterizedTest
+        @EnumSource(ParallelMode.class)
+        public void testAddExact_ReportsSingleOverflowInEveryParallelMode(final ParallelMode mode) {
+            final short[][] maxData = new short[300][300];
+            maxData[250][299] = Short.MAX_VALUE;
+            final ShortMatrix max = ShortMatrix.wrap(maxData);
+            final ShortMatrix ones = filledShortMatrix(300, 300, (short) 1);
+
+            final ArithmeticException sum = assertThrows(ArithmeticException.class, () -> under(mode, () -> max.addExact(ones)), mode.toString());
+            assertEquals("short overflow: 32768", sum.getMessage(), mode.toString());
+            // The inputs are untouched.
+            assertEquals(Short.MAX_VALUE, max.get(250, 299), mode.toString());
+            assertEquals((short) 0, max.get(0, 0), mode.toString());
         }
     }
 
@@ -4826,36 +4468,6 @@ class ShortMatrixTest extends MatrixTestSupport {
             // Test different dimensions
             ShortMatrix m3 = ShortMatrix.wrap(new short[][] { { 1, 2, 3 } });
             assertThrows(IllegalArgumentException.class, () -> m1.subtract(m3));
-        }
-
-        @Test
-        public void testSubtract_SquareSubtractionChecksEveryCell() {
-            ShortMatrix matrix1 = ShortMatrix.wrap(new short[][] { { 5, 6 }, { 7, 8 } });
-            ShortMatrix matrix2 = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
-            ShortMatrix diff = matrix1.subtract(matrix2);
-            // Result: [[4, 4], [4, 4]]
-            assertEquals((short) 4, diff.get(0, 0));
-            assertEquals((short) 4, diff.get(0, 1));
-            assertEquals((short) 4, diff.get(1, 0));
-            assertEquals((short) 4, diff.get(1, 1));
-        }
-
-        @Test
-        public void testSubtract_DifferentDimensions() {
-            ShortMatrix m1 = ShortMatrix.wrap(new short[][] { { 5, 6 }, { 7, 8 } });
-            ShortMatrix m2 = ShortMatrix.wrap(new short[][] { { 1, 2, 3 } });
-            assertThrows(IllegalArgumentException.class, () -> m1.subtract(m2));
-        }
-
-        @Test
-        public void testSubtract_Shape2By2_EveryCellDifference() {
-            ShortMatrix m1 = ShortMatrix.wrap(new short[][] { { 5, 6 }, { 7, 8 } });
-            ShortMatrix m2 = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
-            ShortMatrix result = m1.subtract(m2);
-            assertEquals(4, result.get(0, 0));
-            assertEquals(4, result.get(0, 1));
-            assertEquals(4, result.get(1, 0));
-            assertEquals(4, result.get(1, 1));
         }
 
         @Test
@@ -4917,6 +4529,17 @@ class ShortMatrixTest extends MatrixTestSupport {
     }
 
     @Nested
+    class SubtractWidenedTests {
+
+        @Test
+        public void testSubtractWidened_PreservesOutOfRangeShortDifference() {
+            ShortMatrix min = ShortMatrix.wrap(new short[][] { { Short.MIN_VALUE } });
+            ShortMatrix one = ShortMatrix.wrap(new short[][] { { 1 } });
+            assertEquals(-32_769, min.subtractWidened(one).get(0, 0));
+        }
+    }
+
+    @Nested
     class SubtractExactTests {
 
         @Test
@@ -4926,6 +4549,49 @@ class ShortMatrixTest extends MatrixTestSupport {
             assertEquals(ShortMatrix.wrap(new short[][] { { (short) 6, (short) 6, (short) 6 }, { (short) 6, (short) 6, (short) 6 } }),
                     left.subtractExact(right));
             assertEquals(ShortMatrix.wrap(new short[][] { { (short) 7, (short) 8, (short) 9 }, { (short) 10, (short) 11, (short) 12 } }), left);
+        }
+
+        @Test
+        public void testSubtractExact_RejectsUnderflow() {
+            ShortMatrix min = ShortMatrix.wrap(new short[][] { { Short.MIN_VALUE } });
+            ShortMatrix one = ShortMatrix.wrap(new short[][] { { 1 } });
+            assertThrows(ArithmeticException.class, () -> min.subtractExact(one));
+        }
+
+        @ParameterizedTest
+        @EnumSource(ParallelMode.class)
+        public void testSubtractExact_MatchesWidenedResultInEveryParallelMode(final ParallelMode mode) {
+            final Random rnd = new Random(31);
+            final int[][] shapes = { { 1, 1 }, { 3, 700 }, { 700, 3 }, { 64, 64 }, { 257, 129 }, { 0, 5 }, { 5, 0 } };
+
+            for (final int[] shape : shapes) {
+                // |x| + |y| <= 32000, so no difference overflows.
+                final ShortMatrix left = randomShortMatrix(rnd, shape[0], shape[1], 16_000);
+                final ShortMatrix right = randomShortMatrix(rnd, shape[0], shape[1], 16_000);
+                final IntMatrix differences = left.subtractWidened(right);
+                final String label = shape[0] + " x " + shape[1] + " under " + mode;
+
+                final ShortMatrix exact = under(mode, () -> left.subtractExact(right));
+                assertSameCells("subtractExact " + label, differences, exact);
+                assertEquals(left.subtract(right), exact, label);
+            }
+
+            assertSame(ShortMatrix.empty(), under(mode, () -> ShortMatrix.empty().subtractExact(ShortMatrix.empty())), mode.toString());
+        }
+
+        @ParameterizedTest
+        @EnumSource(ParallelMode.class)
+        public void testSubtractExact_ReportsSingleOverflowInEveryParallelMode(final ParallelMode mode) {
+            final short[][] minData = new short[300][300];
+            minData[250][299] = Short.MIN_VALUE;
+            final ShortMatrix min = ShortMatrix.wrap(minData);
+            final ShortMatrix ones = filledShortMatrix(300, 300, (short) 1);
+
+            final ArithmeticException difference = assertThrows(ArithmeticException.class, () -> under(mode, () -> min.subtractExact(ones)), mode.toString());
+            assertEquals("short overflow: -32769", difference.getMessage(), mode.toString());
+            // The inputs are untouched.
+            assertEquals(Short.MIN_VALUE, min.get(250, 299), mode.toString());
+            assertEquals((short) 0, min.get(0, 0), mode.toString());
         }
     }
 
@@ -4946,31 +4612,6 @@ class ShortMatrixTest extends MatrixTestSupport {
             // Test incompatible dimensions
             ShortMatrix m3 = ShortMatrix.wrap(new short[][] { { 1, 2, 3 } });
             assertThrows(IllegalArgumentException.class, () -> m1.matrixMultiply(m3));
-        }
-
-        // Result: [[5, 6], [7, 8]]
-        @Test
-        public void testMatrixMultiply() {
-            ShortMatrix matrix1 = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
-            ShortMatrix matrix2 = ShortMatrix.wrap(new short[][] { { 5, 6 }, { 7, 8 } });
-            ShortMatrix product = matrix1.matrixMultiply(matrix2);
-            // Result: [[19, 22], [43, 50]]
-            assertEquals((short) 19, product.get(0, 0));
-            assertEquals((short) 22, product.get(0, 1));
-            assertEquals((short) 43, product.get(1, 0));
-            assertEquals((short) 50, product.get(1, 1));
-        }
-
-        @Test
-        public void testMatrixMultiply_Shape2By2() {
-            ShortMatrix m1 = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
-            ShortMatrix m2 = ShortMatrix.wrap(new short[][] { { 5, 6 }, { 7, 8 } });
-            ShortMatrix product = m1.matrixMultiply(m2);
-
-            assertEquals(19, product.get(0, 0)); // 1*5 + 2*7
-            assertEquals(22, product.get(0, 1)); // 1*6 + 2*8
-            assertEquals(43, product.get(1, 0)); // 3*5 + 4*7
-            assertEquals(50, product.get(1, 1)); // 3*6 + 4*8
         }
 
         @Test
@@ -5090,13 +4731,6 @@ class ShortMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testMatrixMultiply_IncompatibleShapesThrows() {
-            ShortMatrix a = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
-            ShortMatrix b = ShortMatrix.wrap(new short[][] { { 1, 2, 3 } });
-            assertThrows(IllegalArgumentException.class, () -> a.matrixMultiply(b));
-        }
-
-        @Test
         public void testMatrixMultiply_NegativeShortAccumulationStaysInRange() {
             // Verify that the matrixMultiply result wraps to short range as documented.
             ShortMatrix a = ShortMatrix.wrap(new short[][] { { Short.MAX_VALUE, Short.MAX_VALUE } });
@@ -5118,10 +4752,25 @@ class ShortMatrixTest extends MatrixTestSupport {
             final var right = ShortMatrix.wrap(new short[][] { { (short) 3, (short) 4 } });
             assertThrows(IllegalArgumentException.class, () -> left.matrixMultiplyWidened(right));
         }
+
+        @Test
+        public void testMatrixMultiplyWidened_PreservesOutOfRangeShortProduct() {
+            ShortMatrix overflowLeft = ShortMatrix.wrap(new short[][] { { 30_000 } });
+            ShortMatrix twice = ShortMatrix.wrap(new short[][] { { 2 } });
+            assertEquals(60_000L, overflowLeft.matrixMultiplyWidened(twice).get(0, 0));
+        }
     }
 
     @Nested
     class MatrixMultiplyExactTests {
+
+        private static final int[] VECTOR_ROWS = { 1, 2, 15, 16, 17, 100 };
+        private static final int[] VECTOR_INNER = { 255, 256, 257, 2048, 2049, 9000 };
+
+        /** The final sum of a row; the first and last rows reach the ends of the {@code short} range. */
+        private int vectorTarget(final int row, final int rows) {
+            return row == 0 ? Short.MIN_VALUE : row == rows - 1 ? Short.MAX_VALUE : row * 300 - 15000;
+        }
 
         @Test
         public void testExactShortMultiplicationChecksCompleteDotsAndResetsItsScratchRow() {
@@ -5165,6 +4814,293 @@ class ShortMatrixTest extends MatrixTestSupport {
             assertEquals(Integer.MAX_VALUE, noRows.columnCount());
             assertThrows(IllegalArgumentException.class, () -> ShortMatrix.empty().matrixMultiplyExact(null));
             assertThrows(IllegalArgumentException.class, () -> new ShortMatrix(new short[2][1]).matrixMultiplyExact(new ShortMatrix(new short[2][3])));
+        }
+
+        @Test
+        public void testMatrixMultiplyExact_RejectsOverflowAndAllowsCancellingPartialSum() {
+            ShortMatrix overflowLeft = ShortMatrix.wrap(new short[][] { { 30_000 } });
+            ShortMatrix twice = ShortMatrix.wrap(new short[][] { { 2 } });
+            assertThrows(ArithmeticException.class, () -> overflowLeft.matrixMultiplyExact(twice));
+
+            // The exact short product validates the final mathematical dot product, not a narrowed partial sum.
+            ShortMatrix cancellationLeft = ShortMatrix.wrap(new short[][] { { 30_000, 30_000 } });
+            ShortMatrix cancellationRight = ShortMatrix.wrap(new short[][] { { 2 }, { -1 } });
+            assertEquals((short) 30_000, cancellationLeft.matrixMultiplyExact(cancellationRight).get(0, 0));
+        }
+
+        @ParameterizedTest
+        @EnumSource(ParallelMode.class)
+        public void testMatrixMultiplyExact_MatchesWidenedProductInEveryParallelMode(final ParallelMode mode) {
+            final Random rnd = new Random(310);
+            // Wide single rows split into column bands and several scratch chunks; inner dimension 1; many narrow rows;
+            // and a few small products that AUTO runs sequentially or on a single worker.
+            final int[][] shapes = { { 1, 1, 1 }, { 1, 7, 40_000 }, { 3, 1, 5_000 }, { 70, 3, 9 }, { 300, 2, 1 }, { 40, 50, 60 }, { 2, 1, 1 } };
+
+            for (final int[] shape : shapes) {
+                // |sum| <= 2 * 2 * 50 = 200, so every product fits in a short.
+                final ShortMatrix left = randomShortMatrix(rnd, shape[0], shape[1], 2);
+                final ShortMatrix right = randomShortMatrix(rnd, shape[1], shape[2], 2);
+                final LongMatrix expected = left.matrixMultiplyWidened(right);
+                final String label = shape[0] + " x " + shape[1] + " x " + shape[2] + " under " + mode;
+
+                final ShortMatrix actual = under(mode, () -> left.matrixMultiplyExact(right));
+                assertSameCells(label, expected, actual);
+                assertEquals(left.matrixMultiply(right), actual, label);
+            }
+        }
+
+        @ParameterizedTest
+        @EnumSource(ParallelMode.class)
+        public void testMatrixMultiplyExact_AcceptsCancellingPartialSumsAcrossBandsInEveryParallelMode(final ParallelMode mode) {
+            // Every cell is 30000 * 2 + 30000 * (-1) = 30000: its partial sum 60000 does not fit in a short, but the finished
+            // dot product does. The row is wide enough to be split into bands and scratch chunks.
+            final int columns = 40_000;
+            final ShortMatrix left = ShortMatrix.wrap(new short[][] { { 30_000, 30_000 }, { 30_000, 30_000 } });
+            final short[][] rightData = new short[2][columns];
+            Arrays.fill(rightData[0], (short) 2);
+            Arrays.fill(rightData[1], (short) -1);
+            final ShortMatrix right = ShortMatrix.wrap(rightData);
+            final short[] expectedRow = new short[columns];
+            Arrays.fill(expectedRow, (short) 30_000);
+
+            final ShortMatrix product = under(mode, () -> left.matrixMultiplyExact(right));
+            assertEquals(2, product.rowCount(), mode.toString());
+            assertTrue(Arrays.equals(expectedRow, product.rowView(0)), mode.toString());
+            assertTrue(Arrays.equals(expectedRow, product.rowView(1)), mode.toString());
+        }
+
+        @ParameterizedTest
+        @EnumSource(ParallelMode.class)
+        public void testMatrixMultiplyExact_ReportsSingleOverflowInEveryParallelMode(final ParallelMode mode) {
+            // Only the last column of every row overflows (30000 + 30000), in the last band and chunk of the row.
+            final int columns = 40_000;
+            final short[][] rightData = new short[2][columns];
+            rightData[0][columns - 1] = 30_000;
+            rightData[1][columns - 1] = 30_000;
+            final ShortMatrix left = filledShortMatrix(4, 2, (short) 1);
+            final ShortMatrix right = ShortMatrix.wrap(rightData);
+            final ShortMatrix outerLeft = ShortMatrix.wrap(new short[][] { { 1 }, { 30_000 } });
+            final ShortMatrix outerRight = ShortMatrix.wrap(new short[][] { { 1, 2 } });
+
+            final ArithmeticException wide = assertThrows(ArithmeticException.class, () -> under(mode, () -> left.matrixMultiplyExact(right)), mode.toString());
+            assertEquals("short overflow: 60000", wide.getMessage(), mode.toString());
+            // Inner dimension 1: only 30000 * 2 overflows.
+            final ArithmeticException outer = assertThrows(ArithmeticException.class, () -> under(mode, () -> outerLeft.matrixMultiplyExact(outerRight)),
+                    mode.toString());
+            assertEquals("short overflow: 60000", outer.getMessage(), mode.toString());
+        }
+
+        @Test
+        public void testMatrixMultiplyExact_ParallelOverflowAllocatesOnlyWorkerScratch() {
+            // Every cell is 30_000 * 2 + 30_000 * 2 = 120_000, so no chunk fits and no result row may be allocated. The
+            // result would take 128 MB, whatever the processor count, while the workers' scratch stays within
+            // MATRIX_MULTIPLY_EXACT_SCRATCH_BYTES unless there are so many workers that their 1,024-column chunks (at most 28
+            // bytes a column) take more.
+            final int rows = 64;
+            final int columns = 1 << 20;
+            final long budget = Math.max(Matrices.MATRIX_MULTIPLY_EXACT_SCRATCH_BYTES, Runtime.getRuntime().availableProcessors() * 1024L * 28) + (1 << 20);
+            Assumptions.assumeTrue((long) rows * columns * 2 >= 4 * budget, "too many processors for the result to dwarf the scratch");
+            final ShortMatrix left = filledShortMatrix(rows, 2, (short) 30_000);
+            final ShortMatrix right = filledShortMatrix(2, columns, (short) 2);
+
+            // Warm up so that class loading and compilation are not counted.
+            assertThrows(ArithmeticException.class, () -> under(ParallelMode.FORCE_ON, () -> left.matrixMultiplyExact(right)));
+
+            final ArithmeticException[] thrown = new ArithmeticException[1];
+            final long[] allocated = allocatedBy(
+                    () -> thrown[0] = assertThrows(ArithmeticException.class, () -> under(ParallelMode.FORCE_ON, () -> left.matrixMultiplyExact(right))));
+
+            assertEquals("short overflow: 120000", thrown[0].getMessage());
+
+            if (allocated != null) {
+                assertTrue(allocated[0] < budget, "allocated " + allocated[0] + " bytes; at most " + budget + " expected");
+
+                // The sequential path stays within the budget too, so check that the workers ran: they make the scratch, and
+                // the calling thread makes none (the parallel streams this library uses run tasks on their own threads).
+                if (parallelWorkersAvailable()) {
+                    assertTrue(allocated[1] >= 1024L * Long.BYTES, "the workers allocated " + allocated[1] + " bytes; their scratch expected");
+                }
+            }
+        }
+
+        @Test
+        public void testMatrixMultiplyExact_SequentialWideRowKeepsSumsToOneChunk() {
+            // A row of long sums as wide as the result took 8 bytes a column, so [[1, 1]] by a 2 x 4000000 matrix allocated
+            // 32 MB of sums beside its 8 MB result row (and ran out of a 48 MB heap); the sums are now one chunk of
+            // MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH longs. The first and last cells are in different chunks, and the last one's
+            // partial sum, 2 * 30_000, leaves the short range before it cancels.
+            final int columns = 4_000_000;
+            final short[][] rightData = new short[2][columns];
+            rightData[0][0] = 2;
+            rightData[1][0] = 3;
+            rightData[0][columns - 1] = (short) 30_000;
+            rightData[1][columns - 1] = (short) -30_000;
+            final ShortMatrix left = ShortMatrix.wrap(new short[][] { { 2, 2 } });
+            final ShortMatrix right = ShortMatrix.wrap(rightData);
+            final long budget = (long) columns * 2 + Matrices.MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH * 8L + (1 << 20);
+
+            // Warm up so that class loading and compilation are not counted.
+            under(ParallelMode.FORCE_OFF, () -> left.matrixMultiplyExact(right));
+
+            final ShortMatrix[] product = new ShortMatrix[1];
+            final long[] allocated = allocatedBy(() -> product[0] = under(ParallelMode.FORCE_OFF, () -> left.matrixMultiplyExact(right)));
+
+            assertEquals(1, product[0].rowCount());
+            assertEquals(columns, product[0].columnCount());
+            assertEquals((short) 10, product[0].get(0, 0));
+            assertEquals((short) 0, product[0].get(0, columns / 2));
+            assertEquals((short) 0, product[0].get(0, columns - 1));
+
+            if (allocated != null) {
+                assertTrue(allocated[0] < budget, "allocated " + allocated[0] + " bytes; at most " + budget + " expected");
+            }
+        }
+
+        @ParameterizedTest
+        @EnumSource(ParallelMode.class)
+        public void testMatrixMultiplyExact_WideRowsMatchWidenedAndReportOverflowInLastChunk(final ParallelMode mode) {
+            // Wider than MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH, so the sequential product goes a chunk at a time too.
+            final int columns = 3 * Matrices.MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH + 5;
+            final ShortMatrix left = filledShortMatrix(3, 2, (short) 2);
+            final short[][] rightData = new short[2][columns];
+            final Random rnd = new Random(3_100);
+
+            for (int j = 0; j < columns; j++) {
+                rightData[0][j] = (short) (rnd.nextInt(41) - 20);
+                rightData[1][j] = (short) (rnd.nextInt(41) - 20);
+            }
+
+            // The last cell's partial sum, 2 * 30_000, leaves the short range and its dot product does not.
+            rightData[0][columns - 1] = (short) 30_000;
+            rightData[1][columns - 1] = (short) -27_233;
+            final ShortMatrix right = ShortMatrix.wrap(rightData);
+            final LongMatrix expected = left.matrixMultiplyWidened(right);
+
+            assertSameCells("wide rows under " + mode, expected, under(mode, () -> left.matrixMultiplyExact(right)));
+
+            // Only the last cell of every row overflows (2 * 30_000 + 2 * 30_000), in the last chunk.
+            final short[][] overflowData = { new short[columns], new short[columns] };
+            overflowData[0][columns - 1] = (short) 30_000;
+            overflowData[1][columns - 1] = (short) 30_000;
+            final ShortMatrix overflowRight = ShortMatrix.wrap(overflowData);
+
+            final ArithmeticException e = assertThrows(ArithmeticException.class, () -> under(mode, () -> left.matrixMultiplyExact(overflowRight)),
+                    mode.toString());
+            assertEquals("short overflow: 120000", e.getMessage(), mode.toString());
+        }
+
+        @Test
+        public void testMatrixMultiplyExact_VectorProductsMatchTargetsAroundPackingThresholds() {
+            final Random rnd = new Random(32);
+
+            for (final int rows : VECTOR_ROWS) {
+                for (final int inner : VECTOR_INNER) {
+                    // Equal pairs of right-hand cells let each left row cancel its own large products.
+                    final short[][] right = new short[inner][1];
+
+                    for (int k = 0; k < inner; k++) {
+                        right[k][0] = (k & 1) == 0 ? (short) rnd.nextInt(1 << 16) : right[k - 1][0];
+                    }
+
+                    right[inner - 1][0] = 1;
+
+                    final short[][] left = new short[rows][inner];
+
+                    for (int i = 0; i < rows; i++) {
+                        for (int k = 0; k + 1 < inner - 1; k += 2) {
+                            left[i][k] = (short) (rnd.nextInt((1 << 16) - 1) - Short.MAX_VALUE);
+                            left[i][k + 1] = (short) -left[i][k];
+                        }
+
+                        left[i][inner - 1] = (short) vectorTarget(i, rows);
+                    }
+
+                    for (final ParallelMode mode : ParallelMode.values()) {
+                        final ShortMatrix product = under(mode, () -> ShortMatrix.wrap(left).matrixMultiplyExact(ShortMatrix.wrap(right)));
+                        final String label = mode + " " + rows + " x " + inner;
+
+                        assertEquals(rows, product.rowCount(), label);
+                        assertEquals(1, product.columnCount(), label);
+
+                        for (int i = 0; i < rows; i++) {
+                            assertEquals(vectorTarget(i, rows), product.get(i, 0), label + " row " + i);
+                        }
+
+                        if (rows > 1) {
+                            assertNotSame(product.rowView(0), product.rowView(1), label);
+                        }
+                    }
+                }
+            }
+        }
+
+        @Test
+        public void testMatrixMultiplyExact_VectorProductsReportOverflowInAnyRow() {
+            for (final int rows : VECTOR_ROWS) {
+                for (final int inner : VECTOR_INNER) {
+                    final short[][] right = new short[inner][1];
+                    right[inner - 1][0] = 2;
+
+                    for (final int badRow : new int[] { 0, rows / 2, rows - 1 }) {
+                        final short[][] left = new short[rows][inner];
+                        left[badRow][inner - 1] = 1 << 14;
+
+                        for (final ParallelMode mode : ParallelMode.values()) {
+                            final String label = mode + " " + rows + " x " + inner + " bad row " + badRow;
+                            final ArithmeticException e = assertThrows(ArithmeticException.class,
+                                    () -> under(mode, () -> ShortMatrix.wrap(left).matrixMultiplyExact(ShortMatrix.wrap(right))), label);
+
+                            // A parallel stream may rethrow a copy that carries the original as its cause.
+                            final Throwable original = e.getCause() instanceof ArithmeticException ? e.getCause() : e;
+                            assertEquals("short overflow: 32768", original.getMessage(), label);
+                        }
+                    }
+                }
+            }
+        }
+
+        /** A sum of 2^32 is zero in an {@code int}, so only a {@code long} sum reveals the overflow. */
+        @ParameterizedTest
+        @EnumSource(ParallelMode.class)
+        public void testMatrixMultiplyExact_VectorProductsReportSumThatIsZeroAsInt(final ParallelMode mode) {
+            final short[][] left = new short[16][2049];
+            final short[][] right = new short[2049][1];
+
+            for (int k = 0; k < 4; k++) {
+                left[15][k] = Short.MIN_VALUE;
+                right[k][0] = Short.MIN_VALUE;
+            }
+
+            final ArithmeticException e = assertThrows(ArithmeticException.class,
+                    () -> under(mode, () -> ShortMatrix.wrap(left).matrixMultiplyExact(ShortMatrix.wrap(right))), mode.toString());
+
+            // A parallel stream may rethrow a copy that carries the original as its cause.
+            final Throwable original = e.getCause() instanceof ArithmeticException ? e.getCause() : e;
+            assertEquals("short overflow: 4294967296", original.getMessage(), mode.toString());
+        }
+
+        @Test
+        public void testMatrixMultiplyExact_OneByOneAndMatrixVectorPastChunkBoundary() {
+            assertEquals(ShortMatrix.wrap(new short[][] { { 30_000 } }),
+                    ShortMatrix.wrap(new short[][] { { 150 } }).matrixMultiplyExact(ShortMatrix.wrap(new short[][] { { 200 } })));
+            assertThrows(ArithmeticException.class,
+                    () -> ShortMatrix.wrap(new short[][] { { 200 } }).matrixMultiplyExact(ShortMatrix.wrap(new short[][] { { 200 } })));
+
+            final short[][] sLeft = new short[4][2500];
+            final short[][] sVec = new short[2500][1];
+            for (int k = 0; k < 2500; k++) {
+                sLeft[0][k] = 1;
+                sLeft[1][k] = 0;
+                sLeft[2][k] = (short) ((k % 3) - 1);
+                sLeft[3][k] = (short) (k % 2);
+                sVec[k][0] = 2;
+            }
+            final ShortMatrix smLeft = ShortMatrix.wrap(sLeft);
+            final ShortMatrix smVec = ShortMatrix.wrap(sVec);
+            final ShortMatrix smExact = smLeft.matrixMultiplyExact(smVec);
+            assertEquals(smExact, smLeft.matrixMultiply(smVec));
+            assertEquals(smExact, under(ParallelMode.FORCE_ON, () -> smLeft.matrixMultiplyExact(smVec)));
+            assertEquals(5000L, smLeft.matrixMultiplyWidened(smVec).get(0, 0));
         }
     }
 
@@ -6693,30 +6629,6 @@ class ShortMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testForEach_Shape2By2() {
-            ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
-            List<Short> values = new ArrayList<>();
-            m.forEach((short v) -> values.add(v));
-            assertEquals(4, values.size());
-            assertEquals(Short.valueOf((short) 1), values.get(0));
-            assertEquals(Short.valueOf((short) 2), values.get(1));
-            assertEquals(Short.valueOf((short) 3), values.get(2));
-            assertEquals(Short.valueOf((short) 4), values.get(3));
-        }
-
-        @Test
-        public void testForEach_WithRange() {
-            ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            List<Short> values = new ArrayList<>();
-            m.forEach(1, 3, 1, 3, (short v) -> values.add(v));
-            assertEquals(4, values.size());
-            assertEquals(Short.valueOf((short) 5), values.get(0));
-            assertEquals(Short.valueOf((short) 6), values.get(1));
-            assertEquals(Short.valueOf((short) 8), values.get(2));
-            assertEquals(Short.valueOf((short) 9), values.get(3));
-        }
-
-        @Test
         public void testForEach_IteratesAllElements() {
             short[][] arr = { { 1, 2 }, { 3, 4 } };
             ShortMatrix m = new ShortMatrix(arr);
@@ -6744,7 +6656,6 @@ class ShortMatrixTest extends MatrixTestSupport {
             }
         }
 
-        // Test various operations on empty matrix
         @Test
         public void testForEachNullAction() {
             assertThrows(IllegalArgumentException.class, () -> matrix.forEach((Throwables.ShortConsumer<RuntimeException>) null));
@@ -6824,14 +6735,6 @@ class ShortMatrixTest extends MatrixTestSupport {
 
             assertEquals(m1.hashCode(), m2.hashCode());
             assertNotEquals(m1.hashCode(), m3.hashCode()); // Usually different
-        }
-
-        @Test
-        public void testHashCode_Equal() {
-            ShortMatrix m1 = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
-            ShortMatrix m2 = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
-
-            assertEquals(m1.hashCode(), m2.hashCode());
         }
 
         @Test
@@ -6923,18 +6826,6 @@ class ShortMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testEquals_Shape2By2_NullInput() {
-            ShortMatrix m1 = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
-            ShortMatrix m2 = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
-            ShortMatrix m3 = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 5 } });
-
-            assertEquals(m1, m2);
-            assertNotEquals(m1, m3);
-            assertNotEquals(m1, null);
-            assertNotEquals(m1, "not a matrix");
-        }
-
-        @Test
         public void testEquals_EmptyMatrices() {
             ShortMatrix empty1 = ShortMatrix.empty();
             ShortMatrix empty2 = ShortMatrix.wrap(new short[0][0]);
@@ -6967,14 +6858,6 @@ class ShortMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testToString_Shape2By2_NonemptyRendering() {
-            ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
-            String str = m.toString();
-            assertNotNull(str);
-            assertTrue(str.length() > 0);
-        }
-
-        @Test
         public void testToString_Empty() {
             ShortMatrix empty = ShortMatrix.empty();
             String str = empty.toString();
@@ -6993,16 +6876,9 @@ class ShortMatrixTest extends MatrixTestSupport {
     @Nested
     class ElementTypeTests {
 
-        // Test bounds
         @Test
         public void testElementType() {
             assertEquals(short.class, matrix.elementType());
-        }
-
-        @Test
-        public void testElementType_ReturnsShortClass() {
-            ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1 } });
-            assertEquals(short.class, m.elementType());
         }
     }
 
@@ -7038,12 +6914,6 @@ class ShortMatrixTest extends MatrixTestSupport {
 
     @Nested
     class IsEmptyTests {
-
-        @Test
-        public void testIsEmpty_False() {
-            ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1 } });
-            assertFalse(m.isEmpty());
-        }
 
         @Test
         public void testIsEmpty() {
@@ -7096,25 +6966,6 @@ class ShortMatrixTest extends MatrixTestSupport {
             // Test reshape with too-small dimensions throws exception
             assertThrows(IllegalArgumentException.class, () -> matrix.reshape(1, 4));
             assertThrows(IllegalArgumentException.class, () -> matrix.reshape(2, 2));
-        }
-
-        @Test
-        public void testReshape_Shape3By3() {
-            ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            ShortMatrix reshaped = m.reshape(1, 9);
-            assertEquals(1, reshaped.rowCount());
-            assertEquals(9, reshaped.columnCount());
-            for (int i = 0; i < 9; i++) {
-                assertEquals(i + 1, reshaped.get(0, i));
-            }
-        }
-
-        @Test
-        public void testReshape_Back() {
-            ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            ShortMatrix reshaped = m.reshape(1, 9);
-            ShortMatrix reshapedBack = reshaped.reshape(3, 3);
-            assertEquals(m, reshapedBack);
         }
 
         @Test
@@ -7183,6 +7034,50 @@ class ShortMatrixTest extends MatrixTestSupport {
         @ValueSource(ints = { 0, -1 })
         public void testReshapeAndPadToColumnCount_InvalidColumnCount(final int columns) {
             assertThrows(IllegalArgumentException.class, () -> ShortMatrix.wrap(new short[] { 1 }).reshapeAndPadToColumnCount(columns));
+        }
+    }
+
+    @Nested
+    class FlipVerticallyInPlaceTests {
+
+        @Test
+        public void testReverseV() {
+            ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
+            m.flipVerticallyInPlace();
+            assertEquals((short) 5, m.get(0, 0));
+            assertEquals((short) 6, m.get(0, 1));
+            assertEquals((short) 3, m.get(1, 0));
+            assertEquals((short) 4, m.get(1, 1));
+            assertEquals((short) 1, m.get(2, 0));
+            assertEquals((short) 2, m.get(2, 1));
+        }
+
+        @Test
+        public void testFlipVerticallyInPlace() {
+            ShortMatrix matrix = ShortMatrix.wrap(new short[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
+            matrix.flipVerticallyInPlace();
+            // matrix is now [[7, 8, 9], [4, 5, 6], [1, 2, 3]]
+            assertArrayEquals(new short[] { 7, 8, 9 }, matrix.rowView(0));
+            assertArrayEquals(new short[] { 4, 5, 6 }, matrix.rowView(1));
+            assertArrayEquals(new short[] { 1, 2, 3 }, matrix.rowView(2));
+        }
+
+        @Test
+        public void testFlipVerticallyInPlace_ReversesVertically() {
+            short[][] arr = { { 1, 2 }, { 3, 4 }, { 5, 6 } };
+            ShortMatrix m = new ShortMatrix(arr);
+            m.flipVerticallyInPlace();
+            assertEquals(5, m.get(0, 0));
+            assertEquals(6, m.get(0, 1));
+            assertEquals(1, m.get(2, 0));
+        }
+
+        @Test
+        public void testFlipVerticallyInPlace_SingleRow() {
+            ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2 } });
+            m.flipVerticallyInPlace();
+            assertEquals(1, m.get(0, 0));
+            assertEquals(2, m.get(0, 1));
         }
     }
 
@@ -7283,14 +7178,7 @@ class ShortMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRowMajorPointsorizontal() {
-            ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
-            List<Sheet.Point> points = m.rowMajorPoints().toList();
-            assertEquals(4, points.size());
-        }
-
-        @Test
-        public void testRowMajorPointsorizontal_SingleRow() {
+        public void testRowMajorPoints_SingleRow() {
             ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
             List<Sheet.Point> points = m.rowMajorPoints(0, 0 + 1).toList();
             assertEquals(2, points.size());
@@ -7312,14 +7200,7 @@ class ShortMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testColumnMajorPointsertical() {
-            ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
-            List<Sheet.Point> points = m.columnMajorPoints().toList();
-            assertEquals(4, points.size());
-        }
-
-        @Test
-        public void testColumnMajorPointsertical_SingleColumn() {
+        public void testColumnMajorPoints_SingleColumn() {
             ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
             List<Sheet.Point> points = m.columnMajorPoints(1, 1 + 1).toList();
             assertEquals(2, points.size());
@@ -7329,9 +7210,8 @@ class ShortMatrixTest extends MatrixTestSupport {
     @Nested
     class RowPointsTests {
 
-        // Verify that short -> int widening uses sign extension when converting to IntMatrix.
         @Test
-        public void testRowPointsows() {
+        public void testRowPoints() {
             ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
             List<List<Sheet.Point>> rows = m.rowPoints().map(s -> s.toList()).toList();
             assertEquals(3, rows.size());
@@ -7343,7 +7223,7 @@ class ShortMatrixTest extends MatrixTestSupport {
     class ColumnPointsTests {
 
         @Test
-        public void testColumnPointsolumns() {
+        public void testColumnPoints() {
             ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2, 3 }, { 4, 5, 6 } });
             List<List<Sheet.Point>> cols = m.columnPoints().map(s -> s.toList()).toList();
             assertEquals(3, cols.size());
@@ -7377,7 +7257,6 @@ class ShortMatrixTest extends MatrixTestSupport {
     @Nested
     class ApplyTests {
 
-        // Last cell of source goes into row 2; the extra cells should be zero-padded.
         @Test
         public void testApply() {
             ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1, 2 }, { 3, 4 } });
@@ -7385,7 +7264,6 @@ class ShortMatrixTest extends MatrixTestSupport {
             assertEquals(4, count);
         }
 
-        // Reshape exercises the cnt-based branch (a.length > 1).
         @Test
         public void testApply_NullThrows() {
             ShortMatrix m = ShortMatrix.wrap(new short[][] { { 1 } });

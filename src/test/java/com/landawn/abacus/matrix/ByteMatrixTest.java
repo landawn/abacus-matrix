@@ -10,14 +10,20 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Random;
+import java.util.SplittableRandom;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
+import java.util.random.RandomGenerator;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Nested;
@@ -30,11 +36,11 @@ import org.junit.jupiter.params.provider.ValueSource;
 import com.landawn.abacus.util.ByteList;
 import com.landawn.abacus.util.Sheet.Point;
 import com.landawn.abacus.util.Throwables;
-import com.landawn.abacus.util.u.OptionalByte;
 import com.landawn.abacus.util.stream.ByteIteratorEx;
 import com.landawn.abacus.util.stream.ByteStream;
 import com.landawn.abacus.util.stream.ObjIteratorEx;
 import com.landawn.abacus.util.stream.Stream;
+import com.landawn.abacus.util.u.OptionalByte;
 
 class ByteMatrixTest extends MatrixTestSupport {
 
@@ -43,18 +49,56 @@ class ByteMatrixTest extends MatrixTestSupport {
         assertEquals(expectedColumns, matrix.columnCount());
     }
 
+    private static <T> T under(final ParallelMode mode, final Supplier<T> supplier) {
+        return Matrices.callWithParallelMode(mode, supplier::get);
+    }
+
+    private static ByteMatrix randomMatrix(final Random rnd, final int rows, final int columns, final int bound) {
+        final byte[][] data = new byte[rows][columns];
+
+        for (final byte[] row : data) {
+            for (int j = 0; j < columns; j++) {
+                row[j] = (byte) (rnd.nextInt(2 * bound + 1) - bound);
+            }
+        }
+
+        return rows == 0 ? new ByteMatrix(data, columns) : ByteMatrix.wrap(data);
+    }
+
+    private static ByteMatrix filled(final int rows, final int columns, final byte value) {
+        final byte[][] data = new byte[rows][columns];
+
+        for (final byte[] row : data) {
+            Arrays.fill(row, value);
+        }
+
+        return ByteMatrix.wrap(data);
+    }
+
+    private static void assertSameCells(final String label, final IntMatrix expected, final ByteMatrix actual) {
+        assertEquals(expected.rowCount(), actual.rowCount(), label);
+        assertEquals(expected.columnCount(), actual.columnCount(), label);
+
+        for (int i = 0; i < expected.rowCount(); i++) {
+            for (int j = 0; j < expected.columnCount(); j++) {
+                assertEquals(expected.get(i, j), actual.get(i, j), label + " at (" + i + ", " + j + ")");
+            }
+        }
+    }
+
+    private static void assertSameCells(final String label, final LongMatrix expected, final ByteMatrix actual) {
+        assertEquals(expected.rowCount(), actual.rowCount(), label);
+        assertEquals(expected.columnCount(), actual.columnCount(), label);
+
+        for (int i = 0; i < expected.rowCount(); i++) {
+            for (int j = 0; j < expected.columnCount(); j++) {
+                assertEquals(expected.get(i, j), actual.get(i, j), label + " at (" + i + ", " + j + ")");
+            }
+        }
+    }
+
     @Nested
     class ConstructorTests {
-
-        @Test
-        public void testConstructor() {
-            byte[][] a = { { 1, 2 }, { 3, 4 } };
-            ByteMatrix matrix = new ByteMatrix(a);
-            Assertions.assertEquals(2, matrix.rowCount());
-            Assertions.assertEquals(2, matrix.columnCount());
-
-            assertThrows(IllegalArgumentException.class, () -> new ByteMatrix(null));
-        }
 
         @Test
         public void testConstructor_WithValidArray_Values() {
@@ -104,21 +148,12 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertTrue(m.isEmpty());
         }
 
-        // Just verify elements exist (values are random)
         @Test
         public void testConstructor_WithSingleElement() {
             ByteMatrix m = new ByteMatrix(new byte[][] { { 42 } });
             assertEquals(1, m.rowCount());
             assertEquals(1, m.columnCount());
             assertEquals(42, m.get(0, 0));
-        }
-
-        @Test
-        public void testConstructor_SingleElement() {
-            ByteMatrix m = new ByteMatrix(new byte[][] { { 5 } });
-            assertEquals(1, m.rowCount());
-            assertEquals(1, m.columnCount());
-            assertEquals(5, m.get(0, 0));
         }
 
         @Test
@@ -132,14 +167,6 @@ class ByteMatrixTest extends MatrixTestSupport {
 
     @Nested
     class EmptyTests {
-
-        @Test
-        public void testEmpty() {
-            ByteMatrix empty = ByteMatrix.empty();
-            Assertions.assertEquals(0, empty.rowCount());
-            Assertions.assertEquals(0, empty.columnCount());
-            Assertions.assertTrue(empty.isEmpty());
-        }
 
         @Test
         public void testEmpty_EmptyMatrix_Identity() {
@@ -184,6 +211,7 @@ class ByteMatrixTest extends MatrixTestSupport {
             ByteMatrix matrix = ByteMatrix.wrap(a);
             Assertions.assertEquals(2, matrix.rowCount());
             Assertions.assertEquals(2, matrix.columnCount());
+            assertEquals(1, matrix.get(0, 0));
 
             ByteMatrix emptyMatrix = ByteMatrix.wrap();
             Assertions.assertTrue(emptyMatrix.isEmpty());
@@ -192,25 +220,11 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testWrap_WithValidArray() {
-            byte[][] arr = { { 1, 2 }, { 3, 4 } };
-            ByteMatrix m = ByteMatrix.wrap(arr);
-            assertEquals(2, m.rowCount());
-            assertEquals(2, m.columnCount());
-            assertEquals(1, m.get(0, 0));
-        }
-
-        @Test
         public void testByteMatrixWrapGet() {
             // ByteMatrix.java: ByteMatrix matrix = ByteMatrix.wrap(new byte[][] {{1, 2, 3}, {4, 5, 6}});
             // matrix.get(1, 2) returns 6
             ByteMatrix matrix = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 } });
             assertEquals((byte) 6, matrix.get(1, 2));
-        }
-
-        @Test
-        public void testWrap_WithNullArray() {
-            assertThrows(IllegalArgumentException.class, () -> ByteMatrix.wrap((byte[][]) null));
         }
 
         @Test
@@ -234,6 +248,17 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertEquals(1, m.get(0, 0));
             assertEquals(2, m.get(0, 1));
             assertEquals(3, m.get(0, 2));
+        }
+
+        @Test
+        public void testWrap_AliasedRowsAreRejectedAndOuterArrayIsSnapshotted() {
+            byte[] sharedRow = { 1, 2 };
+            assertThrows(IllegalArgumentException.class, () -> ByteMatrix.wrap(new byte[][] { sharedRow, sharedRow }));
+
+            byte[][] outer = { { 1, 2 }, { 3, 4 } };
+            ByteMatrix matrix = ByteMatrix.wrap(outer);
+            outer[0] = new byte[] { 9, 9 };
+            assertArrayEquals(new byte[] { 1, 2 }, matrix.rowCopy(0));
         }
     }
 
@@ -264,17 +289,18 @@ class ByteMatrixTest extends MatrixTestSupport {
             // non-rectangular -> IllegalArgumentException
             assertThrows(IllegalArgumentException.class, () -> ByteMatrix.copyOf(new byte[][] { { 1, 2 }, { 3 } }));
         }
+
+        @Test
+        public void testCopyOf_JavadocExampleReturnsOriginalByte() {
+            final byte[][] data = { { 1, 2 }, { 3, 4 } };
+            final ByteMatrix matrix = ByteMatrix.copyOf(data);
+            data[0][0] = 10;
+            assertEquals((byte) 1, matrix.get(0, 0));
+        }
     }
 
     @Nested
     class RandomRowTests {
-
-        @Test
-        public void testRandom() {
-            ByteMatrix matrix = ByteMatrix.randomRow(5);
-            Assertions.assertEquals(1, matrix.rowCount());
-            Assertions.assertEquals(5, matrix.columnCount());
-        }
 
         @Test
         public void testRandom_Values() {
@@ -295,13 +321,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRandomRow_Values_SingleRowDimensions() {
-            ByteMatrix m = ByteMatrix.randomRow(5);
-            assertEquals(1, m.rowCount());
-            assertEquals(5, m.columnCount());
-        }
-
-        @Test
         public void testRandom_WithZeroLength() {
             ByteMatrix m = ByteMatrix.randomRow(0);
             assertEquals(1, m.rowCount());
@@ -319,11 +338,42 @@ class ByteMatrixTest extends MatrixTestSupport {
     @Nested
     class RandomTests {
 
+        /** Bounds that a uniform byte count stays inside with overwhelming probability (about 10 standard deviations). */
+        private static void assertRoughlyUniform(final long[] counts, final long total, final String label) {
+            final double expected = (double) total / counts.length;
+            final double tolerance = 10 * Math.sqrt(expected);
+
+            for (int v = 0; v < counts.length; v++) {
+                assertTrue(Math.abs(counts[v] - expected) <= tolerance,
+                        label + ": value " + (v - 128) + " drawn " + counts[v] + " times, expected ~" + expected);
+            }
+        }
+
+        /**
+         * Returns, from its {@code n}-th {@code nextLong()} (counting from 0), the bytes {@code 8n} to {@code 8n + 7} (mod 256),
+         * lowest byte first, so that bytes used in draw order read 0, 1, 2, ...
+         */
+        private static final class SequentialBytes implements RandomGenerator {
+            private int calls;
+
+            @Override
+            public long nextLong() {
+                long bits = 0;
+
+                for (int b = 7; b >= 0; b--) {
+                    bits = bits << 8 | ((8L * calls + b) & 0xFF);
+                }
+
+                calls++;
+                return bits;
+            }
+        }
+
         @Test
         public void testRandomGeneratorOverloadsAreReproducibleAndPreserveZeroRowShape() {
-            assertEquals(ByteMatrix.random(4, 5, new java.util.Random(1234)), ByteMatrix.random(4, 5, new java.util.Random(1234)));
-            assertEquals(ByteMatrix.randomRow(5, new java.util.Random(4321)), ByteMatrix.randomRow(5, new java.util.Random(4321)));
-            assertShape(0, 7, ByteMatrix.random(0, 7, new java.util.Random(1)));
+            assertEquals(ByteMatrix.random(4, 5, new Random(1234)), ByteMatrix.random(4, 5, new Random(1234)));
+            assertEquals(ByteMatrix.randomRow(5, new Random(4321)), ByteMatrix.randomRow(5, new Random(4321)));
+            assertShape(0, 7, ByteMatrix.random(0, 7, new Random(1)));
             assertThrows(IllegalArgumentException.class, () -> ByteMatrix.random(1, 1, null));
             assertThrows(IllegalArgumentException.class, () -> ByteMatrix.randomRow(1, null));
         }
@@ -336,7 +386,7 @@ class ByteMatrixTest extends MatrixTestSupport {
         @Test
         public void testRandomGeneratorFillsEachRowWithOneNextBytesCallInRowOrder() {
             final List<Integer> bufferLengths = new ArrayList<>();
-            final java.util.random.RandomGenerator recording = new java.util.random.RandomGenerator() {
+            final RandomGenerator recording = new RandomGenerator() {
                 private byte next = 1;
 
                 @Override
@@ -374,11 +424,119 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testByteDiagonalStreamsAreEmptyWhenEitherDimensionIsZero() {
-            for (final ByteMatrix matrix : new ByteMatrix[] { ByteMatrix.empty(), ByteMatrix.random(0, 3), ByteMatrix.random(3, 0) }) {
-                assertEquals(0, matrix.mainDiagonalStream().count());
-                assertEquals(0, matrix.antiDiagonalStream().count());
+        public void testRandomDrawsEveryByteLaneUniformlyAcrossTheFullRange() {
+            // 64 columns = eight full nextLong() words per row; each of the eight byte lanes of a word must be uniform on its own.
+            final int rows = 4096;
+            final int columns = 64;
+            final ByteMatrix m = ByteMatrix.random(rows, columns);
+
+            assertEquals(rows, m.rowCount());
+            assertEquals(columns, m.columnCount());
+
+            final long[][] laneCounts = new long[8][256];
+            final long[] counts = new long[256];
+            long equalNeighbours = 0;
+
+            for (int i = 0; i < rows; i++) {
+                final byte[] row = m.rowView(i);
+
+                for (int j = 0; j < columns; j++) {
+                    laneCounts[j & 7][row[j] + 128]++;
+                    counts[row[j] + 128]++;
+
+                    if (j > 0 && row[j] == row[j - 1]) {
+                        equalNeighbours++;
+                    }
+                }
             }
+
+            assertRoughlyUniform(counts, (long) rows * columns, "all cells");
+
+            for (int lane = 0; lane < 8; lane++) {
+                assertRoughlyUniform(laneCounts[lane], (long) rows * columns / 8, "lane " + lane);
+            }
+
+            // Independent neighbours are equal with probability 1/256; a lane that repeated its neighbour's bits would not be.
+            final double expectedEqual = (double) rows * (columns - 1) / 256;
+            assertTrue(Math.abs(equalNeighbours - expectedEqual) <= 10 * Math.sqrt(expectedEqual), "equal neighbours: " + equalNeighbours);
+        }
+
+        @Test
+        public void testRandomCarriesLeftoverBytesAcrossNarrowRowsWithoutRepeatingThem() {
+            for (final int columns : new int[] { 1, 3, 7, 9, 15 }) {
+                final int rows = 256 * 1024 / columns + 1;
+                final ByteMatrix m = ByteMatrix.random(rows, columns);
+                final long[] counts = new long[256];
+                long equalToPrevious = 0;
+                byte previous = 0;
+                boolean first = true;
+
+                for (int i = 0; i < rows; i++) {
+                    for (final byte b : m.rowView(i)) {
+                        counts[b + 128]++;
+
+                        if (!first && b == previous) {
+                            equalToPrevious++;
+                        }
+
+                        previous = b;
+                        first = false;
+                    }
+                }
+
+                final long total = (long) rows * columns;
+                assertRoughlyUniform(counts, total, rows + "x" + columns);
+
+                final double expectedEqual = (total - 1) / 256.0;
+                assertTrue(Math.abs(equalToPrevious - expectedEqual) <= 10 * Math.sqrt(expectedEqual),
+                        rows + "x" + columns + ": consecutive equal cells " + equalToPrevious);
+            }
+        }
+
+        @Test
+        public void testRandomUsesEveryDrawnByteOnceInRowMajorOrder() {
+            // The statistical tests above cannot tell a byte that was dropped from one that was used: here every byte of every
+            // draw is numbered, so the cells must read 0, 1, 2, ... in row-major order, and there must be ceil(cells / 8) draws.
+            for (final int columns : new int[] { 1, 3, 7, 8, 9, 15, 16, 17 }) {
+                for (final int rows : new int[] { 1, 2, 5, 37 }) {
+                    final byte[][] a = new byte[rows][columns];
+                    final SequentialBytes rnd = new SequentialBytes();
+
+                    ByteMatrix.fillWithRandomBytes(a, rnd);
+
+                    final String label = rows + " x " + columns;
+                    assertEquals((rows * columns + 7) / 8, rnd.calls, label + ": draws");
+
+                    for (int i = 0; i < rows; i++) {
+                        for (int j = 0; j < columns; j++) {
+                            assertEquals((byte) (i * columns + j), a[i][j], label + " at (" + i + ", " + j + ")");
+                        }
+                    }
+                }
+            }
+        }
+
+        @Test
+        public void testRandomAndRandomRowKeepTheirShapesAndValidation() {
+            assertSame(ByteMatrix.empty(), ByteMatrix.random(0, 0));
+            assertEquals(0, ByteMatrix.random(0, 5).rowCount());
+            assertEquals(5, ByteMatrix.random(0, 5).columnCount());
+            assertEquals(5, ByteMatrix.random(5, 0).rowCount());
+            assertEquals(0, ByteMatrix.random(5, 0).columnCount());
+
+            assertEquals(1, ByteMatrix.randomRow(9).rowCount());
+            assertEquals(9, ByteMatrix.randomRow(9).columnCount());
+            assertEquals(1, ByteMatrix.randomRow(0).rowCount());
+            assertEquals(0, ByteMatrix.randomRow(0).columnCount());
+
+            assertThrows(IllegalArgumentException.class, () -> ByteMatrix.random(-1, 3));
+            assertThrows(IllegalArgumentException.class, () -> ByteMatrix.random(3, -1));
+            assertThrows(IllegalArgumentException.class, () -> ByteMatrix.randomRow(-1));
+
+            // Every row of a fresh matrix is its own array.
+            final ByteMatrix m = ByteMatrix.random(3, 4);
+            assertNotSame(m.rowView(0), m.rowView(1));
+            assertNotSame(m.rowView(1), m.rowView(2));
         }
 
         @Test
@@ -391,6 +549,103 @@ class ByteMatrixTest extends MatrixTestSupport {
                     assertNotNull(m.get(i, j));
                 }
             }
+        }
+
+        @Test
+        public void testRandom_ReproducibleAcrossStandardGeneratorsAndIsolatesCustomBuffer() {
+            final ByteMatrix r1 = ByteMatrix.random(4, 17, new Random(12345L));
+            final ByteMatrix r2 = ByteMatrix.random(4, 17, new Random(12345L));
+            assertEquals(r1, r2);
+            assertEquals(ByteMatrix.random(3, 19, new SplittableRandom(99L)), ByteMatrix.random(3, 19, new SplittableRandom(99L)));
+            assertEquals(3, ByteMatrix.random(3, 7, ThreadLocalRandom.current()).rowCount());
+
+            // Custom generator that retains the byte[] passed to nextBytes must not alias the matrix's rows.
+            final List<byte[]> capturedBuffers = new ArrayList<>();
+            final RandomGenerator retainingRng = new RandomGenerator() {
+                private byte next = 1;
+
+                @Override
+                public long nextLong() {
+                    return next++;
+                }
+
+                @Override
+                public void nextBytes(final byte[] bytes) {
+                    capturedBuffers.add(bytes);
+                    Arrays.fill(bytes, next++);
+                }
+            };
+            final ByteMatrix customRandom = ByteMatrix.random(3, 8, retainingRng);
+            assertEquals(3, capturedBuffers.size());
+            assertSame(capturedBuffers.get(0), capturedBuffers.get(1));
+            assertSame(capturedBuffers.get(1), capturedBuffers.get(2));
+            Arrays.fill(capturedBuffers.get(0), (byte) 99);
+            assertEquals((byte) 1, customRandom.get(0, 0));
+            assertEquals((byte) 2, customRandom.get(1, 0));
+            assertEquals((byte) 3, customRandom.get(2, 0));
+
+            // Custom generator throwing on row 0 fails fast before allocating the outer table.
+            final RandomGenerator failingRng = new RandomGenerator() {
+                @Override
+                public long nextLong() {
+                    throw new IllegalStateException("rng fail");
+                }
+
+                @Override
+                public void nextBytes(final byte[] bytes) {
+                    throw new IllegalStateException("rng fail");
+                }
+            };
+            assertThrows(IllegalStateException.class, () -> ByteMatrix.random(100, 100, failingRng));
+        }
+
+        @Test
+        public void testRandom_ByteGeneratorCannotRetainOrOverwriteBackingRows() {
+            final class RecordingGenerator implements RandomGenerator {
+                private byte[] retained;
+                private byte next;
+
+                @Override
+                public long nextLong() {
+                    throw new AssertionError("Expected a single nextBytes call per row");
+                }
+
+                @Override
+                public void nextBytes(final byte[] bytes) {
+                    if (retained != null) {
+                        Arrays.fill(retained, (byte) -1);
+                    }
+
+                    retained = bytes;
+                    Arrays.fill(bytes, ++next);
+                }
+            }
+
+            final RecordingGenerator source = new RecordingGenerator();
+            final ByteMatrix first = ByteMatrix.random(2, 3, source);
+            final ByteMatrix last = ByteMatrix.randomRow(2, source);
+            Arrays.fill(source.retained, (byte) 0);
+
+            assertArrayEquals(new byte[] { 1, 1, 1 }, first.rowView(0));
+            assertArrayEquals(new byte[] { 2, 2, 2 }, first.rowView(1));
+            assertArrayEquals(new byte[] { 3, 3 }, last.rowView(0));
+            assertNotSame(first.rowView(0), first.rowView(1));
+        }
+
+        @Test
+        public void testRandom_PackedRandomBytesCrossNewAndExistingRowBoundaries() {
+            final byte[] first = new byte[3];
+            final byte[] last = new byte[3];
+            final byte[][] rows = { first, null, last };
+            final int[] draws = { 0 };
+            ByteMatrix.fillWithRandomBytes(rows, () -> ++draws[0] == 1 ? 0x0807060504030201L : 0x100f0e0d0c0b0a09L);
+
+            assertEquals(2, draws[0]);
+            assertSame(first, rows[0]);
+            assertSame(last, rows[2]);
+            assertArrayEquals(new byte[] { 1, 2, 3 }, first);
+            assertArrayEquals(new byte[] { 4, 5, 6 }, rows[1]);
+            assertArrayEquals(new byte[] { 7, 8, 9 }, last);
         }
     }
 
@@ -426,18 +681,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRangeWithStep() {
-            ByteMatrix matrix = ByteMatrix.range((byte) 0, (byte) 10, (byte) 2);
-            Assertions.assertEquals(1, matrix.rowCount());
-            Assertions.assertEquals(5, matrix.columnCount());
-            Assertions.assertEquals(0, matrix.get(0, 0));
-            Assertions.assertEquals(2, matrix.get(0, 1));
-            Assertions.assertEquals(4, matrix.get(0, 2));
-            Assertions.assertEquals(6, matrix.get(0, 3));
-            Assertions.assertEquals(8, matrix.get(0, 4));
-        }
-
-        @Test
         public void testRange_ArrayValues() {
             ByteMatrix m = ByteMatrix.range((byte) 0, (byte) 5);
             assertEquals(1, m.rowCount());
@@ -451,38 +694,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertEquals(1, m.rowCount());
             assertEquals(5, m.columnCount());
             assertArrayEquals(new byte[] { 0, 2, 4, 6, 8 }, m.rowView(0));
-        }
-
-        @Test
-        public void testRange_Values() {
-            ByteMatrix m = ByteMatrix.range((byte) 1, (byte) 5);
-            assertEquals(1, m.rowCount());
-            assertEquals(4, m.columnCount());
-            assertEquals(1, m.get(0, 0));
-            assertEquals(2, m.get(0, 1));
-            assertEquals(3, m.get(0, 2));
-            assertEquals(4, m.get(0, 3));
-        }
-
-        @Test
-        public void testRange_WithStep_Values() {
-            ByteMatrix m = ByteMatrix.range((byte) 0, (byte) 10, (byte) 2);
-            assertEquals(1, m.rowCount());
-            assertEquals(5, m.columnCount());
-            assertEquals(0, m.get(0, 0));
-            assertEquals(2, m.get(0, 1));
-            assertEquals(4, m.get(0, 2));
-            assertEquals(6, m.get(0, 3));
-            assertEquals(8, m.get(0, 4));
-        }
-
-        @Test
-        public void testRange_Values_ExclusiveEndpoints() {
-            ByteMatrix m = ByteMatrix.range((byte) 0, (byte) 5);
-            assertEquals(1, m.rowCount());
-            assertEquals(5, m.columnCount());
-            assertEquals(0, m.get(0, 0));
-            assertEquals(4, m.get(0, 4));
         }
 
         @Test
@@ -545,20 +756,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRangeClosedWithStep() {
-            ByteMatrix matrix = ByteMatrix.rangeClosed((byte) 0, (byte) 9, (byte) 3);
-            Assertions.assertEquals(1, matrix.rowCount());
-            Assertions.assertEquals(4, matrix.columnCount());
-            Assertions.assertEquals(0, matrix.get(0, 0));
-            Assertions.assertEquals(3, matrix.get(0, 1));
-            Assertions.assertEquals(4, matrix.columnCount());
-            Assertions.assertEquals(0, matrix.get(0, 0));
-            Assertions.assertEquals(3, matrix.get(0, 1));
-            Assertions.assertEquals(6, matrix.get(0, 2));
-            Assertions.assertEquals(9, matrix.get(0, 3));
-        }
-
-        @Test
         public void testRangeClosed_ArrayValues() {
             ByteMatrix m = ByteMatrix.rangeClosed((byte) 0, (byte) 4);
             assertEquals(1, m.rowCount());
@@ -572,15 +769,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertEquals(1, m.rowCount());
             assertEquals(6, m.columnCount());
             assertArrayEquals(new byte[] { 0, 2, 4, 6, 8, 10 }, m.rowView(0));
-        }
-
-        @Test
-        public void testRangeClosed_Values() {
-            ByteMatrix m = ByteMatrix.rangeClosed((byte) 1, (byte) 4);
-            assertEquals(1, m.rowCount());
-            assertEquals(4, m.columnCount());
-            assertEquals(1, m.get(0, 0));
-            assertEquals(4, m.get(0, 3));
         }
 
         @Test
@@ -601,15 +789,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertEquals(6, m.columnCount());
             assertEquals(0, m.get(0, 0));
             assertEquals(5, m.get(0, 5));
-        }
-
-        @Test
-        public void testRangeClosed_WithBy() {
-            ByteMatrix m = ByteMatrix.rangeClosed((byte) 0, (byte) 10, (byte) 2);
-            assertEquals(1, m.rowCount());
-            assertEquals(6, m.columnCount());
-            assertEquals(0, m.get(0, 0));
-            assertEquals(10, m.get(0, 5));
         }
 
         @Test
@@ -668,30 +847,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testDiagonalLU2RD() {
-            byte[] diagonal = { 1, 2, 3 };
-            ByteMatrix matrix = ByteMatrix.ofMainDiagonal(diagonal);
-            Assertions.assertEquals(3, matrix.rowCount());
-            Assertions.assertEquals(3, matrix.columnCount());
-            Assertions.assertEquals(1, matrix.get(0, 0));
-            Assertions.assertEquals(2, matrix.get(1, 1));
-            Assertions.assertEquals(3, matrix.get(2, 2));
-            Assertions.assertEquals(0, matrix.get(0, 1));
-        }
-
-        @Test
-        public void testDiagonalLU2RD_Values() {
-            ByteMatrix m = ByteMatrix.ofMainDiagonal(new byte[] { 1, 2, 3 });
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals(1, m.get(0, 0));
-            assertEquals(2, m.get(1, 1));
-            assertEquals(3, m.get(2, 2));
-            assertEquals(0, m.get(0, 1));
-            assertEquals(0, m.get(1, 0));
-        }
-
-        @Test
         public void testOfMainDiagonal_Empty() {
             ByteMatrix m = ByteMatrix.ofMainDiagonal(new byte[0]);
             assertTrue(m.isEmpty());
@@ -720,30 +875,7 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertEquals((byte) 2, matrix.get(1, 1));
             assertEquals((byte) 3, matrix.get(2, 0));
             assertEquals((byte) 0, matrix.get(0, 0));
-        }
-
-        @Test
-        public void testDiagonalRU2LD() {
-            byte[] diagonal = { 1, 2, 3 };
-            ByteMatrix matrix = ByteMatrix.ofAntiDiagonal(diagonal);
-            Assertions.assertEquals(3, matrix.rowCount());
-            Assertions.assertEquals(3, matrix.columnCount());
-            Assertions.assertEquals(1, matrix.get(0, 2));
-            Assertions.assertEquals(2, matrix.get(1, 1));
-            Assertions.assertEquals(3, matrix.get(2, 0));
-            Assertions.assertEquals(0, matrix.get(0, 0));
-        }
-
-        @Test
-        public void testDiagonalRU2LD_Values() {
-            ByteMatrix m = ByteMatrix.ofAntiDiagonal(new byte[] { 1, 2, 3 });
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals(1, m.get(0, 2));
-            assertEquals(2, m.get(1, 1));
-            assertEquals(3, m.get(2, 0));
-            assertEquals(0, m.get(0, 0));
-            assertEquals(0, m.get(2, 2));
+            assertEquals((byte) 0, matrix.get(2, 2));
         }
 
         @Test
@@ -776,18 +908,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testDiagonal_WithBothDiagonals() {
-            ByteMatrix m = ByteMatrix.ofDiagonals(new byte[] { 1, 2, 3 }, new byte[] { 4, 5, 6 });
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals(1, m.get(0, 0));
-            assertEquals(2, m.get(1, 1));
-            assertEquals(3, m.get(2, 2));
-            assertEquals(4, m.get(0, 2));
-            assertEquals(6, m.get(2, 0));
-        }
-
-        @Test
         public void testDiagonal_WithOnlyMainDiagonal() {
             ByteMatrix m = ByteMatrix.ofDiagonals(new byte[] { 1, 2, 3 }, null);
             assertEquals(3, m.rowCount());
@@ -813,16 +933,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testDiagonal_WithDifferentLengths_Validation() {
-            assertThrows(IllegalArgumentException.class, () -> ByteMatrix.ofDiagonals(new byte[] { 1, 2 }, new byte[] { 1, 2, 3 }));
-        }
-
-        @Test
-        public void testDiagonal_WithBothNull() {
-            assertThrows(IllegalArgumentException.class, () -> ByteMatrix.ofDiagonals(null, null));
-        }
-
-        @Test
         public void testOfDiagonals_EmptyAndNullSidesPreserveEmptyShape() {
             assertTrue(ByteMatrix.ofDiagonals(new byte[0], new byte[0]).isEmpty());
             assertTrue(ByteMatrix.ofDiagonals(new byte[0], null).isEmpty());
@@ -841,29 +951,9 @@ class ByteMatrixTest extends MatrixTestSupport {
             Assertions.assertEquals(2, unboxed.rowCount());
             Assertions.assertEquals(2, unboxed.columnCount());
             Assertions.assertEquals(1, unboxed.get(0, 0));
+            Assertions.assertEquals(2, unboxed.get(0, 1));
+            Assertions.assertEquals(3, unboxed.get(1, 0));
             Assertions.assertEquals(4, unboxed.get(1, 1));
-        }
-
-        @Test
-        public void testUnbox_Values() {
-            Byte[][] boxed = { { 1, 2 }, { 3, 4 } };
-            Matrix<Byte> boxedMatrix = Matrix.wrap(boxed);
-            ByteMatrix unboxed = ByteMatrix.unbox(boxedMatrix);
-            assertEquals(2, unboxed.rowCount());
-            assertEquals(2, unboxed.columnCount());
-            assertEquals(1, unboxed.get(0, 0));
-            assertEquals(4, unboxed.get(1, 1));
-        }
-
-        @Test
-        public void testUnbox_Values_DimensionsAndFirstRowValues() {
-            Byte[][] boxed = { { 1, 2 }, { 3, 4 } };
-            Matrix<Byte> boxedMatrix = Matrix.wrap(boxed);
-            ByteMatrix unboxed = ByteMatrix.unbox(boxedMatrix);
-            assertEquals(2, unboxed.rowCount());
-            assertEquals(2, unboxed.columnCount());
-            assertEquals(1, unboxed.get(0, 0));
-            assertEquals(2, unboxed.get(0, 1));
         }
 
         @Test
@@ -881,21 +971,12 @@ class ByteMatrixTest extends MatrixTestSupport {
             Byte[][] boxed = { { 1, null }, { null, 4 } };
             Matrix<Byte> boxedMatrix = Matrix.wrap(boxed);
             ByteMatrix unboxed = ByteMatrix.unbox(boxedMatrix);
+            assertEquals(2, unboxed.rowCount());
+            assertEquals(2, unboxed.columnCount());
             assertEquals(1, unboxed.get(0, 0));
             assertEquals(0, unboxed.get(0, 1)); // null -> 0
             assertEquals(0, unboxed.get(1, 0)); // null -> 0
             assertEquals(4, unboxed.get(1, 1));
-        }
-
-        @Test
-        public void testUnbox_WithNullElements() {
-            Byte[][] boxed = { { 1, null }, { null, 4 } };
-            Matrix<Byte> boxedMatrix = Matrix.wrap(boxed);
-            ByteMatrix unboxed = ByteMatrix.unbox(boxedMatrix);
-            assertEquals(2, unboxed.rowCount());
-            assertEquals(1, unboxed.get(0, 0));
-            assertEquals(0, unboxed.get(0, 1));
-            assertEquals(0, unboxed.get(1, 0));
         }
 
         @Test
@@ -946,37 +1027,11 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testGetWithPoint() {
-            byte[][] a = { { 1, 2 }, { 3, 4 } };
-            ByteMatrix matrix = ByteMatrix.wrap(a);
-            Assertions.assertEquals(1, matrix.get(Point.of(0, 0)));
-            Assertions.assertEquals(4, matrix.get(Point.of(1, 1)));
-        }
-
-        @Test
         public void testGet_Shape2By3() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 } });
             assertEquals(1, m.get(0, 0));
             assertEquals(5, m.get(1, 1));
             assertEquals(6, m.get(1, 2));
-        }
-
-        @Test
-        public void testGetWithPoint_Shape2By2() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            assertEquals(1, m.get(Point.of(0, 0)));
-            assertEquals(4, m.get(Point.of(1, 1)));
-            assertEquals(2, m.get(Point.of(0, 1)));
-        }
-
-        @Test
-        public void testGet_ByIndices() {
-            byte[][] arr = { { 1, 2 }, { 3, 4 } };
-            ByteMatrix m = ByteMatrix.wrap(arr);
-            assertEquals(1, m.get(0, 0));
-            assertEquals(2, m.get(0, 1));
-            assertEquals(3, m.get(1, 0));
-            assertEquals(4, m.get(1, 1));
         }
 
         @Test
@@ -1001,15 +1056,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testGet_ByIndices_Shape2By2() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            assertEquals(1, m.get(0, 0));
-            assertEquals(2, m.get(0, 1));
-            assertEquals(3, m.get(1, 0));
-            assertEquals(4, m.get(1, 1));
-        }
-
-        @Test
         public void testGet_OutOfBounds() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
             assertThrows(ArrayIndexOutOfBoundsException.class, () -> m.get(-1, 0));
@@ -1023,24 +1069,6 @@ class ByteMatrixTest extends MatrixTestSupport {
     class SetTests {
 
         @Test
-        public void testSet() {
-            byte[][] a = { { 1, 2 }, { 3, 4 } };
-            ByteMatrix matrix = ByteMatrix.wrap(a);
-            matrix.set(0, 0, (byte) 5);
-            Assertions.assertEquals(5, matrix.get(0, 0));
-
-            Assertions.assertThrows(ArrayIndexOutOfBoundsException.class, () -> matrix.set(2, 0, (byte) 5));
-        }
-
-        @Test
-        public void testSetWithPoint() {
-            byte[][] a = { { 1, 2 }, { 3, 4 } };
-            ByteMatrix matrix = ByteMatrix.wrap(a);
-            matrix.set(Point.of(1, 1), (byte) 5);
-            Assertions.assertEquals(5, matrix.get(1, 1));
-        }
-
-        @Test
         public void testSet_Shape2By2() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
             m.set(0, 0, (byte) 10);
@@ -1048,13 +1076,6 @@ class ByteMatrixTest extends MatrixTestSupport {
 
             m.set(1, 1, (byte) 20);
             assertEquals(20, m.get(1, 1));
-        }
-
-        @Test
-        public void testSetWithPoint_Shape2By2() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            m.set(Point.of(0, 0), (byte) 50);
-            assertEquals(50, m.get(Point.of(0, 0)));
         }
 
         @Test
@@ -1101,7 +1122,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertEquals(20, m.get(1, 0));
         }
 
-        // Leftmost column has no element to the left
         @Test
         public void testSet_OutOfBounds() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
@@ -1134,39 +1154,11 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testValueAbove_Shape2By2() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-
-            OptionalByte up = m.valueAbove(1, 0);
-            assertTrue(up.isPresent());
-            assertEquals(1, up.get());
-
-            // Top row has no element above
-            OptionalByte empty = m.valueAbove(0, 0);
-            assertFalse(empty.isPresent());
-        }
-
-        @Test
         public void testValueAbove_MultipleRows() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
             OptionalByte up = m.valueAbove(2, 1);
             assertTrue(up.isPresent());
             assertEquals(4, up.get());
-        }
-
-        @Test
-        public void testValueAbove_Exists() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            OptionalByte up = m.valueAbove(1, 0);
-            assertTrue(up.isPresent());
-            assertEquals(1, up.get());
-        }
-
-        @Test
-        public void testValueAbove_NotExists() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            OptionalByte up = m.valueAbove(0, 0);
-            assertFalse(up.isPresent());
         }
     }
 
@@ -1187,36 +1179,8 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testValueBelow_Shape2By2() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-
-            OptionalByte down = m.valueBelow(0, 0);
-            assertTrue(down.isPresent());
-            assertEquals(3, down.get());
-
-            // Bottom row has no element below
-            OptionalByte empty = m.valueBelow(1, 0);
-            assertFalse(empty.isPresent());
-        }
-
-        @Test
-        public void testValueBelow_AtBottomEdge() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            OptionalByte down = m.valueBelow(1, 0);
-            assertFalse(down.isPresent());
-        }
-
-        @Test
         public void testValueBelow_MultipleRows() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
-            OptionalByte down = m.valueBelow(0, 0);
-            assertTrue(down.isPresent());
-            assertEquals(3, down.get());
-        }
-
-        @Test
-        public void testValueBelow_Exists() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
             OptionalByte down = m.valueBelow(0, 0);
             assertTrue(down.isPresent());
             assertEquals(3, down.get());
@@ -1240,39 +1204,11 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testValueLeft_Shape2By2() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-
-            OptionalByte left = m.valueLeft(0, 1);
-            assertTrue(left.isPresent());
-            assertEquals(1, left.get());
-
-            // Leftmost column has no element to the left
-            OptionalByte empty = m.valueLeft(0, 0);
-            assertFalse(empty.isPresent());
-        }
-
-        @Test
-        public void testValueLeft_AtLeftEdge() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            OptionalByte left = m.valueLeft(0, 0);
-            assertFalse(left.isPresent());
-        }
-
-        @Test
         public void testValueLeft_MultipleColumns() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 } });
             OptionalByte left = m.valueLeft(0, 2);
             assertTrue(left.isPresent());
             assertEquals(2, left.get());
-        }
-
-        @Test
-        public void testValueLeft_Exists() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            OptionalByte left = m.valueLeft(0, 1);
-            assertTrue(left.isPresent());
-            assertEquals(1, left.get());
         }
     }
 
@@ -1293,36 +1229,8 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testValueRight_Shape2By2() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-
-            OptionalByte right = m.valueRight(0, 0);
-            assertTrue(right.isPresent());
-            assertEquals(2, right.get());
-
-            // Rightmost column has no element to the right
-            OptionalByte empty = m.valueRight(0, 1);
-            assertFalse(empty.isPresent());
-        }
-
-        @Test
-        public void testValueRight_AtRightEdge() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            OptionalByte right = m.valueRight(0, 1);
-            assertFalse(right.isPresent());
-        }
-
-        @Test
         public void testValueRight_MultipleColumns() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 } });
-            OptionalByte right = m.valueRight(0, 0);
-            assertTrue(right.isPresent());
-            assertEquals(2, right.get());
-        }
-
-        @Test
-        public void testValueRight_Exists() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
             OptionalByte right = m.valueRight(0, 0);
             assertTrue(right.isPresent());
             assertEquals(2, right.get());
@@ -1348,30 +1256,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRowView_Shape2By3_ArrayValues() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            assertArrayEquals(new byte[] { 1, 2, 3 }, m.rowView(0));
-            assertArrayEquals(new byte[] { 4, 5, 6 }, m.rowView(1));
-        }
-
-        @Test
-        public void testRowView_ArrayValues() {
-            byte[][] arr = { { 1, 2, 3 }, { 4, 5, 6 } };
-            ByteMatrix m = ByteMatrix.wrap(arr);
-            byte[] row0 = m.rowView(0);
-            assertArrayEquals(new byte[] { 1, 2, 3 }, row0);
-            byte[] row1 = m.rowView(1);
-            assertArrayEquals(new byte[] { 4, 5, 6 }, row1);
-        }
-
-        @Test
-        public void testRowView_Shape2By3_ArrayValues_FirstRowView() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            byte[] row = m.rowView(0);
-            assertArrayEquals(new byte[] { 1, 2, 3 }, row);
-        }
-
-        @Test
         public void testRowView_SingleRow() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 } });
             assertArrayEquals(new byte[] { 1, 2, 3 }, m.rowView(0));
@@ -1384,17 +1268,11 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertThrows(IndexOutOfBoundsException.class, () -> m.rowView(2));
         }
 
-        @Test
-        public void testRowView_InvalidIndex() {
+        @ParameterizedTest
+        @ValueSource(ints = { -1, 1, 5 })
+        public void testRowView_InvalidIndex(final int index) {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.rowView(-1));
-            assertThrows(IndexOutOfBoundsException.class, () -> m.rowView(1));
-        }
-
-        @Test
-        public void testRowView_InvalidIndex_Shape1By2_Validation() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.rowView(5));
+            assertThrows(IndexOutOfBoundsException.class, () -> m.rowView(index));
         }
     }
 
@@ -1414,48 +1292,11 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testWidenedAndExactArithmetic() {
-            ByteMatrix maxAndMin = ByteMatrix.wrap(new byte[][] { { Byte.MAX_VALUE, Byte.MIN_VALUE } });
-            ByteMatrix ones = ByteMatrix.wrap(new byte[][] { { 1, 1 } });
-
-            assertArrayEquals(new int[] { 128, -127 }, maxAndMin.addWidened(ones).rowCopy(0));
-            ArithmeticException addOverflow = assertThrows(ArithmeticException.class, () -> maxAndMin.addExact(ones));
-            assertEquals("byte overflow: 128", addOverflow.getMessage());
-
-            assertArrayEquals(new int[] { 126, -129 }, maxAndMin.subtractWidened(ones).rowCopy(0));
-            ArithmeticException subtractOverflow = assertThrows(ArithmeticException.class, () -> maxAndMin.subtractExact(ones));
-            assertEquals("byte overflow: -129", subtractOverflow.getMessage());
-
-            assertEquals(ByteMatrix.wrap(new byte[][] { { 3, 5 } }),
-                    ByteMatrix.wrap(new byte[][] { { 1, 2 } }).addExact(ByteMatrix.wrap(new byte[][] { { 2, 3 } })));
-
-            ByteMatrix left = ByteMatrix.wrap(new byte[][] { { Byte.MAX_VALUE, Byte.MAX_VALUE } });
-            ByteMatrix right = ByteMatrix.wrap(new byte[][] { { Byte.MAX_VALUE }, { Byte.MAX_VALUE } });
-            assertEquals(32258L, left.matrixMultiplyWidened(right).get(0, 0));
-            assertThrows(ArithmeticException.class, () -> left.matrixMultiplyExact(right));
-
-            ByteMatrix cancellationLeft = ByteMatrix.wrap(new byte[][] { { 100, 100 } });
-            ByteMatrix cancellationRight = ByteMatrix.wrap(new byte[][] { { 1 }, { -1 } });
-            assertEquals((byte) 0, cancellationLeft.matrixMultiplyExact(cancellationRight).get(0, 0));
-        }
-
-        @Test
         public void testRowCopy_InvalidIndex() {
             ByteMatrix matrix = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 } });
 
             Assertions.assertThrows(IndexOutOfBoundsException.class, () -> matrix.rowCopy(-1));
             Assertions.assertThrows(IndexOutOfBoundsException.class, () -> matrix.rowCopy(2));
-        }
-
-        @Test
-        public void testAliasedRowsAreRejected() {
-            byte[] sharedRow = { 1, 2 };
-            assertThrows(IllegalArgumentException.class, () -> ByteMatrix.wrap(new byte[][] { sharedRow, sharedRow }));
-
-            byte[][] outer = { { 1, 2 }, { 3, 4 } };
-            ByteMatrix matrix = ByteMatrix.wrap(outer);
-            outer[0] = new byte[] { 9, 9 };
-            assertArrayEquals(new byte[] { 1, 2 }, matrix.rowCopy(0));
         }
     }
 
@@ -1463,43 +1304,14 @@ class ByteMatrixTest extends MatrixTestSupport {
     class ColumnCopyTests {
 
         @Test
-        public void testColumnCopy() {
-            byte[][] a = { { 1, 2, 3 }, { 4, 5, 6 } };
-            ByteMatrix matrix = ByteMatrix.wrap(a);
-
-            byte[] col0 = matrix.columnCopy(0);
-            Assertions.assertArrayEquals(new byte[] { 1, 4 }, col0);
-
-            byte[] col1 = matrix.columnCopy(1);
-            Assertions.assertArrayEquals(new byte[] { 2, 5 }, col1);
-
-            Assertions.assertThrows(IndexOutOfBoundsException.class, () -> matrix.columnCopy(-1));
-            Assertions.assertThrows(IndexOutOfBoundsException.class, () -> matrix.columnCopy(3));
-        }
-
-        @Test
         public void testColumnCopy_Shape2By3_ArrayValues() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 } });
             assertArrayEquals(new byte[] { 1, 4 }, m.columnCopy(0));
             assertArrayEquals(new byte[] { 2, 5 }, m.columnCopy(1));
             assertArrayEquals(new byte[] { 3, 6 }, m.columnCopy(2));
-        }
 
-        @Test
-        public void testColumnCopy_ArrayValues() {
-            byte[][] arr = { { 1, 2, 3 }, { 4, 5, 6 } };
-            ByteMatrix m = ByteMatrix.wrap(arr);
-            byte[] col0 = m.columnCopy(0);
-            assertArrayEquals(new byte[] { 1, 4 }, col0);
-            byte[] col1 = m.columnCopy(1);
-            assertArrayEquals(new byte[] { 2, 5 }, col1);
-        }
-
-        @Test
-        public void testColumnCopy_Shape2By3_ArrayValues_FirstColumnSnapshot() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            byte[] col = m.columnCopy(0);
-            assertArrayEquals(new byte[] { 1, 4 }, col);
+            assertThrows(IndexOutOfBoundsException.class, () -> m.columnCopy(-1));
+            assertThrows(IndexOutOfBoundsException.class, () -> m.columnCopy(3));
         }
 
         @Test
@@ -1515,17 +1327,11 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertThrows(IndexOutOfBoundsException.class, () -> m.columnCopy(2));
         }
 
-        @Test
-        public void testColumnCopy_InvalidIndex() {
+        @ParameterizedTest
+        @ValueSource(ints = { -1, 2, 5 })
+        public void testColumnCopy_InvalidIndex(final int index) {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.columnCopy(-1));
-            assertThrows(IndexOutOfBoundsException.class, () -> m.columnCopy(2));
-        }
-
-        @Test
-        public void testColumnCopy_InvalidIndex_Shape1By2_Validation() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.columnCopy(5));
+            assertThrows(IndexOutOfBoundsException.class, () -> m.columnCopy(index));
         }
     }
 
@@ -1568,14 +1374,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testSetRow_Shape2By2() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            m.setRow(0, new byte[] { 10, 20 });
-            assertEquals(10, m.get(0, 0));
-            assertEquals(20, m.get(0, 1));
-        }
-
-        @Test
         public void testSetRow_InvalidLength() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 0, 0, 0 } });
             assertThrows(IllegalArgumentException.class, () -> m.setRow(0, new byte[] { 1, 2 }));
@@ -1586,12 +1384,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 0, 0 } });
             assertThrows(IndexOutOfBoundsException.class, () -> m.setRow(-1, new byte[] { 1, 2 }));
             assertThrows(IndexOutOfBoundsException.class, () -> m.setRow(1, new byte[] { 1, 2 }));
-        }
-
-        @Test
-        public void testSetRow_InvalidLength_Shape1By2_Validation() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 } });
-            assertThrows(IllegalArgumentException.class, () -> m.setRow(0, new byte[] { 1 }));
         }
     }
 
@@ -1634,14 +1426,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testSetColumn_Shape2By2() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            m.setColumn(0, new byte[] { 10, 20 });
-            assertEquals(10, m.get(0, 0));
-            assertEquals(20, m.get(1, 0));
-        }
-
-        @Test
         public void testAliasedArraySourcesAreSnapshotted() {
             ByteMatrix columnMatrix = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
             columnMatrix.setColumn(1, columnMatrix.rowView(0));
@@ -1655,12 +1439,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             ByteMatrix fillMatrix = ByteMatrix.wrap(backing);
             fillMatrix.copyFrom(1, 0, backing);
             assertArrayEquals(new byte[] { 3, 4 }, fillMatrix.rowCopy(2));
-        }
-
-        @Test
-        public void testSetColumn_InvalidLength() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 0, 0 }, { 0, 0 } });
-            assertThrows(IllegalArgumentException.class, () -> m.setColumn(0, new byte[] { 1 }));
         }
 
         @Test
@@ -1711,15 +1489,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testUpdateRow() {
-            byte[][] a = { { 1, 2, 3 }, { 4, 5, 6 } };
-            ByteMatrix matrix = ByteMatrix.wrap(a);
-
-            matrix.updateRow(0, b -> (byte) (b * 2));
-            Assertions.assertArrayEquals(new byte[] { 2, 4, 6 }, matrix.rowView(0));
-        }
-
-        @Test
         public void testUpdateRow_Shape2By2_ArrayValues() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
             m.updateRow(0, x -> (byte) (x * 2));
@@ -1750,14 +1519,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertArrayEquals(new byte[] { 1, 2 }, m.rowView(0));
             assertArrayEquals(new byte[] { 13, 14 }, m.rowView(1));
             assertArrayEquals(new byte[] { 5, 6 }, m.rowView(2));
-        }
-
-        @Test
-        public void testUpdateRow_Shape2By2() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            m.updateRow(0, val -> (byte) (val * 2));
-            assertEquals(2, m.get(0, 0));
-            assertEquals(4, m.get(0, 1));
         }
 
         @Test
@@ -1848,28 +1609,9 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testMainDiagonalCopy_Shape3By3_ArrayValues() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            assertArrayEquals(new byte[] { 1, 5, 9 }, m.mainDiagonalCopy());
-        }
-
-        @Test
-        public void testGetLU2RD_nonSquare() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 } });
-            assertArrayEquals(new byte[] { 1 }, m.mainDiagonalCopy());
-        }
-
-        @Test
         public void testMainDiagonalCopy_NonSquare_Shape2By3_ArrayValues() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 } });
             assertArrayEquals(new byte[] { 1, 5 }, m.mainDiagonalCopy());
-        }
-
-        @Test
-        public void testMainDiagonalCopy() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            byte[] diag = m.mainDiagonalCopy();
-            assertArrayEquals(new byte[] { 1, 5, 9 }, diag);
         }
 
         @Test
@@ -1909,12 +1651,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testSetMainDiagonal_ArrayTooShort() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            assertThrows(IllegalArgumentException.class, () -> m.setMainDiagonal(new byte[] { 1, 2 }));
-        }
-
-        @Test
         public void testSetMainDiagonal_Shape3By3() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 } });
             m.setMainDiagonal(new byte[] { 1, 2, 3 });
@@ -1945,12 +1681,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             ByteMatrix m = ByteMatrix.empty();
             assertThrows(IllegalArgumentException.class, () -> m.setMainDiagonal(null));
             assertThrows(IllegalArgumentException.class, () -> m.setAntiDiagonal(null));
-        }
-
-        @Test
-        public void testSetLU2RD_invalidLength() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[3][3]);
-            assertThrows(IllegalArgumentException.class, () -> m.setMainDiagonal(new byte[] { 1, 2 }));
         }
 
         @Test
@@ -2017,15 +1747,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertEquals(9, m.get(1, 1));
             assertEquals(9, m.get(2, 2));
         }
-
-        @Test
-        public void testUpdateMainDiagonal() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            m.updateMainDiagonal(val -> (byte) (val * 2));
-            assertEquals(2, m.get(0, 0));
-            assertEquals(10, m.get(1, 1));
-            assertEquals(18, m.get(2, 2));
-        }
     }
 
     @Nested
@@ -2041,12 +1762,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testAntiDiagonalCopy_Shape3By3_ArrayValues() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            assertArrayEquals(new byte[] { 3, 5, 7 }, m.antiDiagonalCopy());
-        }
-
-        @Test
         public void testAntiDiagonalCopy_NonSquare() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 } });
             assertArrayEquals(new byte[] { 2 }, m.antiDiagonalCopy());
@@ -2056,13 +1771,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         public void testAntiDiagonalCopy_NonSquare_Shape2By3_ArrayValues() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 } });
             assertArrayEquals(new byte[] { 3, 5 }, m.antiDiagonalCopy());
-        }
-
-        @Test
-        public void testAntiDiagonalCopy() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            byte[] diag = m.antiDiagonalCopy();
-            assertArrayEquals(new byte[] { 3, 5, 7 }, diag);
         }
 
         @Test
@@ -2117,12 +1825,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertEquals(10, m.get(0, 2));
             assertEquals(20, m.get(1, 1));
             assertEquals(30, m.get(2, 0));
-        }
-
-        @Test
-        public void testSetAntiDiagonal_InvalidLength() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[3][3]);
-            assertThrows(IllegalArgumentException.class, () -> m.setAntiDiagonal(new byte[] { 1, 2 }));
         }
     }
 
@@ -2231,7 +1933,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             Assertions.assertEquals(2, matrix.get(1, 1));
         }
 
-        // Original unchanged
         @Test
         public void testUpdateAll_WithIndices() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 0, 0 }, { 0, 0 } });
@@ -2260,26 +1961,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertEquals(10, m.get(0, 1));
             assertEquals(10, m.get(1, 0));
             assertEquals(10, m.get(1, 1));
-        }
-
-        @Test
-        public void testUpdateAll_UnaryOperator() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            m.updateAll(val -> (byte) (val * 2));
-            assertEquals(2, m.get(0, 0));
-            assertEquals(4, m.get(0, 1));
-            assertEquals(6, m.get(1, 0));
-            assertEquals(8, m.get(1, 1));
-        }
-
-        @Test
-        public void testUpdateAll_BiFunction_Shape2By2() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 0, 0 }, { 0, 0 } });
-            m.updateAll((i, j) -> (byte) (i + j));
-            assertEquals(0, m.get(0, 0));
-            assertEquals(1, m.get(0, 1));
-            assertEquals(1, m.get(1, 0));
-            assertEquals(2, m.get(1, 1));
         }
 
         @ParameterizedTest
@@ -2384,16 +2065,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testReplaceIf_BiPredicate() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            m.replaceIf((i, j) -> i == j, (byte) 0);
-            assertEquals(0, m.get(0, 0));
-            assertEquals(2, m.get(0, 1));
-            assertEquals(3, m.get(1, 0));
-            assertEquals(0, m.get(1, 1));
-        }
-
-        @Test
         public void testReplaceIf_NoMatches() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
             m.replaceIf(val -> val > 10, (byte) 0);
@@ -2441,18 +2112,6 @@ class ByteMatrixTest extends MatrixTestSupport {
     class MapTests {
 
         @Test
-        public void testMap() {
-            byte[][] a = { { 1, 2 }, { 3, 4 } };
-            ByteMatrix matrix = ByteMatrix.wrap(a);
-
-            ByteMatrix doubled = matrix.map(b -> (byte) (b * 2));
-            Assertions.assertEquals(2, doubled.get(0, 0));
-            Assertions.assertEquals(4, doubled.get(0, 1));
-            Assertions.assertEquals(6, doubled.get(1, 0));
-            Assertions.assertEquals(8, doubled.get(1, 1));
-        }
-
-        @Test
         public void testMap_Shape2By2_ScalesAllCellsAndPreservesSource() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
             ByteMatrix mapped = m.map(val -> (byte) (val * 10));
@@ -2491,17 +2150,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             Assertions.assertThrows(IllegalArgumentException.class, () -> matrix.map((Throwables.ByteUnaryOperator<RuntimeException>) null));
             Assertions.assertThrows(IllegalArgumentException.class,
                     () -> matrix.mapToObj((Throwables.ByteFunction<String, RuntimeException>) null, String.class));
-        }
-
-        @Test
-        public void testByteMatrixRowsForZeroColumnMatrix() {
-            final ByteMatrix matrix = ByteMatrix.wrap(new byte[][] { {}, {}, {} });
-            final List<byte[]> rows = matrix.rowStreams().map(ByteStream::toArray).toList();
-
-            assertEquals(3, rows.size());
-            assertArrayEquals(new byte[0], rows.get(0));
-            assertArrayEquals(new byte[0], rows.get(1));
-            assertArrayEquals(new byte[0], rows.get(2));
         }
 
         @Test
@@ -2571,24 +2219,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testMapToObj() {
-            byte[][] a = { { 1, 2 }, { 3, 4 } };
-            ByteMatrix matrix = ByteMatrix.wrap(a);
-
-            Matrix<String> stringMatrix = matrix.mapToObj(b -> "Value: " + b, String.class);
-            Assertions.assertEquals("Value: 1", stringMatrix.get(0, 0));
-            Assertions.assertEquals("Value: 4", stringMatrix.get(1, 1));
-        }
-
-        @Test
-        public void testMapToObj_Shape2By2() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            Matrix<String> result = m.mapToObj(x -> "val:" + x, String.class);
-            assertEquals("val:1", result.get(0, 0));
-            assertEquals("val:4", result.get(1, 1));
-        }
-
-        @Test
         public void testMapToObj_Shape2By2_AddsStringPrefixToEveryCell() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
             Matrix<String> mapped = m.mapToObj(val -> "V" + val, String.class);
@@ -2616,14 +2246,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertEquals(20, mapped.get(0, 1));
             assertEquals(30, mapped.get(1, 0));
             assertEquals(40, mapped.get(1, 1));
-        }
-
-        @Test
-        public void testMapToObj_Shape2By2_AddsStringPrefixToFirstRow() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            Matrix<String> stringMatrix = m.mapToObj(val -> "B" + val, String.class);
-            assertEquals("B1", stringMatrix.get(0, 0));
-            assertEquals("B2", stringMatrix.get(0, 1));
         }
     }
 
@@ -2678,20 +2300,6 @@ class ByteMatrixTest extends MatrixTestSupport {
     class CopyFromTests {
 
         @Test
-        public void testCopyFrom() {
-            byte[][] a = { { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 } };
-            ByteMatrix matrix = ByteMatrix.wrap(a);
-
-            byte[][] b = { { 1, 2 }, { 3, 4 } };
-            matrix.copyFrom(b);
-            Assertions.assertEquals(1, matrix.get(0, 0));
-            Assertions.assertEquals(2, matrix.get(0, 1));
-            Assertions.assertEquals(3, matrix.get(1, 0));
-            Assertions.assertEquals(4, matrix.get(1, 1));
-            Assertions.assertEquals(0, matrix.get(2, 2)); // unchanged
-        }
-
-        @Test
         public void testCopyFromWithIndices() {
             byte[][] a = { { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 } };
             ByteMatrix matrix = ByteMatrix.wrap(a);
@@ -2704,18 +2312,6 @@ class ByteMatrixTest extends MatrixTestSupport {
 
             Assertions.assertThrows(IndexOutOfBoundsException.class, () -> matrix.copyFrom(-1, 0, b));
             Assertions.assertThrows(IndexOutOfBoundsException.class, () -> matrix.copyFrom(0, -1, b));
-        }
-
-        @Test
-        public void testCopyFrom_Shape3By3() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 } });
-            byte[][] patch = { { 1, 2 }, { 3, 4 } };
-            m.copyFrom(patch);
-            assertEquals(1, m.get(0, 0));
-            assertEquals(2, m.get(0, 1));
-            assertEquals(3, m.get(1, 0));
-            assertEquals(4, m.get(1, 1));
-            assertEquals(0, m.get(2, 2)); // unchanged
         }
 
         @Test
@@ -2739,15 +2335,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testCopyFrom_WithOffset() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 } });
-            m.copyFrom(1, 1, new byte[][] { { 1, 2 }, { 3, 4 } });
-            assertEquals(0, m.get(0, 0));
-            assertEquals(1, m.get(1, 1));
-            assertEquals(4, m.get(2, 2));
-        }
-
-        @Test
         public void testCopyFrom_WithPartialArray() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 } });
             m.copyFrom(0, 0, new byte[][] { { 1, 2 } });
@@ -2755,17 +2342,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertEquals(2, m.get(0, 1));
             assertEquals(0, m.get(0, 2));
             assertEquals(0, m.get(1, 0));
-        }
-
-        @Test
-        public void testCopyFrom_Shape2By2_PreservesCellsOutsideCopiedRegion() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[3][3]);
-            m.copyFrom(new byte[][] { { 1, 2 }, { 3, 4 } });
-            assertEquals(1, m.get(0, 0));
-            assertEquals(2, m.get(0, 1));
-            assertEquals(3, m.get(1, 0));
-            assertEquals(4, m.get(1, 1));
-            assertEquals(0, m.get(2, 2));
         }
 
         @Test
@@ -2799,6 +2375,7 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertEquals(3, m.get(1, 0));
             assertEquals(4, m.get(1, 1));
             assertEquals(0, m.get(2, 0));
+            assertEquals(0, m.get(2, 2));
         }
 
         @Test
@@ -2819,13 +2396,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             m.copyFrom(new byte[0][0]);
             assertEquals(1, m.get(0, 0));
             assertEquals(4, m.get(1, 1));
-        }
-
-        @Test
-        public void testCopyFrom_OutOfBounds() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            byte[][] patch = { { 1, 2 }, { 3, 4 } };
-            assertThrows(IndexOutOfBoundsException.class, () -> m.copyFrom(-1, 0, patch));
         }
 
         @Test
@@ -2862,60 +2432,12 @@ class ByteMatrixTest extends MatrixTestSupport {
             Assertions.assertEquals(matrix.rowCount(), copy.rowCount());
             Assertions.assertEquals(matrix.columnCount(), copy.columnCount());
             Assertions.assertEquals(1, copy.get(0, 0));
+            Assertions.assertEquals(2, copy.get(0, 1));
             Assertions.assertEquals(4, copy.get(1, 1));
 
             copy.set(0, 0, (byte) 9);
             Assertions.assertEquals(1, matrix.get(0, 0)); // original unchanged
-        }
-
-        @Test
-        public void testCopy_Shape2By2() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            ByteMatrix copy = m.copy();
-            assertEquals(m.rowCount(), copy.rowCount());
-            assertEquals(m.columnCount(), copy.columnCount());
-            assertEquals(1, copy.get(0, 0));
-
-            // Modify copy shouldn't affect original
-            copy.set(0, 0, (byte) 99);
-            assertEquals(1, m.get(0, 0));
-            assertEquals(99, copy.get(0, 0));
-        }
-
-        @Test
-        public void testCopy_Shape2By2_FirstRowAndIndependentStorage() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            ByteMatrix copy = m.copy();
-            assertEquals(2, copy.rowCount());
-            assertEquals(2, copy.columnCount());
-            assertEquals(1, copy.get(0, 0));
-            assertEquals(2, copy.get(0, 1));
-            copy.set(0, 0, (byte) 99);
-            assertEquals(1, m.get(0, 0));
-        }
-
-        @Test
-        public void testCopy_ResultMutationPreservesSource() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            ByteMatrix copy = m.copy();
-            assertEquals(2, copy.rowCount());
-            assertEquals(2, copy.columnCount());
-            assertEquals(1, copy.get(0, 0));
-            assertEquals(2, copy.get(0, 1));
-            copy.set(0, 0, (byte) 10);
-            assertEquals(1, m.get(0, 0));
-        }
-
-        @Test
-        public void testCopy_Shape2By2_DimensionsAndIndependentStorage() {
-            ByteMatrix original = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            ByteMatrix copy = original.copy();
-            assertEquals(original.rowCount(), copy.rowCount());
-            assertEquals(original.columnCount(), copy.columnCount());
-            assertEquals(1, copy.get(0, 0));
-            // Modify copy
-            copy.set(0, 0, (byte) 99);
-            assertEquals(1, original.get(0, 0)); // Original unchanged
+            Assertions.assertEquals(9, copy.get(0, 0));
         }
 
         @Test
@@ -3053,8 +2575,6 @@ class ByteMatrixTest extends MatrixTestSupport {
     @Nested
     class CopyRegionTests {
 
-        // An empty row slice keeps the column count (0 x N) and an empty column slice keeps the row
-        // count (N x 0); only an empty range in BOTH dimensions collapses to 0 x 0.
         @Test
         public void testCopyRegion() {
             byte[][] a = { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } };
@@ -3070,16 +2590,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testCopyRegion_Shape3By3() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            ByteMatrix submatrix = m.copyRegion(0, 2, 1, 3);
-            assertEquals(2, submatrix.rowCount());
-            assertEquals(2, submatrix.columnCount());
-            assertEquals(2, submatrix.get(0, 0));
-            assertEquals(6, submatrix.get(1, 1));
-        }
-
-        @Test
         public void testCopyRegion_Shape3By3_LowerRightRegion() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
             ByteMatrix copy = m.copyRegion(1, 3, 1, 3);
@@ -3089,16 +2599,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertEquals(6, copy.get(0, 1));
             assertEquals(8, copy.get(1, 0));
             assertEquals(9, copy.get(1, 1));
-        }
-
-        @Test
-        public void testCopyRegion_Shape3By3_UpperRightRegion() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            ByteMatrix copy = m.copyRegion(0, 2, 1, 3);
-            assertEquals(2, copy.rowCount());
-            assertEquals(2, copy.columnCount());
-            assertEquals(2, copy.get(0, 0)); // From (0,1)
-            assertEquals(3, copy.get(0, 1)); // From (0,2)
         }
 
         @Test
@@ -3167,20 +2667,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testResize_Expand() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            ByteMatrix resized = m.resize(3, 3);
-            assertEquals(3, resized.rowCount());
-            assertEquals(3, resized.columnCount());
-            assertEquals(1, resized.get(0, 0));
-            assertEquals(2, resized.get(0, 1));
-            assertEquals(0, resized.get(0, 2));
-            assertEquals(3, resized.get(1, 0));
-            assertEquals(0, resized.get(2, 0));
-            assertEquals(0, resized.get(2, 2));
-        }
-
-        @Test
         public void testResize_Shrink() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
             ByteMatrix resized = m.resize(2, 2);
@@ -3238,7 +2724,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             Assertions.assertThrows(IllegalArgumentException.class, () -> matrix.resize(2, -1, (byte) 0));
         }
 
-        // New cells are 0
         @Test
         public void testResize_Larger() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
@@ -3250,7 +2735,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertEquals(0, extended.get(3, 3)); // new cells are 0
         }
 
-        // Check new values
         @Test
         public void testResize_WithDefaultValue_Shape2By2() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
@@ -3293,16 +2777,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertEquals(2, extended.columnCount());
             assertEquals(1, extended.get(0, 0));
             assertEquals(2, extended.get(0, 1));
-        }
-
-        // Result: [[9, 9, 9, 9, 9, 9], [9, 9, 1, 2, 9, 9], [9, 9, 9, 9, 9, 9]]
-        @Test
-        public void testResize_TwoParamsWithDefault() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            ByteMatrix extended = m.resize(3, 3, (byte) 9);
-            assertEquals(3, extended.rowCount());
-            assertEquals(3, extended.columnCount());
-            assertEquals(9, extended.get(2, 2));
         }
 
         @Test
@@ -3432,26 +2906,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertEquals(7, extended.get(0, 0));
         }
 
-        // matrix is now: [[3, 2, 1], [6, 5, 4]]
-        @Test
-        public void testPad_FourParams() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            ByteMatrix extended = m.pad(1, 1, 1, 1);
-            assertEquals(4, extended.rowCount());
-            assertEquals(4, extended.columnCount());
-            assertEquals(1, extended.get(1, 1));
-        }
-
-        @Test
-        public void testPad_FourParamsWithDefault() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            ByteMatrix extended = m.pad(1, 1, 1, 1, (byte) 9);
-            assertEquals(4, extended.rowCount());
-            assertEquals(4, extended.columnCount());
-            assertEquals(9, extended.get(0, 0));
-            assertEquals(9, extended.get(3, 3));
-        }
-
         @Test
         public void testPad_Default() {
             ByteMatrix matrix = ByteMatrix.wrap(new byte[][] { { 1, 2 } });
@@ -3518,18 +2972,6 @@ class ByteMatrixTest extends MatrixTestSupport {
     class FlipHorizontallyInPlaceTests {
 
         @Test
-        public void testReverseH() {
-            byte[][] a = { { 1, 2, 3 }, { 4, 5, 6 } };
-            ByteMatrix matrix = ByteMatrix.wrap(a);
-
-            matrix.flipHorizontallyInPlace();
-            Assertions.assertEquals(3, matrix.get(0, 0));
-            Assertions.assertEquals(2, matrix.get(0, 1));
-            Assertions.assertEquals(1, matrix.get(0, 2));
-            Assertions.assertEquals(6, matrix.get(1, 0));
-        }
-
-        @Test
         public void testFlipHorizontallyInPlace_Shape2By3_ArrayValues() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 } });
             m.flipHorizontallyInPlace();
@@ -3543,18 +2985,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             m.flipHorizontallyInPlace();
             assertEquals(2, m.get(0, 0));
             assertEquals(1, m.get(0, 1));
-        }
-
-        @Test
-        public void testFlipInPlaceHorizontally() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            m.flipHorizontallyInPlace();
-            assertEquals(3, m.get(0, 0));
-            assertEquals(2, m.get(0, 1));
-            assertEquals(1, m.get(0, 2));
-            assertEquals(6, m.get(1, 0));
-            assertEquals(5, m.get(1, 1));
-            assertEquals(4, m.get(1, 2));
         }
 
         @Test
@@ -3574,102 +3004,7 @@ class ByteMatrixTest extends MatrixTestSupport {
     }
 
     @Nested
-    class FlipVerticallyInPlaceTests {
-
-        @Test
-        public void testReverseV() {
-            byte[][] a = { { 1, 2 }, { 3, 4 }, { 5, 6 } };
-            ByteMatrix matrix = ByteMatrix.wrap(a);
-
-            matrix.flipVerticallyInPlace();
-            Assertions.assertEquals(5, matrix.get(0, 0));
-            Assertions.assertEquals(6, matrix.get(0, 1));
-            Assertions.assertEquals(3, matrix.get(1, 0));
-            Assertions.assertEquals(1, matrix.get(2, 0));
-        }
-
-        @Test
-        public void testFlipVerticallyInPlace_Shape2By2() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            m.flipVerticallyInPlace();
-            assertEquals(3, m.get(0, 0));
-            assertEquals(4, m.get(0, 1));
-            assertEquals(1, m.get(1, 0));
-            assertEquals(2, m.get(1, 1));
-        }
-
-        @Test
-        public void testFlipVerticallyInPlace_Shape3By2_ArrayValues() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
-            m.flipVerticallyInPlace();
-            assertArrayEquals(new byte[] { 5, 3, 1 }, m.columnCopy(0));
-            assertArrayEquals(new byte[] { 6, 4, 2 }, m.columnCopy(1));
-        }
-
-        @Test
-        public void testFlipVerticallyInPlace() {
-            ByteMatrix matrix = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
-            matrix.flipVerticallyInPlace();
-            // matrix is now: [[5, 6], [3, 4], [1, 2]]
-            assertArrayEquals(new byte[] { 5, 6 }, matrix.rowView(0));
-            assertArrayEquals(new byte[] { 3, 4 }, matrix.rowView(1));
-            assertArrayEquals(new byte[] { 1, 2 }, matrix.rowView(2));
-        }
-
-        @Test
-        public void testFlipInPlaceVertically() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
-            m.flipVerticallyInPlace();
-            assertEquals(5, m.get(0, 0));
-            assertEquals(6, m.get(0, 1));
-            assertEquals(3, m.get(1, 0));
-            assertEquals(4, m.get(1, 1));
-            assertEquals(1, m.get(2, 0));
-            assertEquals(2, m.get(2, 1));
-        }
-
-        @Test
-        public void testFlipVerticallyInPlace_SingleColumn() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1 }, { 2 }, { 3 } });
-            m.flipVerticallyInPlace();
-            assertArrayEquals(new byte[] { 3, 2, 1 }, m.columnCopy(0));
-        }
-
-        @Test
-        public void testFlipInPlaceVertically_SingleRow() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 } });
-            m.flipVerticallyInPlace();
-            assertEquals(1, m.get(0, 0));
-            assertEquals(2, m.get(0, 1));
-            assertEquals(3, m.get(0, 2));
-        }
-    }
-
-    @Nested
     class FlipHorizontallyTests {
-
-        @Test
-        public void testFlipH() {
-            byte[][] a = { { 1, 2, 3 }, { 4, 5, 6 } };
-            ByteMatrix matrix = ByteMatrix.wrap(a);
-
-            ByteMatrix flipped = matrix.flipHorizontally();
-            Assertions.assertEquals(3, flipped.get(0, 0));
-            Assertions.assertEquals(1, flipped.get(0, 2));
-            Assertions.assertEquals(1, matrix.get(0, 0)); // original unchanged
-        }
-
-        @Test
-        public void testFlipHorizontally_Shape2By3() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            ByteMatrix flipped = m.flipHorizontally();
-            assertEquals(3, flipped.get(0, 0));
-            assertEquals(2, flipped.get(0, 1));
-            assertEquals(1, flipped.get(0, 2));
-
-            // Original unchanged
-            assertEquals(1, m.get(0, 0));
-        }
 
         @Test
         public void testFlipHorizontally_Shape2By3_IndependentStorage_ArrayValues() {
@@ -3680,6 +3015,7 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertArrayEquals(new byte[] { 3, 2, 1 }, flipped.rowView(0));
             assertArrayEquals(new byte[] { 6, 5, 4 }, flipped.rowView(1));
             assertNotSame(m, flipped);
+            assertEquals(1, m.get(0, 0));
         }
 
         @Test
@@ -3693,29 +3029,6 @@ class ByteMatrixTest extends MatrixTestSupport {
 
     @Nested
     class FlipVerticallyTests {
-
-        @Test
-        public void testFlipVertically() {
-            byte[][] a = { { 1, 2 }, { 3, 4 }, { 5, 6 } };
-            ByteMatrix matrix = ByteMatrix.wrap(a);
-
-            ByteMatrix flipped = matrix.flipVertically();
-            Assertions.assertEquals(5, flipped.get(0, 0));
-            Assertions.assertEquals(1, flipped.get(2, 0));
-            Assertions.assertEquals(1, matrix.get(0, 0)); // original unchanged
-        }
-
-        @Test
-        public void testFlipVertically_Shape3By2() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
-            ByteMatrix flipped = m.flipVertically();
-            assertEquals(5, flipped.get(0, 0));
-            assertEquals(3, flipped.get(1, 0));
-            assertEquals(1, flipped.get(2, 0));
-
-            // Original unchanged
-            assertEquals(1, m.get(0, 0));
-        }
 
         @Test
         public void testFlipVertically_Shape2By2() {
@@ -3737,6 +3050,7 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertArrayEquals(new byte[] { 5, 3, 1 }, flipped.columnCopy(0));
             assertArrayEquals(new byte[] { 6, 4, 2 }, flipped.columnCopy(1));
             assertNotSame(m, flipped);
+            assertEquals(1, m.get(0, 0));
         }
     }
 
@@ -3755,18 +3069,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             Assertions.assertEquals(1, rotated.get(0, 1));
             Assertions.assertEquals(4, rotated.get(1, 0));
             Assertions.assertEquals(2, rotated.get(1, 1));
-        }
-
-        @Test
-        public void testRotate90_Shape2By2() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            ByteMatrix rotated = m.rotate90();
-            assertEquals(2, rotated.rowCount());
-            assertEquals(2, rotated.columnCount());
-            assertEquals(3, rotated.get(0, 0));
-            assertEquals(1, rotated.get(0, 1));
-            assertEquals(4, rotated.get(1, 0));
-            assertEquals(2, rotated.get(1, 1));
         }
 
         @Test
@@ -3793,18 +3095,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             Assertions.assertEquals(3, rotated.get(0, 1));
             Assertions.assertEquals(2, rotated.get(1, 0));
             Assertions.assertEquals(1, rotated.get(1, 1));
-        }
-
-        @Test
-        public void testRotate180_Shape2By2() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            ByteMatrix rotated = m.rotate180();
-            assertEquals(2, rotated.rowCount());
-            assertEquals(2, rotated.columnCount());
-            assertEquals(4, rotated.get(0, 0));
-            assertEquals(3, rotated.get(0, 1));
-            assertEquals(2, rotated.get(1, 0));
-            assertEquals(1, rotated.get(1, 1));
         }
 
         @Test
@@ -3837,36 +3127,10 @@ class ByteMatrixTest extends MatrixTestSupport {
             Assertions.assertEquals(1, rotated.get(1, 0));
             Assertions.assertEquals(3, rotated.get(1, 1));
         }
-
-        @Test
-        public void testRotate270_Shape2By2() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            ByteMatrix rotated = m.rotate270();
-            assertEquals(2, rotated.rowCount());
-            assertEquals(2, rotated.columnCount());
-            assertEquals(2, rotated.get(0, 0));
-            assertEquals(4, rotated.get(0, 1));
-            assertEquals(1, rotated.get(1, 0));
-            assertEquals(3, rotated.get(1, 1));
-        }
     }
 
     @Nested
     class TransposeTests {
-
-        @Test
-        public void testTranspose() {
-            byte[][] a = { { 1, 2, 3 }, { 4, 5, 6 } };
-            ByteMatrix matrix = ByteMatrix.wrap(a);
-
-            ByteMatrix transposed = matrix.transpose();
-            Assertions.assertEquals(3, transposed.rowCount());
-            Assertions.assertEquals(2, transposed.columnCount());
-            Assertions.assertEquals(1, transposed.get(0, 0));
-            Assertions.assertEquals(4, transposed.get(0, 1));
-            Assertions.assertEquals(2, transposed.get(1, 0));
-            Assertions.assertEquals(5, transposed.get(1, 1));
-        }
 
         @Test
         public void testTranspose_Shape2By3() {
@@ -4081,13 +3345,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertThrows(IllegalArgumentException.class, () -> m.repeatElements(1, 0));
         }
 
-        @Test
-        public void testRepeatElements_InvalidRepeats() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1 } });
-            assertThrows(IllegalArgumentException.class, () -> m.repeatElements(0, 1));
-            assertThrows(IllegalArgumentException.class, () -> m.repeatElements(1, 0));
-        }
-
         @ParameterizedTest
         @CsvSource({ "2147483647, 1", "1, 2147483647" })
         public void testRepeatElements_RejectsOverflowBeforeAllocation(final int rows, final int columns) {
@@ -4139,25 +3396,17 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRepeatMatrix_Shape2By2_LastTileCorner() {
+        public void testRepeatMatrix_TwoByTwoTilingAndTileBoundaries() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
             ByteMatrix repeated = m.repeatMatrix(2, 2);
             assertEquals(4, repeated.rowCount());
             assertEquals(4, repeated.columnCount());
             assertEquals(1, repeated.get(0, 0));
             assertEquals(2, repeated.get(0, 1));
-            assertEquals(4, repeated.get(3, 3));
-        }
-
-        @Test
-        public void testRepeatMatrix_TwoByTwoTiling() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            ByteMatrix repeated = m.repeatMatrix(2, 2);
-            assertEquals(4, repeated.rowCount());
-            assertEquals(4, repeated.columnCount());
-            assertEquals(1, repeated.get(0, 0));
-            assertEquals(2, repeated.get(0, 1));
+            assertEquals(1, repeated.get(2, 0));
+            assertEquals(2, repeated.get(2, 1));
             assertEquals(1, repeated.get(2, 2));
+            assertEquals(4, repeated.get(3, 3));
         }
 
         @Test
@@ -4177,18 +3426,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertEquals(ByteMatrix.wrap(new byte[][] { { (byte) 1, (byte) 2, (byte) 1, (byte) 2 }, { (byte) 3, (byte) 4, (byte) 3, (byte) 4 } }), repeated);
             repeated.set(0, 0, (byte) 3);
             assertEquals((byte) 1, matrix.get(0, 0));
-        }
-
-        @Test
-        public void testRepeatMatrix_Shape2By2_VerticalTileBoundary() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            ByteMatrix result = m.repeatMatrix(2, 2);
-            assertEquals(4, result.rowCount());
-            assertEquals(4, result.columnCount());
-            assertEquals(1, result.get(0, 0));
-            assertEquals(2, result.get(0, 1));
-            assertEquals(1, result.get(2, 0));
-            assertEquals(2, result.get(2, 1));
         }
 
         @Test
@@ -4239,13 +3476,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertThrows(IllegalArgumentException.class, () -> m.repeatMatrix(1, 0));
         }
 
-        @Test
-        public void testRepeatMatrix_InvalidRepeats() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1 } });
-            assertThrows(IllegalArgumentException.class, () -> m.repeatMatrix(0, 1));
-            assertThrows(IllegalArgumentException.class, () -> m.repeatMatrix(1, 0));
-        }
-
         @ParameterizedTest
         @CsvSource({ "2147483647, 1", "1, 2147483647" })
         public void testRepeatMatrix_RejectsOverflowBeforeAllocation(final int rows, final int columns) {
@@ -4284,18 +3514,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testFlatten_Shape2By2_EveryListElement() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            ByteList flat = m.flatten();
-            assertEquals(4, flat.size());
-            assertEquals(1, flat.get(0));
-            assertEquals(2, flat.get(1));
-            assertEquals(3, flat.get(2));
-            assertEquals(4, flat.get(3));
-        }
-
-        // ByteMatrix.java: System.out.println(matrix.toString());   // Output: [[1, 2], [3, 4]]
-        @Test
         public void testFlatten_SquareRowMajorValues() {
             ByteMatrix matrix = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
             ByteList list = matrix.flatten();
@@ -4312,13 +3530,7 @@ class ByteMatrixTest extends MatrixTestSupport {
             ByteMatrix empty = ByteMatrix.empty();
             ByteList flat = empty.flatten();
             assertTrue(flat.isEmpty());
-        }
-
-        @Test
-        public void testFlatten_EmptyMatrix() {
-            ByteMatrix m = ByteMatrix.empty();
-            ByteList flattened = m.flatten();
-            assertEquals(0, flattened.size());
+            assertEquals(0, flat.size());
         }
     }
 
@@ -4450,13 +3662,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testStackVertically_DifferentCols() {
-            ByteMatrix m1 = ByteMatrix.wrap(new byte[][] { { 1, 2 } });
-            ByteMatrix m2 = ByteMatrix.wrap(new byte[][] { { 3, 4, 5 } });
-            assertThrows(IllegalArgumentException.class, () -> m1.stackVertically(m2));
-        }
-
-        @Test
         public void testByteMatrixStackAndMultiplyRejectNullMatrix() {
             ByteMatrix matrix = ByteMatrix.wrap(new byte[][] { { 1, 2 } });
             assertThrows(IllegalArgumentException.class, () -> matrix.stackVertically(null));
@@ -4535,13 +3740,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testStackHorizontally_InvalidRows() {
-            ByteMatrix m1 = ByteMatrix.wrap(new byte[][] { { 1 } });
-            ByteMatrix m2 = ByteMatrix.wrap(new byte[][] { { 2 }, { 3 } });
-            assertThrows(IllegalArgumentException.class, () -> m1.stackHorizontally(m2));
-        }
-
-        @Test
         public void testStackHorizontally_RejectsLogicalWidthOverflowWithoutAllocation() {
             final var huge = ByteMatrix.wrap(new byte[0][0]).resize(0, Integer.MAX_VALUE);
             final var extra = ByteMatrix.wrap(new byte[0][0]).resize(0, 1);
@@ -4577,17 +3775,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertThrows(IllegalArgumentException.class, () -> m1.add(m2));
         }
 
-        @Test
-        public void testAdd_Shape2By2_EveryCellSum() {
-            ByteMatrix m1 = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            ByteMatrix m2 = ByteMatrix.wrap(new byte[][] { { 5, 6 }, { 7, 8 } });
-            ByteMatrix result = m1.add(m2);
-            assertEquals(6, result.get(0, 0));
-            assertEquals(8, result.get(0, 1));
-            assertEquals(10, result.get(1, 0));
-            assertEquals(12, result.get(1, 1));
-        }
-
         @ParameterizedTest
         @EnumSource(value = ParallelMode.class, names = { "FORCE_OFF", "FORCE_ON" })
         public void testAdd_ExplicitModesPreserveBothOperands(final ParallelMode mode) {
@@ -4616,6 +3803,81 @@ class ByteMatrixTest extends MatrixTestSupport {
     }
 
     @Nested
+    class AddWidenedTests {
+
+        @ParameterizedTest
+        @EnumSource(value = ParallelMode.class, names = { "FORCE_OFF", "FORCE_ON" })
+        public void testAddWidened_AvoidsByteOverflowInExplicitModes(final ParallelMode mode) {
+            final ByteMatrix maxAndMin = ByteMatrix.wrap(new byte[][] { { Byte.MAX_VALUE, Byte.MIN_VALUE } });
+            final ByteMatrix ones = ByteMatrix.wrap(new byte[][] { { 1, 1 } });
+
+            assertArrayEquals(new int[] { 128, -127 }, under(mode, () -> maxAndMin.addWidened(ones)).rowCopy(0));
+        }
+
+        @Test
+        public void testAddWidened_RejectsNullAndDifferentShape() {
+            final ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 } });
+            assertThrows(IllegalArgumentException.class, () -> m.addWidened(null));
+            assertThrows(IllegalArgumentException.class, () -> m.addWidened(ByteMatrix.wrap(new byte[][] { { 1 } })));
+            assertSame(IntMatrix.empty(), ByteMatrix.empty().addWidened(ByteMatrix.empty()));
+        }
+    }
+
+    @Nested
+    class AddExactTests {
+
+        @Test
+        public void testAddExact_InRangeAndOverflowMessage() {
+            final ByteMatrix maxAndMin = ByteMatrix.wrap(new byte[][] { { Byte.MAX_VALUE, Byte.MIN_VALUE } });
+            final ByteMatrix ones = ByteMatrix.wrap(new byte[][] { { 1, 1 } });
+
+            final ArithmeticException addOverflow = assertThrows(ArithmeticException.class, () -> maxAndMin.addExact(ones));
+            assertEquals("byte overflow: 128", addOverflow.getMessage());
+
+            assertEquals(ByteMatrix.wrap(new byte[][] { { 3, 5 } }),
+                    ByteMatrix.wrap(new byte[][] { { 1, 2 } }).addExact(ByteMatrix.wrap(new byte[][] { { 2, 3 } })));
+        }
+
+        @Test
+        public void testAddExact_MatchesWidenedSumInEveryParallelMode() {
+            final Random rnd = new Random(31);
+            final int[][] shapes = { { 1, 1 }, { 3, 700 }, { 700, 3 }, { 64, 64 }, { 257, 129 }, { 0, 5 }, { 5, 0 } };
+
+            for (final int[] shape : shapes) {
+                // |x| + |y| <= 126, so no sum overflows.
+                final ByteMatrix left = randomMatrix(rnd, shape[0], shape[1], 63);
+                final ByteMatrix right = randomMatrix(rnd, shape[0], shape[1], 63);
+                final IntMatrix sums = left.addWidened(right);
+
+                for (final ParallelMode mode : ParallelMode.values()) {
+                    final String label = shape[0] + " x " + shape[1] + " under " + mode;
+                    assertSameCells("addExact " + label, sums, under(mode, () -> left.addExact(right)));
+                    assertEquals(left.add(right), under(mode, () -> left.addExact(right)), label);
+                }
+            }
+
+            for (final ParallelMode mode : ParallelMode.values()) {
+                assertSame(ByteMatrix.empty(), under(mode, () -> ByteMatrix.empty().addExact(ByteMatrix.empty())), mode.toString());
+            }
+        }
+
+        @ParameterizedTest
+        @EnumSource(ParallelMode.class)
+        public void testAddExact_ReportsOnlyOverflowInEveryParallelMode(final ParallelMode mode) {
+            final byte[][] maxData = new byte[300][300];
+            maxData[250][299] = Byte.MAX_VALUE;
+            final ByteMatrix max = ByteMatrix.wrap(maxData);
+            final ByteMatrix ones = filled(300, 300, (byte) 1);
+
+            final ArithmeticException sum = assertThrows(ArithmeticException.class, () -> under(mode, () -> max.addExact(ones)), mode.toString());
+            assertEquals("byte overflow: 128", sum.getMessage(), mode.toString());
+            // The inputs are untouched.
+            assertEquals(Byte.MAX_VALUE, max.get(250, 299), mode.toString());
+            assertEquals((byte) 0, max.get(0, 0), mode.toString());
+        }
+    }
+
+    @Nested
     class SubtractTests {
 
         @Test
@@ -4635,26 +3897,11 @@ class ByteMatrixTest extends MatrixTestSupport {
             Assertions.assertThrows(IllegalArgumentException.class, () -> matrixA.subtract(differentShape));
         }
 
-        // Regression: matrixMultiply must build its result via ByteMatrix.wrap(result) (not the raw
-        // constructor) so an empty product yields the shared EMPTY singleton, and must call
-        // checkNonNegativeShape before allocation for consistency with the other
-        // result-allocating methods (resize/reshape/transpose/rotate).
         @Test
         public void testSubtract_DifferentDimensions() {
             ByteMatrix m1 = ByteMatrix.wrap(new byte[][] { { 5, 6 }, { 7, 8 } });
             ByteMatrix m2 = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 } });
             assertThrows(IllegalArgumentException.class, () -> m1.subtract(m2));
-        }
-
-        @Test
-        public void testSubtract_Shape2By2_EveryCellDifference() {
-            ByteMatrix m1 = ByteMatrix.wrap(new byte[][] { { 5, 6 }, { 7, 8 } });
-            ByteMatrix m2 = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            ByteMatrix result = m1.subtract(m2);
-            assertEquals(4, result.get(0, 0));
-            assertEquals(4, result.get(0, 1));
-            assertEquals(4, result.get(1, 0));
-            assertEquals(4, result.get(1, 1));
         }
 
         @ParameterizedTest
@@ -4675,6 +3922,27 @@ class ByteMatrixTest extends MatrixTestSupport {
     }
 
     @Nested
+    class SubtractWidenedTests {
+
+        @ParameterizedTest
+        @EnumSource(value = ParallelMode.class, names = { "FORCE_OFF", "FORCE_ON" })
+        public void testSubtractWidened_AvoidsByteOverflowInExplicitModes(final ParallelMode mode) {
+            final ByteMatrix maxAndMin = ByteMatrix.wrap(new byte[][] { { Byte.MAX_VALUE, Byte.MIN_VALUE } });
+            final ByteMatrix ones = ByteMatrix.wrap(new byte[][] { { 1, 1 } });
+
+            assertArrayEquals(new int[] { 126, -129 }, under(mode, () -> maxAndMin.subtractWidened(ones)).rowCopy(0));
+        }
+
+        @Test
+        public void testSubtractWidened_RejectsNullAndDifferentShape() {
+            final ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 } });
+            assertThrows(IllegalArgumentException.class, () -> m.subtractWidened(null));
+            assertThrows(IllegalArgumentException.class, () -> m.subtractWidened(ByteMatrix.wrap(new byte[][] { { 1 } })));
+            assertSame(IntMatrix.empty(), ByteMatrix.empty().subtractWidened(ByteMatrix.empty()));
+        }
+    }
+
+    @Nested
     class SubtractExactTests {
 
         @Test
@@ -4683,6 +3951,53 @@ class ByteMatrixTest extends MatrixTestSupport {
             final var right = ByteMatrix.wrap(new byte[][] { { (byte) 1, (byte) 2, (byte) 3 }, { (byte) 4, (byte) 5, (byte) 6 } });
             assertEquals(ByteMatrix.wrap(new byte[][] { { (byte) 6, (byte) 6, (byte) 6 }, { (byte) 6, (byte) 6, (byte) 6 } }), left.subtractExact(right));
             assertEquals(ByteMatrix.wrap(new byte[][] { { (byte) 7, (byte) 8, (byte) 9 }, { (byte) 10, (byte) 11, (byte) 12 } }), left);
+        }
+
+        @Test
+        public void testSubtractExact_UnderflowMessage() {
+            final ByteMatrix maxAndMin = ByteMatrix.wrap(new byte[][] { { Byte.MAX_VALUE, Byte.MIN_VALUE } });
+            final ByteMatrix ones = ByteMatrix.wrap(new byte[][] { { 1, 1 } });
+
+            final ArithmeticException subtractOverflow = assertThrows(ArithmeticException.class, () -> maxAndMin.subtractExact(ones));
+            assertEquals("byte overflow: -129", subtractOverflow.getMessage());
+        }
+
+        @Test
+        public void testSubtractExact_MatchesWidenedDifferenceInEveryParallelMode() {
+            final Random rnd = new Random(31);
+            final int[][] shapes = { { 1, 1 }, { 3, 700 }, { 700, 3 }, { 64, 64 }, { 257, 129 }, { 0, 5 }, { 5, 0 } };
+
+            for (final int[] shape : shapes) {
+                // |x| + |y| <= 126, so no difference overflows.
+                final ByteMatrix left = randomMatrix(rnd, shape[0], shape[1], 63);
+                final ByteMatrix right = randomMatrix(rnd, shape[0], shape[1], 63);
+                final IntMatrix differences = left.subtractWidened(right);
+
+                for (final ParallelMode mode : ParallelMode.values()) {
+                    final String label = shape[0] + " x " + shape[1] + " under " + mode;
+                    assertSameCells("subtractExact " + label, differences, under(mode, () -> left.subtractExact(right)));
+                    assertEquals(left.subtract(right), under(mode, () -> left.subtractExact(right)), label);
+                }
+            }
+
+            for (final ParallelMode mode : ParallelMode.values()) {
+                assertSame(ByteMatrix.empty(), under(mode, () -> ByteMatrix.empty().subtractExact(ByteMatrix.empty())), mode.toString());
+            }
+        }
+
+        @ParameterizedTest
+        @EnumSource(ParallelMode.class)
+        public void testSubtractExact_ReportsOnlyOverflowInEveryParallelMode(final ParallelMode mode) {
+            final byte[][] minData = new byte[300][300];
+            minData[250][299] = Byte.MIN_VALUE;
+            final ByteMatrix min = ByteMatrix.wrap(minData);
+            final ByteMatrix ones = filled(300, 300, (byte) 1);
+
+            final ArithmeticException difference = assertThrows(ArithmeticException.class, () -> under(mode, () -> min.subtractExact(ones)), mode.toString());
+            assertEquals("byte overflow: -129", difference.getMessage(), mode.toString());
+            // The inputs are untouched.
+            assertEquals(Byte.MIN_VALUE, min.get(250, 299), mode.toString());
+            assertEquals((byte) 0, min.get(0, 0), mode.toString());
         }
     }
 
@@ -4706,18 +4021,6 @@ class ByteMatrixTest extends MatrixTestSupport {
 
             ByteMatrix incompatible = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 } });
             Assertions.assertThrows(IllegalArgumentException.class, () -> matrixA.matrixMultiply(incompatible));
-        }
-
-        @Test
-        public void testMatrixMultiply_Shape2By2() {
-            ByteMatrix m1 = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            ByteMatrix m2 = ByteMatrix.wrap(new byte[][] { { 5, 6 }, { 7, 8 } });
-            ByteMatrix product = m1.matrixMultiply(m2);
-
-            assertEquals(19, product.get(0, 0)); // 1*5 + 2*7
-            assertEquals(22, product.get(0, 1)); // 1*6 + 2*8
-            assertEquals(43, product.get(1, 0)); // 3*5 + 4*7
-            assertEquals(50, product.get(1, 1)); // 3*6 + 4*8
         }
 
         @Test
@@ -4799,17 +4102,34 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertSame(ByteMatrix.empty(), product);
             assertTrue(product.isEmpty());
         }
+
+        @Test
+        public void testMatrixMultiply_WideRightOperandCrossesByteTileThreshold() {
+            final byte[][] wideByteRight = new byte[2][16_500];
+            Arrays.fill(wideByteRight[0], (byte) 2);
+            Arrays.fill(wideByteRight[1], (byte) 3);
+            final ByteMatrix wideByteProduct = ByteMatrix.wrap(new byte[][] { { 5, 7 } }).matrixMultiply(ByteMatrix.wrap(wideByteRight));
+            assertEquals((byte) 31, wideByteProduct.get(0, 0));
+            assertEquals((byte) 31, wideByteProduct.get(0, 16_499));
+        }
     }
 
     @Nested
     class MatrixMultiplyWidenedTests {
 
         @Test
+        public void testMatrixMultiplyWidened_MaxValuesAccumulateInLong() {
+            final ByteMatrix left = ByteMatrix.wrap(new byte[][] { { Byte.MAX_VALUE, Byte.MAX_VALUE } });
+            final ByteMatrix right = ByteMatrix.wrap(new byte[][] { { Byte.MAX_VALUE }, { Byte.MAX_VALUE } });
+            assertEquals(32258L, left.matrixMultiplyWidened(right).get(0, 0));
+        }
+
+        @Test
         public void testMatrixMultiplyWidened_DotProductBeyondIntRangeIsExact() {
             // 140000 * (-128 * -128) = 2_293_760_000 > Integer.MAX_VALUE: the documented long result must not wrap.
             final int n = 140_000;
             final byte[] row = new byte[n];
-            java.util.Arrays.fill(row, Byte.MIN_VALUE);
+            Arrays.fill(row, Byte.MIN_VALUE);
             final ByteMatrix left = ByteMatrix.wrap(new byte[][] { row });
             final ByteMatrix right = left.transpose();
 
@@ -4831,6 +4151,35 @@ class ByteMatrixTest extends MatrixTestSupport {
     @Nested
     class MatrixMultiplyExactTests {
 
+        private static final int[] VECTOR_ROWS = { 2, 15, 16, 17, 100 };
+        private static final int[] VECTOR_INNER = { 255, 256, 257, 4096, 4097, 9000 };
+
+        private static byte[][] fullRangeColumn(final int length, final Random rnd) {
+            final byte[][] column = new byte[length][1];
+
+            for (final byte[] row : column) {
+                row[0] = (byte) rnd.nextInt(256);
+            }
+
+            // Known values where the left rows below are made to reach their target.
+            column[length - 1][0] = 1;
+            return column;
+        }
+
+        /**
+         * Fills a row so that its partial sums leave the byte range and return: each pair of equal factors is followed by its
+         * negation against the same pair of right-hand cells, and the last cell sets the final sum.
+         */
+        private static void fillVectorRow(final byte[] row, final byte[][] column, final int target, final Random rnd) {
+            for (int k = 0; k + 1 < row.length - 1; k += 2) {
+                column[k + 1][0] = column[k][0];
+                row[k] = (byte) (rnd.nextInt(255) - 127);
+                row[k + 1] = (byte) -row[k];
+            }
+
+            row[row.length - 1] = (byte) target;
+        }
+
         @Test
         public void testMatrixMultiplyExact_RejectsIncompatibleInnerDimensions() {
             final var left = ByteMatrix.wrap(new byte[][] { { (byte) 1, (byte) 2 } });
@@ -4839,9 +4188,20 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
+        public void testMatrixMultiplyExact_OverflowAndCancellation() {
+            final ByteMatrix left = ByteMatrix.wrap(new byte[][] { { Byte.MAX_VALUE, Byte.MAX_VALUE } });
+            final ByteMatrix right = ByteMatrix.wrap(new byte[][] { { Byte.MAX_VALUE }, { Byte.MAX_VALUE } });
+            assertThrows(ArithmeticException.class, () -> left.matrixMultiplyExact(right));
+
+            final ByteMatrix cancellationLeft = ByteMatrix.wrap(new byte[][] { { 100, 100 } });
+            final ByteMatrix cancellationRight = ByteMatrix.wrap(new byte[][] { { 1 }, { -1 } });
+            assertEquals((byte) 0, cancellationLeft.matrixMultiplyExact(cancellationRight).get(0, 0));
+        }
+
+        @Test
         public void testMatrixMultiplyWidenedAndExact_MatchNaiveDotProductsOnRandomShapes() {
             // Both kernels accumulate a whole result row at a time (i-k-j); every cell must still equal its own dot product.
-            final java.util.Random random = new java.util.Random(20261027L);
+            final Random random = new Random(20261027L);
 
             for (int trial = 0; trial < 300; trial++) {
                 final int rows = random.nextInt(6);
@@ -4851,7 +4211,7 @@ class ByteMatrixTest extends MatrixTestSupport {
                 final byte[][] left = new byte[rows][inner];
                 final byte[][] right = new byte[inner][cols];
 
-                for (final byte[][] array : java.util.List.of(left, right)) {
+                for (final byte[][] array : List.of(left, right)) {
                     for (final byte[] row : array) {
                         for (int j = 0; j < row.length; j++) {
                             row[j] = small ? (byte) (random.nextInt(7) - 3) : (byte) random.nextInt(256);
@@ -4908,22 +4268,459 @@ class ByteMatrixTest extends MatrixTestSupport {
             // Row 0 is [0, 200]; row 1 is [0, 20000]. Cell (0, 1) is the first finished cell outside the byte range.
             assertEquals("byte overflow: 200", assertThrows(ArithmeticException.class, () -> left.matrixMultiplyExact(right)).getMessage());
         }
+
+        @Test
+        public void testMatrixMultiplyExact_MatchesWidenedProductAndRejectsEveryOutOfRangeCell() {
+            final Random rnd = new Random(31);
+            // Inner dimensions on both sides of the former int-accumulator limit (131,071) and the single-column outer product.
+            final int[][] shapes = { { 1, 1, 1 }, { 3, 1, 5 }, { 4, 2, 3 }, { 7, 17, 9 }, { 30, 40, 50 }, { 2, 131_071, 2 }, { 2, 131_073, 2 } };
+
+            for (final int[] s : shapes) {
+                for (final int bound : new int[] { 1, 4, 128 }) {
+                    final byte[][] x = new byte[s[0]][s[1]];
+                    final byte[][] y = new byte[s[1]][s[2]];
+
+                    for (final byte[] row : x) {
+                        for (int j = 0; j < row.length; j++) {
+                            row[j] = (byte) (rnd.nextInt(2 * bound) - bound);
+                        }
+                    }
+
+                    for (final byte[] row : y) {
+                        for (int j = 0; j < row.length; j++) {
+                            row[j] = (byte) (rnd.nextInt(2 * bound) - bound);
+                        }
+                    }
+
+                    final ByteMatrix left = ByteMatrix.wrap(x);
+                    final ByteMatrix right = ByteMatrix.wrap(y);
+                    final LongMatrix widened = left.matrixMultiplyWidened(right);
+                    boolean inRange = true;
+
+                    for (int i = 0; i < s[0]; i++) {
+                        for (int j = 0; j < s[2]; j++) {
+                            inRange &= widened.get(i, j) == (byte) widened.get(i, j);
+                        }
+                    }
+
+                    final String label = Arrays.toString(s) + " bound " + bound;
+
+                    if (inRange) {
+                        final ByteMatrix exact = left.matrixMultiplyExact(right);
+
+                        for (int i = 0; i < s[0]; i++) {
+                            for (int j = 0; j < s[2]; j++) {
+                                assertEquals(widened.get(i, j), exact.get(i, j), label);
+                            }
+                        }
+                    } else {
+                        assertThrows(ArithmeticException.class, () -> left.matrixMultiplyExact(right), label);
+                    }
+                }
+            }
+        }
+
+        @Test
+        public void testMatrixMultiplyExact_RejectsDotProductThatIntAccumulatorWouldWrapIntoRange() {
+            // 262,144 products of (-128) * (-128) = 2^32, plus 1 * 5: the true dot product is 2^32 + 5, which an int
+            // accumulator would wrap to the in-range value 5.
+            final int n = 262_145;
+            final byte[] leftRow = new byte[n];
+            final byte[][] right = new byte[n][1];
+            Arrays.fill(leftRow, (byte) -128);
+
+            for (final byte[] row : right) {
+                row[0] = (byte) -128;
+            }
+
+            leftRow[n - 1] = 1;
+            right[n - 1][0] = 5;
+
+            final ByteMatrix a = ByteMatrix.wrap(new byte[][] { leftRow });
+            final ByteMatrix b = ByteMatrix.wrap(right);
+
+            assertEquals((1L << 32) + 5, a.matrixMultiplyWidened(b).get(0, 0));
+            final ArithmeticException e = assertThrows(ArithmeticException.class, () -> a.matrixMultiplyExact(b));
+            assertEquals("byte overflow: " + ((1L << 32) + 5), e.getMessage());
+
+            // Partial sums far outside the int range that cancel to an in-range result are accepted.
+            final int h1 = 127 * 1100;
+            final int h2 = 128 * 1100;
+            final byte[] cancellingLeft = new byte[h1 + h2];
+            final byte[][] cancellingRight = new byte[h1 + h2][1];
+            Arrays.fill(cancellingLeft, (byte) -128);
+
+            for (int k = 0; k < h1 + h2; k++) {
+                cancellingRight[k][0] = k < h1 ? (byte) -128 : (byte) 127;
+            }
+
+            assertEquals((byte) 0, ByteMatrix.wrap(new byte[][] { cancellingLeft }).matrixMultiplyExact(ByteMatrix.wrap(cancellingRight)).get(0, 0));
+        }
+
+        @Test
+        public void testMatrixMultiplyExact_JavadocExamplesAndDegenerateShapes() {
+            final ByteMatrix a = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
+            final ByteMatrix b = ByteMatrix.wrap(new byte[][] { { 5, 6 }, { 7, 8 } });
+            final ByteMatrix product = a.matrixMultiplyExact(b);
+            assertEquals((byte) 19, product.get(0, 0));
+            assertEquals((byte) 50, product.get(1, 1));
+
+            final ByteMatrix c = ByteMatrix.wrap(new byte[][] { { 100, -100 } });
+            final ByteMatrix d = ByteMatrix.wrap(new byte[][] { { 2 }, { 2 } });
+            assertEquals((byte) 0, c.matrixMultiplyExact(d).get(0, 0));
+
+            final ByteMatrix big = ByteMatrix.wrap(new byte[][] { { 20 } });
+            assertThrows(ArithmeticException.class, () -> big.matrixMultiplyExact(ByteMatrix.wrap(new byte[][] { { 10 } })));
+
+            // Degenerate shapes.
+            assertSame(ByteMatrix.empty(), ByteMatrix.random(0, 3).matrixMultiplyExact(ByteMatrix.random(3, 0)));
+            assertEquals(0, ByteMatrix.random(0, 3).matrixMultiplyExact(ByteMatrix.random(3, 4)).rowCount());
+            assertEquals(4, ByteMatrix.random(0, 3).matrixMultiplyExact(ByteMatrix.random(3, 4)).columnCount());
+            final ByteMatrix zeros = ByteMatrix.random(2, 0).matrixMultiplyExact(ByteMatrix.random(0, 3));
+            assertEquals(2, zeros.rowCount());
+            assertEquals(3, zeros.columnCount());
+            assertEquals(0, zeros.rowMajorStream().filter(v -> v != 0).count());
+        }
+
+        @Test
+        public void testMatrixMultiplyExact_MatchesWidenedProductInEveryParallelMode() {
+            final Random rnd = new Random(310);
+            // Wide single rows split into column bands and several scratch chunks; inner dimension 1; many narrow rows;
+            // and a few small products that AUTO runs sequentially or on a single worker.
+            final int[][] shapes = { { 1, 1, 1 }, { 1, 7, 40_000 }, { 3, 1, 5_000 }, { 70, 3, 9 }, { 300, 2, 1 }, { 40, 50, 60 }, { 2, 1, 1 } };
+
+            for (final int[] shape : shapes) {
+                // |sum| <= 1 * 1 * 50 = 50, so every product fits in a byte.
+                final ByteMatrix left = randomMatrix(rnd, shape[0], shape[1], 1);
+                final ByteMatrix right = randomMatrix(rnd, shape[1], shape[2], 1);
+                final LongMatrix expected = left.matrixMultiplyWidened(right);
+
+                for (final ParallelMode mode : ParallelMode.values()) {
+                    final String label = shape[0] + " x " + shape[1] + " x " + shape[2] + " under " + mode;
+                    final ByteMatrix actual = under(mode, () -> left.matrixMultiplyExact(right));
+                    assertSameCells(label, expected, actual);
+                    assertEquals(left.matrixMultiply(right), actual, label);
+                }
+            }
+        }
+
+        @ParameterizedTest
+        @EnumSource(ParallelMode.class)
+        public void testMatrixMultiplyExact_AcceptsCancellingPartialSumsAcrossBandsInEveryParallelMode(final ParallelMode mode) {
+            // Every cell is 100 * 2 + 100 * (-1) = 100: its partial sum 200 does not fit in a byte, but the finished dot
+            // product does. The row is wide enough to be split into bands and scratch chunks.
+            final int columns = 40_000;
+            final ByteMatrix left = ByteMatrix.wrap(new byte[][] { { 100, 100 }, { 100, 100 } });
+            final byte[][] rightData = new byte[2][columns];
+            Arrays.fill(rightData[0], (byte) 2);
+            Arrays.fill(rightData[1], (byte) -1);
+            final ByteMatrix right = ByteMatrix.wrap(rightData);
+            final byte[] expectedRow = new byte[columns];
+            Arrays.fill(expectedRow, (byte) 100);
+
+            final ByteMatrix product = under(mode, () -> left.matrixMultiplyExact(right));
+            assertEquals(2, product.rowCount(), mode.toString());
+            assertTrue(Arrays.equals(expectedRow, product.rowView(0)), mode.toString());
+            assertTrue(Arrays.equals(expectedRow, product.rowView(1)), mode.toString());
+        }
+
+        @ParameterizedTest
+        @EnumSource(ParallelMode.class)
+        public void testMatrixMultiplyExact_ReportsOnlyOverflowInEveryParallelMode(final ParallelMode mode) {
+            // Only the last column of every row overflows (100 + 100), in the last band and chunk of the row.
+            final int columns = 40_000;
+            final byte[][] rightData = new byte[2][columns];
+            rightData[0][columns - 1] = 100;
+            rightData[1][columns - 1] = 100;
+            final ByteMatrix left = filled(4, 2, (byte) 1);
+            final ByteMatrix right = ByteMatrix.wrap(rightData);
+            final ByteMatrix outerLeft = ByteMatrix.wrap(new byte[][] { { 1 }, { 100 } });
+            final ByteMatrix outerRight = ByteMatrix.wrap(new byte[][] { { 1, 2 } });
+
+            final ArithmeticException wide = assertThrows(ArithmeticException.class, () -> under(mode, () -> left.matrixMultiplyExact(right)), mode.toString());
+            assertEquals("byte overflow: 200", wide.getMessage(), mode.toString());
+            // Inner dimension 1: only 100 * 2 overflows.
+            final ArithmeticException outer = assertThrows(ArithmeticException.class, () -> under(mode, () -> outerLeft.matrixMultiplyExact(outerRight)),
+                    mode.toString());
+            assertEquals("byte overflow: 200", outer.getMessage(), mode.toString());
+        }
+
+        @Test
+        public void testMatrixMultiplyExact_ParallelOverflowAllocatesOnlyWorkerScratch() {
+            // Every cell is 100 * 2 + 100 * 2 = 400, so no chunk fits and no result row may be allocated. The
+            // result would take 64 MB, whatever the processor count, while the workers' scratch stays within
+            // MATRIX_MULTIPLY_EXACT_SCRATCH_BYTES unless there are so many workers that their 1,024-column chunks (at most 28
+            // bytes a column) take more.
+            final int rows = 64;
+            final int columns = 1 << 20;
+            final long budget = Math.max(Matrices.MATRIX_MULTIPLY_EXACT_SCRATCH_BYTES, Runtime.getRuntime().availableProcessors() * 1024L * 28) + (1 << 20);
+            assumeTrue((long) rows * columns * 1 >= 4 * budget, "too many processors for the result to dwarf the scratch");
+            final ByteMatrix left = filled(rows, 2, (byte) 100);
+            final ByteMatrix right = filled(2, columns, (byte) 2);
+
+            // Warm up so that class loading and compilation are not counted.
+            assertThrows(ArithmeticException.class, () -> under(ParallelMode.FORCE_ON, () -> left.matrixMultiplyExact(right)));
+
+            final ArithmeticException[] thrown = new ArithmeticException[1];
+            final long[] allocated = allocatedBy(
+                    () -> thrown[0] = assertThrows(ArithmeticException.class, () -> under(ParallelMode.FORCE_ON, () -> left.matrixMultiplyExact(right))));
+
+            assertEquals("byte overflow: 400", thrown[0].getMessage());
+
+            if (allocated != null) {
+                assertTrue(allocated[0] < budget, "allocated " + allocated[0] + " bytes; at most " + budget + " expected");
+
+                // The sequential path stays within the budget too, so check that the workers ran: they make the scratch, and
+                // the calling thread makes none (the parallel streams this library uses run tasks on their own threads).
+                if (parallelWorkersAvailable()) {
+                    assertTrue(allocated[1] >= 1024L * Long.BYTES, "the workers allocated " + allocated[1] + " bytes; their scratch expected");
+                }
+            }
+        }
+
+        @Test
+        public void testMatrixMultiplyExact_SequentialWideRowKeepsSumsToOneChunk() {
+            // A row of long sums as wide as the result took 8 bytes a column, so [[1, 1]] by a 2 x 4000000 matrix allocated
+            // 32 MB of sums beside its 4 MB result row (and ran out of a 48 MB heap); the sums are now one chunk of
+            // MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH longs. The first and last cells are in different chunks, and the last one's
+            // partial sum, 2 * 100, leaves the byte range before it cancels.
+            final int columns = 4_000_000;
+            final byte[][] rightData = new byte[2][columns];
+            rightData[0][0] = 2;
+            rightData[1][0] = 3;
+            rightData[0][columns - 1] = (byte) 100;
+            rightData[1][columns - 1] = (byte) -100;
+            final ByteMatrix left = ByteMatrix.wrap(new byte[][] { { 2, 2 } });
+            final ByteMatrix right = ByteMatrix.wrap(rightData);
+            final long budget = (long) columns * 1 + Matrices.MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH * 8L + (1 << 20);
+
+            // Warm up so that class loading and compilation are not counted.
+            under(ParallelMode.FORCE_OFF, () -> left.matrixMultiplyExact(right));
+
+            final ByteMatrix[] product = new ByteMatrix[1];
+            final long[] allocated = allocatedBy(() -> product[0] = under(ParallelMode.FORCE_OFF, () -> left.matrixMultiplyExact(right)));
+
+            assertEquals(1, product[0].rowCount());
+            assertEquals(columns, product[0].columnCount());
+            assertEquals((byte) 10, product[0].get(0, 0));
+            assertEquals((byte) 0, product[0].get(0, columns / 2));
+            assertEquals((byte) 0, product[0].get(0, columns - 1));
+
+            if (allocated != null) {
+                assertTrue(allocated[0] < budget, "allocated " + allocated[0] + " bytes; at most " + budget + " expected");
+            }
+        }
+
+        @Test
+        public void testMatrixMultiplyExact_WideRowsMatchWidenedProductAndReportLastChunkOverflow() {
+            // Wider than MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH, so the sequential product goes a chunk at a time too.
+            final int columns = 3 * Matrices.MATRIX_MULTIPLY_EXACT_MAX_CHUNK_WIDTH + 5;
+            final ByteMatrix left = filled(3, 2, (byte) 2);
+            final byte[][] rightData = new byte[2][columns];
+            final Random rnd = new Random(3_100);
+
+            for (int j = 0; j < columns; j++) {
+                rightData[0][j] = (byte) (rnd.nextInt(41) - 20);
+                rightData[1][j] = (byte) (rnd.nextInt(41) - 20);
+            }
+
+            // The last cell's partial sum, 2 * 100, leaves the byte range and its dot product does not.
+            rightData[0][columns - 1] = (byte) 100;
+            rightData[1][columns - 1] = (byte) -73;
+            final ByteMatrix right = ByteMatrix.wrap(rightData);
+            final LongMatrix expected = left.matrixMultiplyWidened(right);
+
+            for (final ParallelMode mode : ParallelMode.values()) {
+                assertSameCells("wide rows under " + mode, expected, under(mode, () -> left.matrixMultiplyExact(right)));
+            }
+
+            // Only the last cell of every row overflows (2 * 100 + 2 * 100), in the last chunk.
+            final byte[][] overflowData = { new byte[columns], new byte[columns] };
+            overflowData[0][columns - 1] = (byte) 100;
+            overflowData[1][columns - 1] = (byte) 100;
+            final ByteMatrix overflowRight = ByteMatrix.wrap(overflowData);
+
+            for (final ParallelMode mode : ParallelMode.values()) {
+                final ArithmeticException e = assertThrows(ArithmeticException.class, () -> under(mode, () -> left.matrixMultiplyExact(overflowRight)),
+                        mode.toString());
+                assertEquals("byte overflow: 400", e.getMessage(), mode.toString());
+            }
+        }
+
+        @Test
+        public void testMatrixMultiplyExact_VectorProductsMatchTargetsAroundPackingThresholds() {
+            final Random rnd = new Random(32);
+
+            for (final int rows : VECTOR_ROWS) {
+                for (final int inner : VECTOR_INNER) {
+                    final byte[][] right = fullRangeColumn(inner, rnd);
+                    final byte[][] left = new byte[rows][inner];
+
+                    for (int i = 0; i < rows; i++) {
+                        // Row 1 stays zero.
+                        if (i != 1) {
+                            fillVectorRow(left[i], right, i % 256 - 128, rnd);
+                        }
+                    }
+
+                    for (final ParallelMode mode : ParallelMode.values()) {
+                        final ByteMatrix product = under(mode, () -> ByteMatrix.wrap(left).matrixMultiplyExact(ByteMatrix.wrap(right)));
+                        final String label = mode + " " + rows + " x " + inner;
+
+                        assertEquals(rows, product.rowCount(), label);
+                        assertEquals(1, product.columnCount(), label);
+
+                        for (int i = 0; i < rows; i++) {
+                            assertEquals(i == 1 ? 0 : i % 256 - 128, product.get(i, 0), label + " row " + i);
+                        }
+
+                        assertNotSame(product.rowView(0), product.rowView(1), label);
+                    }
+                }
+            }
+        }
+
+        @Test
+        public void testMatrixMultiplyExact_VectorProductsReportOverflowInAnyRow() {
+            for (final int rows : VECTOR_ROWS) {
+                for (final int inner : VECTOR_INNER) {
+                    final byte[][] right = new byte[inner][1];
+                    right[inner - 1][0] = 2;
+
+                    for (final int badRow : new int[] { 0, rows / 2, rows - 1 }) {
+                        final byte[][] left = new byte[rows][inner];
+                        left[badRow][inner - 1] = 64;
+
+                        for (final ParallelMode mode : ParallelMode.values()) {
+                            final String label = mode + " " + rows + " x " + inner + " bad row " + badRow;
+                            final ArithmeticException e = assertThrows(ArithmeticException.class,
+                                    () -> under(mode, () -> ByteMatrix.wrap(left).matrixMultiplyExact(ByteMatrix.wrap(right))), label);
+
+                            // A parallel stream may rethrow a copy that carries the original as its cause.
+                            final Throwable original = e.getCause() instanceof ArithmeticException ? e.getCause() : e;
+                            assertEquals("byte overflow: 128", original.getMessage(), label);
+                        }
+                    }
+                }
+            }
+        }
+
+        /** A sum of 2^32 is zero in an {@code int}, so only a {@code long} sum reveals the overflow. */
+        @ParameterizedTest
+        @EnumSource(ParallelMode.class)
+        public void testMatrixMultiplyExact_VectorProductsReportSumZeroAsInt(final ParallelMode mode) {
+            final byte[][] left = new byte[16][1 << 18];
+            final byte[][] right = new byte[1 << 18][1];
+
+            for (int k = 0; k < 1 << 18; k++) {
+                left[15][k] = Byte.MIN_VALUE;
+                right[k][0] = Byte.MIN_VALUE;
+            }
+
+            final ArithmeticException e = assertThrows(ArithmeticException.class,
+                    () -> under(mode, () -> ByteMatrix.wrap(left).matrixMultiplyExact(ByteMatrix.wrap(right))), mode.toString());
+
+            // A parallel stream may rethrow a copy that carries the original as its cause.
+            final Throwable original = e.getCause() instanceof ArithmeticException ? e.getCause() : e;
+            assertEquals("byte overflow: 4294967296", original.getMessage(), mode.toString());
+        }
+
+        @Test
+        public void testMatrixMultiplyExact_LongFallbackBoundaryAndOverflow() {
+            // Boundary: k = 131_071, cancelling pairs 100*100 + (-100)*100 plus a final 7*6 = 42.
+            final int boundary = 131_071;
+            final byte[][] leftBoundary = new byte[1][boundary];
+            final byte[][] rightBoundary = new byte[boundary][1];
+            for (int k = 0; k < boundary - 1; k += 2) {
+                leftBoundary[0][k] = 100;
+                rightBoundary[k][0] = 100;
+                leftBoundary[0][k + 1] = -100;
+                rightBoundary[k + 1][0] = 100;
+            }
+            leftBoundary[0][boundary - 1] = 7;
+            rightBoundary[boundary - 1][0] = 6;
+            assertEquals((byte) 42, ByteMatrix.wrap(leftBoundary).matrixMultiplyExact(ByteMatrix.wrap(rightBoundary)).get(0, 0));
+
+            // Worst-case magnitudes at k = 131_071 stay exact in long accumulator.
+            final byte[][] leftWorst = new byte[1][boundary];
+            final byte[][] rightWorst = new byte[boundary][1];
+            Arrays.fill(leftWorst[0], Byte.MIN_VALUE);
+            for (int k = 0; k < boundary; k++) {
+                rightWorst[k][0] = Byte.MIN_VALUE;
+            }
+            assertEquals("byte overflow: 2147467264",
+                    assertThrows(ArithmeticException.class, () -> ByteMatrix.wrap(leftWorst).matrixMultiplyExact(ByteMatrix.wrap(rightWorst))).getMessage());
+
+            for (int k = 0; k < boundary; k++) {
+                rightWorst[k][0] = Byte.MAX_VALUE;
+            }
+            assertEquals("byte overflow: -2130690176",
+                    assertThrows(ArithmeticException.class, () -> ByteMatrix.wrap(leftWorst).matrixMultiplyExact(ByteMatrix.wrap(rightWorst))).getMessage());
+
+            // k = 131_072: 131_072 * (-128)*(-128) = +2_147_483_648L (exceeds Integer.MAX_VALUE).
+            final int overBoundary = 131_072;
+            final byte[][] leftOverflow = new byte[1][overBoundary];
+            final byte[][] rightOverflow = new byte[overBoundary][1];
+            Arrays.fill(leftOverflow[0], Byte.MIN_VALUE);
+            for (int k = 0; k < overBoundary; k++) {
+                rightOverflow[k][0] = Byte.MIN_VALUE;
+            }
+            final ArithmeticException overflowEx = assertThrows(ArithmeticException.class,
+                    () -> ByteMatrix.wrap(leftOverflow).matrixMultiplyExact(ByteMatrix.wrap(rightOverflow)));
+            assertEquals("byte overflow: 2147483648", overflowEx.getMessage());
+
+            // Cancellation back into byte range after exceeding Integer.MAX_VALUE.
+            final int cancelLen = overBoundary * 3;
+            final byte[][] leftCancel = new byte[1][cancelLen];
+            final byte[][] rightCancel = new byte[cancelLen][1];
+            Arrays.fill(leftCancel[0], Byte.MIN_VALUE);
+            for (int k = 0; k < overBoundary; k++) {
+                rightCancel[k][0] = Byte.MIN_VALUE;
+            }
+            for (int k = overBoundary; k < overBoundary * 2; k++) {
+                rightCancel[k][0] = Byte.MAX_VALUE;
+            }
+            for (int k = overBoundary * 2; k < cancelLen; k++) {
+                rightCancel[k][0] = 1;
+            }
+            assertEquals((byte) 0, ByteMatrix.wrap(leftCancel).matrixMultiplyExact(ByteMatrix.wrap(rightCancel)).get(0, 0));
+        }
+
+        @Test
+        public void testMatrixMultiplyExact_OneByOneAndVectorFallbackPastChunkBoundary() {
+            assertEquals(ByteMatrix.wrap(new byte[][] { { 120 } }),
+                    ByteMatrix.wrap(new byte[][] { { 10 } }).matrixMultiplyExact(ByteMatrix.wrap(new byte[][] { { 12 } })));
+            assertThrows(ArithmeticException.class,
+                    () -> ByteMatrix.wrap(new byte[][] { { 16 } }).matrixMultiplyExact(ByteMatrix.wrap(new byte[][] { { 16 } })));
+
+            // Sequential exact-vector fallback for innerCount > MATRIX_VECTOR_PACK_CHUNK (4096), plus packed plain/widened > 4096.
+            final byte[][] bLargeLeft = new byte[4][4200];
+            final byte[][] bLargeVec = new byte[4200][1];
+            for (int k = 0; k < 4200; k++) {
+                bLargeVec[k][0] = 1;
+            }
+            bLargeLeft[0][0] = 10;
+            bLargeLeft[0][4199] = 20;
+            bLargeLeft[1][100] = -50;
+            bLargeLeft[2][2000] = 127;
+            bLargeLeft[3][4199] = -128;
+            final ByteMatrix bmLargeLeft = ByteMatrix.wrap(bLargeLeft);
+            final ByteMatrix bmLargeVec = ByteMatrix.wrap(bLargeVec);
+            final ByteMatrix bmLargeExactSeq = under(ParallelMode.FORCE_OFF, () -> bmLargeLeft.matrixMultiplyExact(bmLargeVec));
+            final ByteMatrix bmLargeExactPar = under(ParallelMode.FORCE_ON, () -> bmLargeLeft.matrixMultiplyExact(bmLargeVec));
+            assertEquals(ByteMatrix.wrap(new byte[][] { { 30 }, { -50 }, { 127 }, { -128 } }), bmLargeExactSeq);
+            assertEquals(bmLargeExactSeq, bmLargeExactPar);
+            assertEquals(bmLargeExactSeq, bmLargeLeft.matrixMultiply(bmLargeVec));
+            assertEquals(30L, bmLargeLeft.matrixMultiplyWidened(bmLargeVec).get(0, 0));
+
+            // Overflow on later row in >4096 sequential exact-vector fallback.
+            bLargeLeft[2][4199] = 1;
+            assertThrows(ArithmeticException.class, () -> under(ParallelMode.FORCE_OFF, () -> bmLargeLeft.matrixMultiplyExact(bmLargeVec)));
+        }
     }
 
     @Nested
     class BoxedTests {
-
-        @Test
-        public void testBoxed() {
-            byte[][] a = { { 1, 2 }, { 3, 4 } };
-            ByteMatrix matrix = ByteMatrix.wrap(a);
-
-            Matrix<Byte> boxed = matrix.boxed();
-            Assertions.assertEquals(2, boxed.rowCount());
-            Assertions.assertEquals(2, boxed.columnCount());
-            Assertions.assertEquals(Byte.valueOf((byte) 1), boxed.get(0, 0));
-            Assertions.assertEquals(Byte.valueOf((byte) 4), boxed.get(1, 1));
-        }
 
         @Test
         public void testBoxed_Shape2By3() {
@@ -4948,14 +4745,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testBoxed_Shape2By2_FirstRowBoxedValues() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            Matrix<Byte> boxed = m.boxed();
-            assertEquals((byte) 1, boxed.get(0, 0));
-            assertEquals((byte) 2, boxed.get(0, 1));
-        }
-
-        @Test
         public void testBoxed_EmptyMatrix() {
             ByteMatrix m = ByteMatrix.empty();
             Matrix<Byte> boxed = m.boxed();
@@ -4975,25 +4764,9 @@ class ByteMatrixTest extends MatrixTestSupport {
             Assertions.assertEquals(2, intMatrix.rowCount());
             Assertions.assertEquals(2, intMatrix.columnCount());
             Assertions.assertEquals(1, intMatrix.get(0, 0));
+            Assertions.assertEquals(2, intMatrix.get(0, 1));
+            Assertions.assertEquals(3, intMatrix.get(1, 0));
             Assertions.assertEquals(4, intMatrix.get(1, 1));
-        }
-
-        @Test
-        public void testToIntMatrix_Shape2By2() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix intMatrix = m.toIntMatrix();
-            assertEquals(2, intMatrix.rowCount());
-            assertEquals(2, intMatrix.columnCount());
-            assertEquals(1, intMatrix.get(0, 0));
-            assertEquals(4, intMatrix.get(1, 1));
-        }
-
-        @Test
-        public void testToIntMatrix_Shape2By2_FirstRowConvertedValues() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix intMatrix = m.toIntMatrix();
-            assertEquals(1, intMatrix.get(0, 0));
-            assertEquals(2, intMatrix.get(0, 1));
         }
     }
 
@@ -5009,25 +4782,9 @@ class ByteMatrixTest extends MatrixTestSupport {
             Assertions.assertEquals(2, longMatrix.rowCount());
             Assertions.assertEquals(2, longMatrix.columnCount());
             Assertions.assertEquals(1L, longMatrix.get(0, 0));
+            Assertions.assertEquals(2L, longMatrix.get(0, 1));
+            Assertions.assertEquals(3L, longMatrix.get(1, 0));
             Assertions.assertEquals(4L, longMatrix.get(1, 1));
-        }
-
-        @Test
-        public void testToLongMatrix_Shape2By2() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            LongMatrix longMatrix = m.toLongMatrix();
-            assertEquals(2, longMatrix.rowCount());
-            assertEquals(2, longMatrix.columnCount());
-            assertEquals(1L, longMatrix.get(0, 0));
-            assertEquals(4L, longMatrix.get(1, 1));
-        }
-
-        @Test
-        public void testToLongMatrix_Shape2By2_FirstRowConvertedValues() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            LongMatrix longMatrix = m.toLongMatrix();
-            assertEquals(1L, longMatrix.get(0, 0));
-            assertEquals(2L, longMatrix.get(0, 1));
         }
     }
 
@@ -5042,26 +4799,10 @@ class ByteMatrixTest extends MatrixTestSupport {
             FloatMatrix floatMatrix = matrix.toFloatMatrix();
             Assertions.assertEquals(2, floatMatrix.rowCount());
             Assertions.assertEquals(2, floatMatrix.columnCount());
-            Assertions.assertEquals(1.0f, floatMatrix.get(0, 0));
-            Assertions.assertEquals(4.0f, floatMatrix.get(1, 1));
-        }
-
-        @Test
-        public void testToFloatMatrix_Shape2By2() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            FloatMatrix floatMatrix = m.toFloatMatrix();
-            assertEquals(2, floatMatrix.rowCount());
-            assertEquals(2, floatMatrix.columnCount());
-            assertEquals(1.0f, floatMatrix.get(0, 0), 0.0001f);
-            assertEquals(4.0f, floatMatrix.get(1, 1), 0.0001f);
-        }
-
-        @Test
-        public void testToFloatMatrix_Shape2By2_FirstRowConvertedValues() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            FloatMatrix floatMatrix = m.toFloatMatrix();
-            assertEquals(1.0f, floatMatrix.get(0, 0));
-            assertEquals(2.0f, floatMatrix.get(0, 1));
+            Assertions.assertEquals(1.0f, floatMatrix.get(0, 0), 0.0001f);
+            Assertions.assertEquals(2.0f, floatMatrix.get(0, 1), 0.0001f);
+            Assertions.assertEquals(3.0f, floatMatrix.get(1, 0), 0.0001f);
+            Assertions.assertEquals(4.0f, floatMatrix.get(1, 1), 0.0001f);
         }
     }
 
@@ -5076,26 +4817,10 @@ class ByteMatrixTest extends MatrixTestSupport {
             DoubleMatrix doubleMatrix = matrix.toDoubleMatrix();
             Assertions.assertEquals(2, doubleMatrix.rowCount());
             Assertions.assertEquals(2, doubleMatrix.columnCount());
-            Assertions.assertEquals(1.0, doubleMatrix.get(0, 0));
-            Assertions.assertEquals(4.0, doubleMatrix.get(1, 1));
-        }
-
-        @Test
-        public void testToDoubleMatrix_Shape2By2() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            DoubleMatrix doubleMatrix = m.toDoubleMatrix();
-            assertEquals(2, doubleMatrix.rowCount());
-            assertEquals(2, doubleMatrix.columnCount());
-            assertEquals(1.0, doubleMatrix.get(0, 0), 0.0001);
-            assertEquals(4.0, doubleMatrix.get(1, 1), 0.0001);
-        }
-
-        @Test
-        public void testToDoubleMatrix_Shape2By2_FirstRowConvertedValues() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            DoubleMatrix doubleMatrix = m.toDoubleMatrix();
-            assertEquals(1.0, doubleMatrix.get(0, 0));
-            assertEquals(2.0, doubleMatrix.get(0, 1));
+            Assertions.assertEquals(1.0, doubleMatrix.get(0, 0), 0.0001);
+            Assertions.assertEquals(2.0, doubleMatrix.get(0, 1), 0.0001);
+            Assertions.assertEquals(3.0, doubleMatrix.get(1, 0), 0.0001);
+            Assertions.assertEquals(4.0, doubleMatrix.get(1, 1), 0.0001);
         }
     }
 
@@ -5136,35 +4861,10 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testZipWith_Shape2By2() {
-            ByteMatrix m1 = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            ByteMatrix m2 = ByteMatrix.wrap(new byte[][] { { 5, 6 }, { 7, 8 } });
-            ByteMatrix result = m1.zipWith(m2, (a, b) -> (byte) (a * b));
-
-            assertEquals(5, result.get(0, 0)); // 1*5
-            assertEquals(12, result.get(0, 1)); // 2*6
-            assertEquals(21, result.get(1, 0)); // 3*7
-            assertEquals(32, result.get(1, 1)); // 4*8
-        }
-
-        @Test
         public void testZipWith_DifferentShapes() {
             ByteMatrix m1 = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
             ByteMatrix m2 = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 } });
             assertThrows(IllegalArgumentException.class, () -> m1.zipWith(m2, (a, b) -> (byte) (a + b)));
-        }
-
-        @Test
-        public void testZipWith_ThreeMatrices() {
-            ByteMatrix m1 = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            ByteMatrix m2 = ByteMatrix.wrap(new byte[][] { { 5, 6 }, { 7, 8 } });
-            ByteMatrix m3 = ByteMatrix.wrap(new byte[][] { { 9, 10 }, { 11, 12 } });
-            ByteMatrix result = m1.zipWith(m2, m3, (a, b, c) -> (byte) (a + b + c));
-
-            assertEquals(15, result.get(0, 0)); // 1+5+9
-            assertEquals(18, result.get(0, 1)); // 2+6+10
-            assertEquals(21, result.get(1, 0)); // 3+7+11
-            assertEquals(24, result.get(1, 1)); // 4+8+12
         }
 
         @Test
@@ -5253,19 +4953,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testMainDiagonalStream_Shape3By3_ArrayValues() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            byte[] diagonal = m.mainDiagonalStream().toArray();
-            assertArrayEquals(new byte[] { 1, 5, 9 }, diagonal);
-        }
-
-        @Test
-        public void testMainDiagonalStream_NonSquare() {
-            ByteMatrix nonSquare = ByteMatrix.wrap(new byte[][] { { 1, 2 } });
-            assertArrayEquals(new byte[] { 1 }, nonSquare.mainDiagonalStream().toArray());
-        }
-
-        @Test
         public void testMainDiagonalStream_Shape3By3() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
             List<Byte> diag = m.mainDiagonalStream().boxed().toList();
@@ -5273,16 +4960,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertEquals((byte) 1, diag.get(0));
             assertEquals((byte) 5, diag.get(1));
             assertEquals((byte) 9, diag.get(2));
-        }
-
-        @Test
-        public void testMainDiagonalStream_Shape3By3_OrderedListValues() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            List<Byte> diagonal = m.mainDiagonalStream().boxed().toList();
-            assertEquals(3, diagonal.size());
-            assertEquals(1, diagonal.get(0).byteValue());
-            assertEquals(5, diagonal.get(1).byteValue());
-            assertEquals(9, diagonal.get(2).byteValue());
         }
 
         @SuppressWarnings("unchecked")
@@ -5404,22 +5081,11 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testMainDiagonalStream_Empty() {
-            ByteMatrix empty = ByteMatrix.empty();
-            assertEquals(0, empty.mainDiagonalStream().toArray().length);
-        }
-
-        @Test
-        public void testDiagonalStream_Nx0MatrixIsEmpty() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[3][0]);
-            assertEquals(3, m.rowCount());
-            assertEquals(0, m.columnCount());
-            assertEquals(0, m.mainDiagonalStream().count());
-            assertEquals(0, m.antiDiagonalStream().count());
-
-            ByteMatrix empty = ByteMatrix.empty();
-            assertEquals(0, empty.mainDiagonalStream().count());
-            assertEquals(0, empty.antiDiagonalStream().count());
+        public void testDiagonalStreams_EmptyWhenEitherDimensionIsZero() {
+            for (final ByteMatrix matrix : new ByteMatrix[] { ByteMatrix.empty(), ByteMatrix.random(0, 3), ByteMatrix.wrap(new byte[3][0]) }) {
+                assertEquals(0, matrix.mainDiagonalStream().count());
+                assertEquals(0, matrix.antiDiagonalStream().count());
+            }
         }
     }
 
@@ -5436,13 +5102,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testAntiDiagonalStream_Shape3By3_ArrayValues() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            byte[] antiDiagonal = m.antiDiagonalStream().toArray();
-            assertArrayEquals(new byte[] { 3, 5, 7 }, antiDiagonal);
-        }
-
-        @Test
         public void testAntiDiagonalStream_NonSquare() {
             ByteMatrix nonSquare = ByteMatrix.wrap(new byte[][] { { 1, 2 } });
             assertArrayEquals(new byte[] { 2 }, nonSquare.antiDiagonalStream().toArray());
@@ -5456,16 +5115,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertEquals((byte) 3, diag.get(0));
             assertEquals((byte) 5, diag.get(1));
             assertEquals((byte) 7, diag.get(2));
-        }
-
-        @Test
-        public void testAntiDiagonalStream_Shape3By3_OrderedListValues() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            List<Byte> diagonal = m.antiDiagonalStream().boxed().toList();
-            assertEquals(3, diagonal.size());
-            assertEquals(3, diagonal.get(0).byteValue());
-            assertEquals(5, diagonal.get(1).byteValue());
-            assertEquals(7, diagonal.get(2).byteValue());
         }
 
         @ParameterizedTest
@@ -5534,13 +5183,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRowMajorStream_Shape2By3_ArrayValues() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            byte[] all = m.rowMajorStream().toArray();
-            assertArrayEquals(new byte[] { 1, 2, 3, 4, 5, 6 }, all);
-        }
-
-        @Test
         public void testRowMajorStream_WithRange() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
             byte[] rows = m.rowMajorStream(1, 3).toArray();
@@ -5566,36 +5208,10 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRowMajorStream_Shape2By2_SizeAndFirstValues() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            List<Byte> elements = m.rowMajorStream().boxed().toList();
-            assertEquals(4, elements.size());
-            assertEquals(1, elements.get(0).byteValue());
-            assertEquals(2, elements.get(1).byteValue());
-        }
-
-        @Test
-        public void testRowMajorStream_WithRange_Shape3By2() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
-            List<Byte> elements = m.rowMajorStream(1, 3).boxed().toList();
-            assertEquals(4, elements.size());
-            assertEquals(3, elements.get(0).byteValue());
-            assertEquals(4, elements.get(1).byteValue());
-        }
-
-        @Test
         public void testHorizontalStream() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
             byte[] elements = m.rowMajorStream().toArray();
             assertArrayEquals(new byte[] { 1, 2, 3, 4 }, elements);
-        }
-
-        // Result: [[1, 2, 0], [3, 4, 0], [0, 0, 0]]
-        @Test
-        public void testRowMajorStream_RowRange_Shape3By2_ArrayValues() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
-            byte[] elements = m.rowMajorStream(1, 3).toArray();
-            assertArrayEquals(new byte[] { 3, 4, 5, 6 }, elements);
         }
 
         @Test
@@ -5676,19 +5292,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRowMajorStream_Empty() {
-            ByteMatrix empty = ByteMatrix.empty();
-            assertEquals(0, empty.rowMajorStream().toArray().length);
-        }
-
-        @Test
-        public void testRowMajorStream_WithSingleRowRange() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            byte[] row1 = m.rowMajorStream(1, 2).toArray();
-            assertArrayEquals(new byte[] { 4, 5, 6 }, row1);
-        }
-
-        @Test
         public void testRowMajorStream_SingleRowRange() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 } });
             List<Byte> row = m.rowMajorStream(0, 1).boxed().toList();
@@ -5715,7 +5318,7 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRowMajorStreamorizontalIteratorAdvanceAndExhaustion_SingleValueRemaining() {
+        public void testRowMajorStream_IteratorAdvanceAndExhaustion_SingleValueRemaining() {
             ByteMatrix matrix = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
             var iterator = matrix.rowMajorStream(0, 2).iterator();
 
@@ -5794,7 +5397,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             Assertions.assertArrayEquals(new byte[] { 1, 4, 2, 5, 3, 6 }, all);
         }
 
-        // Pins the rowStreams(int, int) javadoc example: OptionalByte.orElse requires a byte argument.
         @Test
         public void testColumnMajorStreamRange() {
             byte[][] a = { { 1, 2, 3 }, { 4, 5, 6 } };
@@ -5802,13 +5404,6 @@ class ByteMatrixTest extends MatrixTestSupport {
 
             byte[] range = matrix.columnMajorStream(1, 3).toArray();
             Assertions.assertArrayEquals(new byte[] { 2, 5, 3, 6 }, range);
-        }
-
-        @Test
-        public void testColumnMajorStream_Shape2By3_ArrayValues() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            byte[] all = m.columnMajorStream().toArray();
-            assertArrayEquals(new byte[] { 1, 4, 2, 5, 3, 6 }, all);
         }
 
         @Test
@@ -5837,35 +5432,10 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testColumnMajorStream_Shape2By2_SizeAndFirstValues() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            List<Byte> elements = m.columnMajorStream().boxed().toList();
-            assertEquals(4, elements.size());
-            assertEquals(1, elements.get(0).byteValue());
-            assertEquals(3, elements.get(1).byteValue());
-        }
-
-        @Test
-        public void testColumnMajorStream_WithRange_Shape2By3() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            List<Byte> elements = m.columnMajorStream(1, 3).boxed().toList();
-            assertEquals(4, elements.size());
-            assertEquals(2, elements.get(0).byteValue());
-            assertEquals(5, elements.get(1).byteValue());
-        }
-
-        @Test
         public void testVerticalStream() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
             byte[] elements = m.columnMajorStream().toArray();
             assertArrayEquals(new byte[] { 1, 3, 2, 4 }, elements);
-        }
-
-        @Test
-        public void testColumnMajorStream_ColumnRange_Shape2By3_ArrayValues() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            byte[] elements = m.columnMajorStream(1, 3).toArray();
-            assertArrayEquals(new byte[] { 2, 5, 3, 6 }, elements);
         }
 
         @ParameterizedTest
@@ -5912,13 +5482,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         public void testColumnMajorStream_Empty() {
             ByteMatrix empty = ByteMatrix.empty();
             assertEquals(0, empty.columnMajorStream().toArray().length);
-        }
-
-        @Test
-        public void testColumnMajorStream_WithSingleColumnRange() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            byte[] col1 = m.columnMajorStream(1, 2).toArray();
-            assertArrayEquals(new byte[] { 2, 5 }, col1);
         }
 
         @Test
@@ -6027,7 +5590,7 @@ class ByteMatrixTest extends MatrixTestSupport {
 
         @SuppressWarnings("unchecked")
         @Test
-        public void testRowStreamsowsAndColumnsIteratorAdvanceAndExhaustion_EdgeCase() {
+        public void testRowStreams_AndColumnStreams_IteratorAdvanceAndExhaustion() {
             ByteMatrix matrix = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
             var rowIterator = matrix.rowStreams(0, 2).iterator();
 
@@ -6087,13 +5650,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRowStreams_RowRange() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
-            List<ByteStream> rows = m.rowStreams(1, 3).toList();
-            assertEquals(2, rows.size());
-        }
-
-        @Test
         public void testRowStreams_Shape2By2_OuterAndInnerStreamSizes() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
             List<ByteStream> rows = m.rowStreams().toList();
@@ -6102,18 +5658,14 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRowStreams() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            List<byte[]> rows = m.rowStreams().map(ByteStream::toArray).toList();
-            assertEquals(2, rows.size());
-            assertArrayEquals(new byte[] { 1, 2 }, rows.get(0));
-        }
+        public void testRowStreams_ZeroColumnMatrixYieldsEmptyRowStreams() {
+            final ByteMatrix matrix = ByteMatrix.wrap(new byte[][] { {}, {}, {} });
+            final List<byte[]> rows = matrix.rowStreams().map(ByteStream::toArray).toList();
 
-        @Test
-        public void testRowStreams_RowRange_Shape3By2() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
-            List<byte[]> rows = m.rowStreams(1, 3).map(ByteStream::toArray).toList();
-            assertEquals(2, rows.size());
+            assertEquals(3, rows.size());
+            assertArrayEquals(new byte[0], rows.get(0));
+            assertArrayEquals(new byte[0], rows.get(1));
+            assertArrayEquals(new byte[0], rows.get(2));
         }
 
         @ParameterizedTest
@@ -6189,16 +5741,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testColumnStreams_Shape2By3_ArrayValues() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            List<byte[]> columnCount = m.columnStreams().map(ByteStream::toArray).toList();
-            assertEquals(3, columnCount.size());
-            assertArrayEquals(new byte[] { 1, 4 }, columnCount.get(0));
-            assertArrayEquals(new byte[] { 2, 5 }, columnCount.get(1));
-            assertArrayEquals(new byte[] { 3, 6 }, columnCount.get(2));
-        }
-
-        @Test
         public void testColumnStreams_WithRange() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
             List<byte[]> columnCount = m.columnStreams(1, 3).map(ByteStream::toArray).toList();
@@ -6213,13 +5755,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             List<ByteStream> columnCount = m.columnStreams().toList();
             assertEquals(2, columnCount.size());
             assertEquals(2, columnCount.get(0).count());
-        }
-
-        @Test
-        public void testColumnStreams_ColumnRange() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            List<ByteStream> columnCount = m.columnStreams(1, 3).toList();
-            assertEquals(2, columnCount.size());
         }
 
         @Test
@@ -6313,18 +5848,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
             assertThrows(IndexOutOfBoundsException.class, () -> m.columnStreams(-1, 2));
             assertThrows(IndexOutOfBoundsException.class, () -> m.columnStreams(0, 3));
-        }
-    }
-
-    @Nested
-    class LengthTests {
-
-        @Test
-        public void testLength() {
-            ByteMatrix matrix = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            // length is protected, cannot test directly from here
-            // It's tested indirectly through other operations
-            Assertions.assertEquals(2, matrix.columnCount());
         }
     }
 
@@ -6482,15 +6005,6 @@ class ByteMatrixTest extends MatrixTestSupport {
     class ToMultilineStringTests {
 
         @Test
-        public void testToMultilineString_Shape2By2() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            String result = m.toMultilineString();
-            assertNotNull(result);
-            assertTrue(result.contains("1"));
-            assertTrue(result.contains("4"));
-        }
-
-        @Test
         public void testToMultilineStringEmptyMatrix_EdgeCase() {
             Assertions.assertEquals("[]", ByteMatrix.empty().toMultilineString());
         }
@@ -6503,13 +6017,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertTrue(printed.contains("[1, 2]"));
             assertTrue(printed.contains("[3, 4]"));
             assertFalse(printed.equals("null"));
-        }
-
-        @Test
-        public void testToMultilineStringEmptyReturnsBracketsLiteral() {
-            ByteMatrix empty = ByteMatrix.empty();
-            String printed = empty.toMultilineString();
-            assertEquals("[]", printed);
         }
 
         @Test
@@ -6544,13 +6051,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertEquals(m1.hashCode(), m2.hashCode());
             assertNotEquals(m1.hashCode(), m3.hashCode()); // Usually different
         }
-
-        @Test
-        public void testHashCode_Equal() {
-            ByteMatrix m1 = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            ByteMatrix m2 = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            assertEquals(m1.hashCode(), m2.hashCode());
-        }
     }
 
     @Nested
@@ -6573,29 +6073,10 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testEquals_Same() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 } });
-            assertTrue(m.equals(m));
-        }
-
-        @Test
-        public void testEquals_Equal() {
-            ByteMatrix m1 = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            ByteMatrix m2 = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            assertEquals(m1, m2);
-        }
-
-        @Test
         public void testEquals_NotEqual() {
             ByteMatrix m1 = ByteMatrix.wrap(new byte[][] { { 1, 2 } });
             ByteMatrix m2 = ByteMatrix.wrap(new byte[][] { { 3, 4 } });
             assertNotEquals(m1, m2);
-        }
-
-        @Test
-        public void testEquals_DifferentType() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1 } });
-            assertNotEquals(m, "string");
         }
 
         @Test
@@ -6633,12 +6114,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testEquals_Null() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1 } });
-            assertNotEquals(m, null);
-        }
-
-        @Test
         public void testEquals_EmptyMatrices() {
             ByteMatrix m1 = ByteMatrix.empty();
             ByteMatrix m2 = ByteMatrix.empty();
@@ -6650,36 +6125,8 @@ class ByteMatrixTest extends MatrixTestSupport {
     class ToStringTests {
 
         @Test
-        public void testToString() {
-            byte[][] a = { { 1, 2 }, { 3, 4 } };
-            ByteMatrix matrix = ByteMatrix.wrap(a);
-
-            String str = matrix.toString();
-            Assertions.assertNotNull(str);
-            Assertions.assertTrue(str.contains("1"));
-            Assertions.assertTrue(str.contains("4"));
-        }
-
-        @Test
-        public void testToString_Shape2By2() {
-            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            String str = m.toString();
-            assertNotNull(str);
-            assertTrue(str.contains("1"));
-            assertTrue(str.contains("2"));
-            assertTrue(str.contains("3"));
-            assertTrue(str.contains("4"));
-        }
-
-        @Test
-        public void testByteMatrixToString() {
-            // ByteMatrix.java: System.out.println(matrix.toString());   // Output: [[1, 2], [3, 4]]
-            ByteMatrix matrix = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
-            assertEquals("[[1, 2], [3, 4]]", matrix.toString());
-        }
-
-        @Test
         public void testToString_SquareValuesAndEmptyBrackets() {
+            // ByteMatrix.java: System.out.println(matrix.toString());   // Output: [[1, 2], [3, 4]]
             ByteMatrix matrix = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
             assertEquals("[[1, 2], [3, 4]]", matrix.toString());
 
@@ -6700,12 +6147,6 @@ class ByteMatrixTest extends MatrixTestSupport {
         @Test
         public void testElementType_Shape1By1() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1 } });
-            assertEquals(byte.class, m.elementType());
-        }
-
-        @Test
-        public void testElementType_EmptyMatrix() {
-            ByteMatrix m = ByteMatrix.empty();
             assertEquals(byte.class, m.elementType());
         }
     }
@@ -6739,6 +6180,16 @@ class ByteMatrixTest extends MatrixTestSupport {
     }
 
     @Nested
+    class ColumnCountTests {
+
+        @Test
+        public void testColumnCount() {
+            ByteMatrix matrix = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
+            Assertions.assertEquals(2, matrix.columnCount());
+        }
+    }
+
+    @Nested
     class ElementCountTests {
 
         @Test
@@ -6763,12 +6214,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             assertTrue(empty.isEmpty());
             ByteMatrix notEmpty = ByteMatrix.wrap(new byte[][] { { 1 } });
             assertFalse(notEmpty.isEmpty());
-        }
-
-        @Test
-        public void testIsEmpty_Shape1By1() {
-            assertTrue(ByteMatrix.empty().isEmpty());
-            assertFalse(ByteMatrix.wrap(new byte[][] { { 1 } }).isEmpty());
         }
     }
 
@@ -6830,7 +6275,6 @@ class ByteMatrixTest extends MatrixTestSupport {
             }
         }
 
-        // Check vertical repeat
         @Test
         public void testReshape_Back() {
             ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
@@ -6887,6 +6331,46 @@ class ByteMatrixTest extends MatrixTestSupport {
     }
 
     @Nested
+    class FlipVerticallyInPlaceTests {
+
+        @Test
+        public void testFlipVerticallyInPlace_Shape2By2() {
+            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 } });
+            m.flipVerticallyInPlace();
+            assertEquals(3, m.get(0, 0));
+            assertEquals(4, m.get(0, 1));
+            assertEquals(1, m.get(1, 0));
+            assertEquals(2, m.get(1, 1));
+        }
+
+        @Test
+        public void testFlipVerticallyInPlace() {
+            ByteMatrix matrix = ByteMatrix.wrap(new byte[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
+            matrix.flipVerticallyInPlace();
+            // matrix is now: [[5, 6], [3, 4], [1, 2]]
+            assertArrayEquals(new byte[] { 5, 6 }, matrix.rowView(0));
+            assertArrayEquals(new byte[] { 3, 4 }, matrix.rowView(1));
+            assertArrayEquals(new byte[] { 1, 2 }, matrix.rowView(2));
+        }
+
+        @Test
+        public void testFlipVerticallyInPlace_SingleColumn() {
+            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1 }, { 2 }, { 3 } });
+            m.flipVerticallyInPlace();
+            assertArrayEquals(new byte[] { 3, 2, 1 }, m.columnCopy(0));
+        }
+
+        @Test
+        public void testFlipInPlaceVertically_SingleRow() {
+            ByteMatrix m = ByteMatrix.wrap(new byte[][] { { 1, 2, 3 } });
+            m.flipVerticallyInPlace();
+            assertEquals(1, m.get(0, 0));
+            assertEquals(2, m.get(0, 1));
+            assertEquals(3, m.get(0, 2));
+        }
+    }
+
+    @Nested
     class Adjacent4PointsTests {
 
         @Test
@@ -6925,7 +6409,6 @@ class ByteMatrixTest extends MatrixTestSupport {
     @Nested
     class MainDiagonalPointsTests {
 
-        // The outer array is a private snapshot, so replacing a row in either array is invisible
         @Test
         public void testMainDiagonalPoints() {
             ByteMatrix m = ByteMatrix.wrap(new byte[3][3]);

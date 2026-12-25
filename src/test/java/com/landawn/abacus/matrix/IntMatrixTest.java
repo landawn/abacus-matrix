@@ -1,15 +1,18 @@
 package com.landawn.abacus.matrix;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -17,6 +20,8 @@ import java.util.NoSuchElementException;
 import java.util.Random;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BinaryOperator;
+import java.util.function.Supplier;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
@@ -30,13 +35,28 @@ import com.landawn.abacus.util.IntList;
 import com.landawn.abacus.util.Sheet;
 import com.landawn.abacus.util.Sheet.Point;
 import com.landawn.abacus.util.Throwables;
-import com.landawn.abacus.util.u;
 import com.landawn.abacus.util.u.OptionalInt;
 import com.landawn.abacus.util.stream.IntIteratorEx;
 import com.landawn.abacus.util.stream.IntStream;
 import com.landawn.abacus.util.stream.ObjIteratorEx;
 
 class IntMatrixTest extends MatrixTestSupport {
+
+    private static final ParallelMode[] EXPLICIT_MODES = { ParallelMode.FORCE_OFF, ParallelMode.FORCE_ON };
+
+    /** Enough failing calls for the JIT compiler to replace a hot {@code Math.xxxExact} exception with a shared one. */
+    private static final int HOT_CALLS = 40_000;
+
+    /** The number of cells that addExact and subtractExact compute between two overflow checks. */
+    private static final int ELEMENTWISE_CHUNK = 16384;
+
+    /** The chunk length IntMatrix packs a right-hand column in. */
+    private static final int VECTOR_CHUNK = 1 << 16;
+
+    private static final BigInteger INT_MIN = BigInteger.valueOf(Integer.MIN_VALUE);
+    private static final BigInteger INT_MAX = BigInteger.valueOf(Integer.MAX_VALUE);
+    private static final BigInteger LONG_MIN = BigInteger.valueOf(Long.MIN_VALUE);
+    private static final BigInteger LONG_MAX = BigInteger.valueOf(Long.MAX_VALUE);
 
     private IntMatrix matrix;
 
@@ -53,20 +73,136 @@ class IntMatrixTest extends MatrixTestSupport {
         assertEquals(columns, matrix.columnCount());
     }
 
+    @SuppressWarnings("unchecked")
+    private static <T> T under(final ParallelMode mode, final Supplier<T> supplier) {
+        final Object[] result = new Object[1];
+        Matrices.runWithParallelMode(mode, () -> result[0] = supplier.get());
+        return (T) result[0];
+    }
+
+    private static IntMatrix rowWithLast(final int columnCount, final int last) {
+        final int[][] rows = new int[1][columnCount];
+        rows[0][columnCount - 1] = last;
+        return IntMatrix.wrap(rows);
+    }
+
+    private static void assertMessageStaysWhenHot(final String expected, final Supplier<IntMatrix> operation) {
+        for (int i = 0; i < HOT_CALLS; i++) {
+            String message = "no exception";
+
+            try {
+                operation.get();
+            } catch (final ArithmeticException e) {
+                message = e.getMessage();
+            }
+
+            // Not assertEquals on every call: the loop has to be hot.
+            if (!expected.equals(message)) {
+                assertEquals(expected, message, "call " + i);
+            }
+        }
+    }
+
+    private static void assertExactElementwiseCell(final long exact, final int columnCount, final ParallelMode mode, final BinaryOperator<IntMatrix> operation,
+            final IntMatrix left, final IntMatrix right) {
+        if (exact == (int) exact) {
+            assertEquals(exact, under(mode, () -> operation.apply(left, right)).get(0, columnCount - 1));
+        } else {
+            assertEquals("integer overflow", assertThrows(ArithmeticException.class, () -> under(mode, () -> operation.apply(left, right))).getMessage());
+        }
+    }
+
+    /**
+     * Left and right operands whose largest elements make {@code long} accumulation necessary (so the exact product takes
+     * its {@code long} path) while every finished cell still fits in an {@code int}: the one large left element of each
+     * row meets a small right element, and the one large right element meets small left elements.
+     */
+    private static IntMatrix[] fitsInLongOperands(final Random random, final int rowCount, final int innerCount) {
+        final int[][] left = new int[rowCount][innerCount];
+        final int[][] right = new int[innerCount][1];
+
+        for (final int[] row : left) {
+            for (int k = 0; k < innerCount; k++) {
+                row[k] = random.nextInt(7) - 3;
+            }
+
+            row[innerCount - 1] = 50_000;
+        }
+
+        for (int k = 0; k < innerCount; k++) {
+            right[k][0] = random.nextInt(7) - 3;
+        }
+
+        right[0][0] = -50_000;
+
+        return new IntMatrix[] { IntMatrix.wrap(left), IntMatrix.wrap(right) };
+    }
+
+    /**
+     * Checks both exact products in every explicit mode.
+     *
+     * @return 0 if every cell fits in an int, 1 if every cell fits in a long, otherwise 2
+     */
+    private static int assertExactMatrixVectorProducts(final int[][] left, final int[][] right) {
+        final BigInteger[] expected = new BigInteger[left.length];
+        int outcome = 0;
+
+        for (int i = 0; i < left.length; i++) {
+            BigInteger sum = BigInteger.ZERO;
+
+            for (int k = 0; k < right.length; k++) {
+                sum = sum.add(BigInteger.valueOf((long) left[i][k] * right[k][0]));
+            }
+
+            expected[i] = sum;
+
+            if (sum.compareTo(LONG_MIN) < 0 || sum.compareTo(LONG_MAX) > 0) {
+                outcome = 2;
+            } else if (sum.compareTo(INT_MIN) < 0 || sum.compareTo(INT_MAX) > 0) {
+                outcome = Math.max(outcome, 1);
+            }
+        }
+
+        final IntMatrix a = IntMatrix.wrap(left);
+        final IntMatrix b = IntMatrix.wrap(right);
+
+        for (final ParallelMode mode : EXPLICIT_MODES) {
+            if (outcome == 2) {
+                assertEquals("long overflow", assertThrows(ArithmeticException.class, () -> under(mode, () -> a.matrixMultiplyWidenedExact(b))).getMessage());
+            } else {
+                final LongMatrix product = under(mode, () -> a.matrixMultiplyWidenedExact(b));
+
+                for (int i = 0; i < expected.length; i++) {
+                    assertEquals(expected[i].longValueExact(), product.get(i, 0));
+                }
+            }
+
+            if (outcome == 0) {
+                final IntMatrix product = under(mode, () -> a.matrixMultiplyExact(b));
+
+                for (int i = 0; i < expected.length; i++) {
+                    assertEquals(expected[i].intValueExact(), product.get(i, 0));
+                }
+            } else {
+                assertEquals(outcome == 2 ? "long overflow" : "integer overflow",
+                        assertThrows(ArithmeticException.class, () -> under(mode, () -> a.matrixMultiplyExact(b))).getMessage());
+            }
+        }
+
+        return outcome;
+    }
+
     @Nested
     class ConstructorTests {
 
         @Test
-        public void testConstructor() {
-            // Test with valid array
+        public void testConstructor_WithValidArray() {
             int[][] arr = { { 1, 2 }, { 3, 4 } };
             IntMatrix m = new IntMatrix(arr);
             assertEquals(2, m.rowCount());
             assertEquals(2, m.columnCount());
             assertEquals(1, m.get(0, 0));
-
-            // Test with null array
-            assertThrows(IllegalArgumentException.class, () -> new IntMatrix(null));
+            assertEquals(4, m.get(1, 1));
         }
 
         @Test
@@ -83,16 +219,6 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(0, m.get(0, 0));
             assertEquals(99, m.get(9, 9));
             assertEquals(55, m.get(5, 5));
-        }
-
-        @Test
-        public void testConstructor_WithValidArray() {
-            int[][] arr = { { 1, 2 }, { 3, 4 } };
-            IntMatrix m = new IntMatrix(arr);
-            assertEquals(2, m.rowCount());
-            assertEquals(2, m.columnCount());
-            assertEquals(1, m.get(0, 0));
-            assertEquals(4, m.get(1, 1));
         }
 
         @Test
@@ -138,7 +264,6 @@ class IntMatrixTest extends MatrixTestSupport {
             assertSame(IntMatrix.empty(), IntMatrix.empty());
         }
 
-        // Test operations with negative values
         @Test
         public void testEmptyMatrixOperations_EmptyMatrix() {
             IntMatrix empty = IntMatrix.empty();
@@ -158,16 +283,14 @@ class IntMatrixTest extends MatrixTestSupport {
     @Nested
     class WrapTests {
 
-        // Test with valid array
         @Test
         public void testWrap() {
-            // Test with valid array
             int[][] arr = { { 1, 2 }, { 3, 4 } };
             IntMatrix m = IntMatrix.wrap(arr);
             assertEquals(2, m.rowCount());
             assertEquals(2, m.columnCount());
+            assertEquals(1, m.get(0, 0));
 
-            // Test with null/empty
             assertThrows(IllegalArgumentException.class, () -> IntMatrix.wrap((int[][]) null));
 
             IntMatrix empty2 = IntMatrix.wrap(new int[0][0]);
@@ -187,15 +310,6 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(50, m.columnCount());
             assertEquals(0, m.get(0, 0));
             assertEquals(148, m.get(99, 49));
-        }
-
-        @Test
-        public void testWrap_WithValidArray() {
-            int[][] arr = { { 1, 2 }, { 3, 4 } };
-            IntMatrix m = IntMatrix.wrap(arr);
-            assertEquals(2, m.rowCount());
-            assertEquals(2, m.columnCount());
-            assertEquals(1, m.get(0, 0));
         }
 
         @Test
@@ -227,11 +341,6 @@ class IntMatrixTest extends MatrixTestSupport {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1 }, { 2 }, { 3 }, { 4 } });
             assertEquals(4, m.rowCount());
             assertEquals(1, m.columnCount());
-        }
-
-        @Test
-        public void testWrap_WithNullArray() {
-            assertThrows(IllegalArgumentException.class, () -> IntMatrix.wrap((int[][]) null));
         }
 
         @Test
@@ -303,12 +412,13 @@ class IntMatrixTest extends MatrixTestSupport {
         public void testFromFromCharArray() {
             char[][] chars = { { 'A', 'B' }, { 'C', 'D' } };
             IntMatrix m = IntMatrix.from(chars);
+            assertEquals(2, m.rowCount());
+            assertEquals(2, m.columnCount());
             assertEquals(65, m.get(0, 0)); // 'A'
             assertEquals(66, m.get(0, 1)); // 'B'
             assertEquals(67, m.get(1, 0)); // 'C'
             assertEquals(68, m.get(1, 1)); // 'D'
 
-            // Test with null/empty
             assertThrows(IllegalArgumentException.class, () -> IntMatrix.from((char[][]) null));
         }
 
@@ -316,12 +426,13 @@ class IntMatrixTest extends MatrixTestSupport {
         public void testFromFromByteArray() {
             byte[][] bytes = { { 1, 2 }, { 3, 4 } };
             IntMatrix m = IntMatrix.from(bytes);
+            assertEquals(2, m.rowCount());
+            assertEquals(2, m.columnCount());
             assertEquals(1, m.get(0, 0));
             assertEquals(2, m.get(0, 1));
             assertEquals(3, m.get(1, 0));
             assertEquals(4, m.get(1, 1));
 
-            // Test with null/empty
             assertThrows(IllegalArgumentException.class, () -> IntMatrix.from((byte[][]) null));
         }
 
@@ -329,29 +440,14 @@ class IntMatrixTest extends MatrixTestSupport {
         public void testFromFromShortArray() {
             short[][] shorts = { { 1, 2 }, { 3, 4 } };
             IntMatrix m = IntMatrix.from(shorts);
+            assertEquals(2, m.rowCount());
+            assertEquals(2, m.columnCount());
             assertEquals(1, m.get(0, 0));
             assertEquals(2, m.get(0, 1));
             assertEquals(3, m.get(1, 0));
             assertEquals(4, m.get(1, 1));
 
-            // Test with null/empty
             assertThrows(IllegalArgumentException.class, () -> IntMatrix.from((short[][]) null));
-        }
-
-        @Test
-        public void testFrom_FromShortArray_DifferentRowLengths() {
-            short[][] shorts = { { 1, 2 }, { 3 } };
-            assertThrows(IllegalArgumentException.class, () -> IntMatrix.from(shorts));
-        }
-
-        @Test
-        public void testFrom_FromCharArray() {
-            char[][] chars = { { 'A', 'B' }, { 'C', 'D' } };
-            IntMatrix m = IntMatrix.from(chars);
-            assertEquals(2, m.rowCount());
-            assertEquals(2, m.columnCount());
-            assertEquals(65, m.get(0, 0)); // ASCII 'A'
-            assertEquals(68, m.get(1, 1)); // ASCII 'D'
         }
 
         @Test
@@ -361,76 +457,15 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testFrom_FromByteArray() {
-            byte[][] bytes = { { 1, 2 }, { 3, 4 } };
-            IntMatrix m = IntMatrix.from(bytes);
-            assertEquals(2, m.rowCount());
-            assertEquals(2, m.columnCount());
-            assertEquals(1, m.get(0, 0));
-            assertEquals(4, m.get(1, 1));
-        }
-
-        @Test
         public void testFrom_FromByteArray_DifferentRowLengths() {
             byte[][] bytes = { { 1, 2 }, { 3 } };
             assertThrows(IllegalArgumentException.class, () -> IntMatrix.from(bytes));
         }
 
         @Test
-        public void testFrom_FromShortArray() {
-            short[][] shorts = { { 1, 2 }, { 3, 4 } };
-            IntMatrix m = IntMatrix.from(shorts);
-            assertEquals(2, m.rowCount());
-            assertEquals(2, m.columnCount());
-            assertEquals(1, m.get(0, 0));
-            assertEquals(4, m.get(1, 1));
-        }
-
-        @Test
-        public void testIntMatrixFromChar() {
-            // IntMatrix.java: IntMatrix matrix = IntMatrix.from(new char[][] {{'A', 'B'}, {'C', 'D'}});
-            // matrix.get(0, 0) returns 65
-            IntMatrix matrix = IntMatrix.from(new char[][] { { 'A', 'B' }, { 'C', 'D' } });
-            assertEquals(65, matrix.get(0, 0));
-        }
-
-        @Test
-        public void testIntMatrixFromByte() {
-            // IntMatrix.java: IntMatrix matrix = IntMatrix.from(new byte[][] {{1, 2}, {3, 4}});
-            // matrix.get(1, 0) returns 3
-            IntMatrix matrix = IntMatrix.from(new byte[][] { { 1, 2 }, { 3, 4 } });
-            assertEquals(3, matrix.get(1, 0));
-        }
-
-        @Test
-        public void testIntMatrixFromShort() {
-            // IntMatrix.java: IntMatrix matrix = IntMatrix.from(new short[][] {{1, 2}, {3, 4}});
-            // matrix.get(1, 1) returns 4
-            IntMatrix matrix = IntMatrix.from(new short[][] { { 1, 2 }, { 3, 4 } });
-            assertEquals(4, matrix.get(1, 1));
-        }
-
-        @Test
-        public void testFromByteSignExtends() {
-            IntMatrix m = IntMatrix.from(new byte[][] { { -1, -128, 127 } });
-            assertArrayEquals(new int[] { -1, -128, 127 }, m.rowCopy(0));
-        }
-
-        @Test
-        public void testFromShortSignExtends() {
-            IntMatrix m = IntMatrix.from(new short[][] { { -1, Short.MIN_VALUE, Short.MAX_VALUE } });
-            assertArrayEquals(new int[] { -1, Short.MIN_VALUE, Short.MAX_VALUE }, m.rowCopy(0));
-        }
-
-        @Test
-        public void testFromCharUnsignedWidening() {
-            IntMatrix m = IntMatrix.from(new char[][] { { 'A', '\uFFFF', '\0' } });
-            assertArrayEquals(new int[] { 65, 65535, 0 }, m.rowCopy(0));
-        }
-
-        @Test
-        public void testFromFromCharArray_WithNull() {
-            assertThrows(IllegalArgumentException.class, () -> IntMatrix.from((char[][]) null));
+        public void testFrom_FromShortArray_DifferentRowLengths() {
+            short[][] shorts = { { 1, 2 }, { 3 } };
+            assertThrows(IllegalArgumentException.class, () -> IntMatrix.from(shorts));
         }
 
         @Test
@@ -452,19 +487,9 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testFromFromByteArray_WithNull() {
-            assertThrows(IllegalArgumentException.class, () -> IntMatrix.from((byte[][]) null));
-        }
-
-        @Test
         public void testFromFromByteArray_WithNullRow() {
             byte[][] nullRow = { { 1, 2 }, null };
             assertThrows(IllegalArgumentException.class, () -> IntMatrix.from(nullRow));
-        }
-
-        @Test
-        public void testFromFromShortArray_WithNull() {
-            assertThrows(IllegalArgumentException.class, () -> IntMatrix.from((short[][]) null));
         }
 
         @Test
@@ -531,13 +556,61 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testFromByteRaggedRejected() {
-            assertThrows(IllegalArgumentException.class, () -> IntMatrix.from(new byte[][] { { 1, 2 }, { 3 } }));
-        }
+        public void testFrom_CharByteShortSingleAndMultiRowAcrossModesAndDegenerateShapes() {
+            final char[] wideCharRow = new char[200];
+            final byte[] wideByteRow = new byte[200];
+            final short[] wideShortRow = new short[200];
+            for (int j = 0; j < 200; j++) {
+                wideCharRow[j] = (char) (j * 200);
+                wideByteRow[j] = (byte) (j - 100);
+                wideShortRow[j] = (short) (j * 150 - 15_000);
+            }
+            final char[][] multiChar = new char[8][64];
+            final byte[][] multiByte = new byte[8][64];
+            final short[][] multiShort = new short[8][64];
+            for (int i = 0; i < 8; i++) {
+                for (int j = 0; j < 64; j++) {
+                    multiChar[i][j] = (char) (i * 1000 + j);
+                    multiByte[i][j] = (byte) (i * 10 + j - 60);
+                    multiShort[i][j] = (short) (i * 1000 + j - 4000);
+                }
+            }
+            for (final ParallelMode mode : EXPLICIT_MODES) {
+                Matrices.runWithParallelMode(mode, () -> {
+                    final IntMatrix ic = IntMatrix.from(new char[][] { wideCharRow });
+                    final IntMatrix ib = IntMatrix.from(new byte[][] { wideByteRow });
+                    final IntMatrix is = IntMatrix.from(new short[][] { wideShortRow });
+                    assertEquals(Character.MAX_VALUE, IntMatrix.from(new char[][] { { Character.MAX_VALUE } }).get(0, 0));
+                    assertEquals(Byte.MIN_VALUE, IntMatrix.from(new byte[][] { { Byte.MIN_VALUE } }).get(0, 0));
+                    assertEquals(Short.MIN_VALUE, IntMatrix.from(new short[][] { { Short.MIN_VALUE } }).get(0, 0));
+                    for (int j = 0; j < 200; j++) {
+                        assertEquals(wideCharRow[j], ic.get(0, j));
+                        assertEquals(wideByteRow[j], ib.get(0, j));
+                        assertEquals(wideShortRow[j], is.get(0, j));
+                    }
 
-        @Test
-        public void testFromCharNullSecondRowRejected() {
-            assertThrows(IllegalArgumentException.class, () -> IntMatrix.from(new char[][] { { 'a', 'b' }, null }));
+                    final IntMatrix icMulti = IntMatrix.from(multiChar);
+                    final IntMatrix ibMulti = IntMatrix.from(multiByte);
+                    final IntMatrix isMulti = IntMatrix.from(multiShort);
+                    for (int i = 0; i < 8; i++) {
+                        for (int j = 0; j < 64; j++) {
+                            assertEquals(multiChar[i][j], icMulti.get(i, j));
+                            assertEquals(multiByte[i][j], ibMulti.get(i, j));
+                            assertEquals(multiShort[i][j], isMulti.get(i, j));
+                        }
+                    }
+                });
+            }
+
+            assertThrows(IllegalArgumentException.class, () -> IntMatrix.from(new byte[][] { null }));
+            assertThrows(IllegalArgumentException.class, () -> IntMatrix.from(new short[][] { null }));
+            assertThrows(IllegalArgumentException.class, () -> IntMatrix.from(new char[][] { null }));
+            assertEquals(1, IntMatrix.from(new byte[1][0]).rowCount());
+            assertEquals(0, IntMatrix.from(new byte[1][0]).columnCount());
+            assertEquals(1, IntMatrix.from(new short[1][0]).rowCount());
+            assertEquals(0, IntMatrix.from(new short[1][0]).columnCount());
+            assertEquals(1, IntMatrix.from(new char[1][0]).rowCount());
+            assertEquals(0, IntMatrix.from(new char[1][0]).columnCount());
         }
     }
 
@@ -549,17 +622,9 @@ class IntMatrixTest extends MatrixTestSupport {
             IntMatrix m = IntMatrix.randomRow(5);
             assertEquals(1, m.rowCount());
             assertEquals(5, m.columnCount());
-            // Just verify elements exist (values are random)
             for (int i = 0; i < 5; i++) {
                 assertNotNull(m.get(0, i));
             }
-        }
-
-        @Test
-        public void testRandom_Values() {
-            IntMatrix m = IntMatrix.randomRow(5);
-            assertEquals(1, m.rowCount());
-            assertEquals(5, m.columnCount());
         }
 
         @Test
@@ -569,7 +634,6 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(0, m.columnCount());
         }
 
-        // Documented: every single int*int product fits in a long, but two terms already overflow it.
         @Test
         public void testFactories_NegativeDimensions_ThrowIllegalArgumentException() {
             assertThrows(IllegalArgumentException.class, () -> IntMatrix.randomRow(-1));
@@ -632,9 +696,8 @@ class IntMatrixTest extends MatrixTestSupport {
             IntMatrix m = IntMatrix.range(0, 5);
             assertEquals(1, m.rowCount());
             assertEquals(5, m.columnCount());
-            for (int i = 0; i < 5; i++) {
-                assertEquals(i, m.get(0, i));
-            }
+            assertArrayEquals(new int[] { 0, 1, 2, 3, 4 }, m.rowView(0));
+            assertEquals("[[0, 1, 2, 3, 4]]", m.toString());
         }
 
         @Test
@@ -642,48 +705,8 @@ class IntMatrixTest extends MatrixTestSupport {
             IntMatrix m = IntMatrix.range(0, 10, 2);
             assertEquals(1, m.rowCount());
             assertEquals(5, m.columnCount());
-            assertEquals(0, m.get(0, 0));
-            assertEquals(2, m.get(0, 1));
-            assertEquals(4, m.get(0, 2));
-            assertEquals(6, m.get(0, 3));
-            assertEquals(8, m.get(0, 4));
-        }
-
-        @Test
-        public void testRange_ArrayValues() {
-            IntMatrix m = IntMatrix.range(0, 5);
-            assertEquals(1, m.rowCount());
-            assertEquals(5, m.columnCount());
-            assertArrayEquals(new int[] { 0, 1, 2, 3, 4 }, m.rowView(0));
-        }
-
-        @Test
-        public void testRange_WithStep() {
-            IntMatrix m = IntMatrix.range(0, 10, 2);
-            assertEquals(1, m.rowCount());
-            assertEquals(5, m.columnCount());
             assertArrayEquals(new int[] { 0, 2, 4, 6, 8 }, m.rowView(0));
-        }
-
-        @Test
-        public void testIntMatrixRange() {
-            // IntMatrix.java: IntMatrix matrix = IntMatrix.range(0, 5);   // Creates [[0, 1, 2, 3, 4]]
-            IntMatrix matrix = IntMatrix.range(0, 5);
-            assertEquals("[[0, 1, 2, 3, 4]]", matrix.toString());
-        }
-
-        @Test
-        public void testIntMatrixRangeWithStep() {
-            // IntMatrix.java: IntMatrix matrix = IntMatrix.range(0, 10, 2);   // Creates [[0, 2, 4, 6, 8]]
-            IntMatrix matrix = IntMatrix.range(0, 10, 2);
-            assertEquals("[[0, 2, 4, 6, 8]]", matrix.toString());
-        }
-
-        @Test
-        public void testIntMatrixRangeDescending() {
-            // IntMatrix.java: IntMatrix desc = IntMatrix.range(10, 0, -2);    // Creates [[10, 8, 6, 4, 2]]
-            IntMatrix desc = IntMatrix.range(10, 0, -2);
-            assertEquals("[[10, 8, 6, 4, 2]]", desc.toString());
+            assertEquals("[[0, 2, 4, 6, 8]]", m.toString());
         }
 
         @Test
@@ -724,7 +747,6 @@ class IntMatrixTest extends MatrixTestSupport {
 
         @Test
         public void testIntMatrixRangeEmpty() {
-            // IntMatrix.java: IntMatrix empty = IntMatrix.range(5, 0);    // Creates an empty matrix
             // range(5,0) wraps Array.range(5,0) which returns int[0], so result is 1 row with 0 columns
             IntMatrix empty = IntMatrix.range(5, 0);
             assertEquals(1, empty.rowCount());
@@ -737,6 +759,7 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(1, m.rowCount());
             assertEquals(5, m.columnCount());
             assertArrayEquals(new int[] { 10, 8, 6, 4, 2 }, m.rowView(0));
+            assertEquals("[[10, 8, 6, 4, 2]]", m.toString());
         }
     }
 
@@ -748,9 +771,7 @@ class IntMatrixTest extends MatrixTestSupport {
             IntMatrix m = IntMatrix.rangeClosed(0, 4);
             assertEquals(1, m.rowCount());
             assertEquals(5, m.columnCount());
-            for (int i = 0; i < 5; i++) {
-                assertEquals(i, m.get(0, i));
-            }
+            assertArrayEquals(new int[] { 0, 1, 2, 3, 4 }, m.rowView(0));
         }
 
         @Test
@@ -758,41 +779,14 @@ class IntMatrixTest extends MatrixTestSupport {
             IntMatrix m = IntMatrix.rangeClosed(0, 10, 2);
             assertEquals(1, m.rowCount());
             assertEquals(6, m.columnCount());
-            assertEquals(0, m.get(0, 0));
-            assertEquals(2, m.get(0, 1));
-            assertEquals(4, m.get(0, 2));
-            assertEquals(6, m.get(0, 3));
-            assertEquals(8, m.get(0, 4));
-            assertEquals(10, m.get(0, 5));
-        }
-
-        @Test
-        public void testRangeClosed_ArrayValues() {
-            IntMatrix m = IntMatrix.rangeClosed(0, 4);
-            assertEquals(1, m.rowCount());
-            assertEquals(5, m.columnCount());
-            assertArrayEquals(new int[] { 0, 1, 2, 3, 4 }, m.rowView(0));
-        }
-
-        @Test
-        public void testRangeClosed_WithStep() {
-            IntMatrix m = IntMatrix.rangeClosed(0, 10, 2);
-            assertEquals(1, m.rowCount());
-            assertEquals(6, m.columnCount());
             assertArrayEquals(new int[] { 0, 2, 4, 6, 8, 10 }, m.rowView(0));
+            assertEquals("[[0, 2, 4, 6, 8, 10]]", m.toString());
         }
 
         @Test
         public void testIntMatrixRangeClosed() {
-            // Similar to range but inclusive end
             IntMatrix matrix = IntMatrix.rangeClosed(1, 5);
             assertEquals("[[1, 2, 3, 4, 5]]", matrix.toString());
-        }
-
-        @Test
-        public void testIntMatrixRangeClosedWithStep() {
-            IntMatrix matrix = IntMatrix.rangeClosed(0, 10, 2);
-            assertEquals("[[0, 2, 4, 6, 8, 10]]", matrix.toString());
         }
 
         @Test
@@ -835,19 +829,6 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testIntMatrixMainDiagonal() {
-            // IntMatrix mainDiagonal
-            IntMatrix matrix = IntMatrix.ofMainDiagonal(new int[] { 1, 2, 3 });
-            assertEquals(3, matrix.rowCount());
-            assertEquals(3, matrix.columnCount());
-            assertEquals(1, matrix.get(0, 0));
-            assertEquals(2, matrix.get(1, 1));
-            assertEquals(3, matrix.get(2, 2));
-            assertEquals(0, matrix.get(0, 1));
-            assertEquals(0, matrix.get(1, 0));
-        }
-
-        @Test
         public void testOfMainDiagonal_Null() {
             assertThrows(IllegalArgumentException.class, () -> IntMatrix.ofMainDiagonal(null));
         }
@@ -860,17 +841,6 @@ class IntMatrixTest extends MatrixTestSupport {
         public void testOfAntiDiagonal() {
             int[] diag = { 1, 2, 3 };
             IntMatrix m = IntMatrix.ofAntiDiagonal(diag);
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals(1, m.get(0, 2));
-            assertEquals(2, m.get(1, 1));
-            assertEquals(3, m.get(2, 0));
-            assertEquals(0, m.get(0, 0));
-        }
-
-        @Test
-        public void testDiagonalRU2LD() {
-            IntMatrix m = IntMatrix.ofAntiDiagonal(new int[] { 1, 2, 3 });
             assertEquals(3, m.rowCount());
             assertEquals(3, m.columnCount());
             assertEquals(1, m.get(0, 2));
@@ -891,52 +861,9 @@ class IntMatrixTest extends MatrixTestSupport {
 
         @Test
         public void testOfDiagonals() {
+            // At the shared center, the main diagonal wins.
             IntMatrix matrix = IntMatrix.ofDiagonals(new int[] { 1, 2, 3 }, new int[] { 4, 5, 6 });
-            // Resulting matrix:
-            //   {1, 0, 4},
-            //   {0, 2, 0},
-            //   {6, 0, 3}
-            assertEquals(1, matrix.get(0, 0));
-            assertEquals(0, matrix.get(0, 1));
-            assertEquals(4, matrix.get(0, 2));
-            assertEquals(0, matrix.get(1, 0));
-            assertEquals(2, matrix.get(1, 1));
-            assertEquals(0, matrix.get(1, 2));
-            assertEquals(6, matrix.get(2, 0));
-            assertEquals(0, matrix.get(2, 1));
-            assertEquals(3, matrix.get(2, 2));
-        }
-
-        @Test
-        public void testDiagonal() {
-            // Test with both diagonals
-            IntMatrix m = IntMatrix.ofDiagonals(new int[] { 1, 2, 3 }, new int[] { 4, 5, 6 });
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals(1, m.get(0, 0));
-            assertEquals(2, m.get(1, 1));
-            assertEquals(3, m.get(2, 2));
-            assertEquals(4, m.get(0, 2));
-            assertEquals(2, m.get(1, 1)); // Overwritten
-            assertEquals(6, m.get(2, 0));
-
-            // Test with only main diagonal
-            IntMatrix m2 = IntMatrix.ofDiagonals(new int[] { 1, 2, 3 }, null);
-            assertEquals(1, m2.get(0, 0));
-            assertEquals(2, m2.get(1, 1));
-            assertEquals(3, m2.get(2, 2));
-
-            // Test with only anti-diagonal
-            IntMatrix m3 = IntMatrix.ofDiagonals(null, new int[] { 4, 5, 6 });
-            assertEquals(4, m3.get(0, 2));
-            assertEquals(5, m3.get(1, 1));
-            assertEquals(6, m3.get(2, 0));
-
-            // Test with both null
-            assertThrows(IllegalArgumentException.class, () -> IntMatrix.ofDiagonals(null, null));
-
-            // Test illegal argument
-            assertThrows(IllegalArgumentException.class, () -> IntMatrix.ofDiagonals(new int[] { 1, 2 }, new int[] { 3, 4, 5 }));
+            assertEquals(IntMatrix.wrap(new int[][] { { 1, 0, 4 }, { 0, 2, 0 }, { 6, 0, 3 } }), matrix);
         }
 
         @Test
@@ -965,39 +892,6 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testOfDiagonals_MainDiagonalWinsAtSharedCenter() {
-            final IntMatrix matrix = IntMatrix.ofDiagonals(new int[] { 1, 2, 3 }, new int[] { 4, 5, 6 });
-            // At the shared center, the main diagonal wins.
-            assertEquals(IntMatrix.wrap(new int[][] { { 1, 0, 4 }, { 0, 2, 0 }, { 6, 0, 3 } }), matrix);
-        }
-
-        @Test
-        public void testDiagonal_DifferentLengths() {
-            assertThrows(IllegalArgumentException.class, () -> IntMatrix.ofDiagonals(new int[] { 1, 2 }, new int[] { 1, 2, 3 }));
-        }
-
-        @Test
-        public void testDiagonal_Both() {
-            int[] lu2rd = { 1, 2, 3 };
-            int[] ru2ld = { 4, 5, 6 };
-            IntMatrix m = IntMatrix.ofDiagonals(lu2rd, ru2ld);
-            assertEquals(3, m.rowCount());
-            assertEquals(3, m.columnCount());
-            assertEquals(1, m.get(0, 0));
-            assertEquals(2, m.get(1, 1));
-            assertEquals(3, m.get(2, 2));
-            assertEquals(4, m.get(0, 2));
-            assertEquals(6, m.get(2, 0));
-        }
-
-        @Test
-        public void testDiagonal_DifferentLengths_Validation() {
-            int[] lu2rd = { 1, 2 };
-            int[] ru2ld = { 4, 5, 6 };
-            assertThrows(IllegalArgumentException.class, () -> IntMatrix.ofDiagonals(lu2rd, ru2ld));
-        }
-
-        @Test
         public void testDiagonal_WithBothNull() {
             assertThrows(IllegalArgumentException.class, () -> IntMatrix.ofDiagonals(null, null));
         }
@@ -1018,31 +912,12 @@ class IntMatrixTest extends MatrixTestSupport {
             Integer[][] boxed = { { 1, 2 }, { 3, 4 } };
             Matrix<Integer> boxedMatrix = Matrix.wrap(boxed);
             IntMatrix unboxed = IntMatrix.unbox(boxedMatrix);
+            assertEquals(2, unboxed.rowCount());
+            assertEquals(2, unboxed.columnCount());
             assertEquals(1, unboxed.get(0, 0));
             assertEquals(2, unboxed.get(0, 1));
             assertEquals(3, unboxed.get(1, 0));
             assertEquals(4, unboxed.get(1, 1));
-        }
-
-        @Test
-        public void testUnbox_Values() {
-            Integer[][] boxed = { { 1, 2 }, { 3, 4 } };
-            Matrix<Integer> boxedMatrix = Matrix.wrap(boxed);
-            IntMatrix unboxed = IntMatrix.unbox(boxedMatrix);
-            assertEquals(2, unboxed.rowCount());
-            assertEquals(2, unboxed.columnCount());
-            assertEquals(1, unboxed.get(0, 0));
-            assertEquals(4, unboxed.get(1, 1));
-        }
-
-        @Test
-        public void testUnbox_Shape2By2() {
-            Matrix<Integer> boxed = Matrix.wrap(new Integer[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix m = IntMatrix.unbox(boxed);
-            assertEquals(2, m.rowCount());
-            assertEquals(2, m.columnCount());
-            assertEquals(1, m.get(0, 0));
-            assertEquals(4, m.get(1, 1));
         }
 
         @Test
@@ -1071,36 +946,24 @@ class IntMatrixTest extends MatrixTestSupport {
             Integer[][] boxed = { { 1, null }, { null, 4 } };
             Matrix<Integer> boxedMatrix = Matrix.wrap(boxed);
             IntMatrix unboxed = IntMatrix.unbox(boxedMatrix);
+            assertEquals(2, unboxed.rowCount());
+            assertEquals(2, unboxed.columnCount());
             assertEquals(1, unboxed.get(0, 0));
             assertEquals(0, unboxed.get(0, 1)); // null -> 0
             assertEquals(0, unboxed.get(1, 0)); // null -> 0
             assertEquals(4, unboxed.get(1, 1));
-        }
-
-        @Test
-        public void testUnbox_WithNulls() {
-            Matrix<Integer> boxed = Matrix.wrap(new Integer[][] { { 1, null }, { null, 4 } });
-            IntMatrix m = IntMatrix.unbox(boxed);
-            assertEquals(2, m.rowCount());
-            assertEquals(2, m.columnCount());
-            assertEquals(1, m.get(0, 0));
-            assertEquals(0, m.get(0, 1));
-            assertEquals(0, m.get(1, 0));
-            assertEquals(4, m.get(1, 1));
         }
     }
 
     @Nested
     class GetTests {
 
-        // Test bounds
         @Test
         public void testGet() {
             assertEquals(1, matrix.get(0, 0));
             assertEquals(5, matrix.get(1, 1));
             assertEquals(9, matrix.get(2, 2));
 
-            // Test bounds
             assertThrows(ArrayIndexOutOfBoundsException.class, () -> matrix.get(-1, 0));
             assertThrows(ArrayIndexOutOfBoundsException.class, () -> matrix.get(3, 0));
             assertThrows(ArrayIndexOutOfBoundsException.class, () -> matrix.get(0, -1));
@@ -1109,14 +972,11 @@ class IntMatrixTest extends MatrixTestSupport {
 
         @Test
         public void testGetWithPoint() {
-            Sheet.Point p1 = Sheet.Point.of(0, 0);
-            assertEquals(1, matrix.get(p1));
-
-            Sheet.Point p2 = Sheet.Point.of(1, 1);
-            assertEquals(5, matrix.get(p2));
-
-            Sheet.Point p3 = Sheet.Point.of(2, 2);
-            assertEquals(9, matrix.get(p3));
+            assertEquals(1, matrix.get(Point.of(0, 0)));
+            assertEquals(2, matrix.get(Point.of(0, 1)));
+            assertEquals(4, matrix.get(Point.of(1, 0)));
+            assertEquals(5, matrix.get(Point.of(1, 1)));
+            assertEquals(9, matrix.get(Point.of(2, 2)));
         }
 
         @Test
@@ -1126,52 +986,11 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(5, m.get(1, 1));
             assertEquals(6, m.get(1, 2));
         }
-
-        @Test
-        public void testGetWithPoint_Shape2By2() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            assertEquals(1, m.get(Point.of(0, 0)));
-            assertEquals(4, m.get(Point.of(1, 1)));
-            assertEquals(2, m.get(Point.of(0, 1)));
-        }
-
-        @Test
-        public void testGet_WithPoint() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            Point p = Point.of(1, 0);
-            assertEquals(3, m.get(p));
-        }
-
-        @Test
-        public void testGet_ByIndices() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            assertEquals(1, m.get(0, 0));
-            assertEquals(2, m.get(0, 1));
-            assertEquals(3, m.get(1, 0));
-            assertEquals(4, m.get(1, 1));
-        }
-
-        @Test
-        public void testGet_ByPoint() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            Point p = Point.of(0, 1);
-            assertEquals(2, m.get(p));
-        }
-
-        @Test
-        public void testGet_OutOfBounds() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            assertThrows(ArrayIndexOutOfBoundsException.class, () -> m.get(-1, 0));
-            assertThrows(ArrayIndexOutOfBoundsException.class, () -> m.get(2, 0));
-            assertThrows(ArrayIndexOutOfBoundsException.class, () -> m.get(0, -1));
-            assertThrows(ArrayIndexOutOfBoundsException.class, () -> m.get(0, 2));
-        }
     }
 
     @Nested
     class SetTests {
 
-        // Test bounds
         @Test
         public void testSet() {
             IntMatrix m = matrix.copy();
@@ -1181,65 +1000,19 @@ class IntMatrixTest extends MatrixTestSupport {
             m.set(1, 1, 20);
             assertEquals(20, m.get(1, 1));
 
-            // Test bounds
             assertThrows(ArrayIndexOutOfBoundsException.class, () -> m.set(-1, 0, 0));
             assertThrows(ArrayIndexOutOfBoundsException.class, () -> m.set(3, 0, 0));
+            assertThrows(ArrayIndexOutOfBoundsException.class, () -> m.set(0, -1, 0));
+            assertThrows(ArrayIndexOutOfBoundsException.class, () -> m.set(0, 3, 0));
         }
 
         @Test
         public void testSetWithPoint() {
             IntMatrix m = matrix.copy();
-            Sheet.Point p = Sheet.Point.of(1, 1);
+            Point p = Point.of(1, 0);
             m.set(p, 50);
             assertEquals(50, m.get(p));
-        }
-
-        // Bottom row has no element below
-        @Test
-        public void testSet_Shape2By2() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            m.set(0, 0, 10);
-            assertEquals(10, m.get(0, 0));
-
-            m.set(1, 1, 20);
-            assertEquals(20, m.get(1, 1));
-        }
-
-        @Test
-        public void testSetWithPoint_Shape2By2() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            m.set(Point.of(0, 0), 50);
-            assertEquals(50, m.get(Point.of(0, 0)));
-        }
-
-        @Test
-        public void testSet_WithPoint() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            Point p = Point.of(1, 0);
-            m.set(p, 99);
-            assertEquals(99, m.get(1, 0));
-        }
-
-        @Test
-        public void testSet_ByIndices() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            m.set(0, 1, 9);
-            assertEquals(9, m.get(0, 1));
-        }
-
-        @Test
-        public void testSet_ByPoint() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            Point p = Point.of(1, 1);
-            m.set(p, 9);
-            assertEquals(9, m.get(p));
-        }
-
-        @Test
-        public void testSet_OutOfBounds() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            assertThrows(ArrayIndexOutOfBoundsException.class, () -> m.set(-1, 0, 0));
-            assertThrows(ArrayIndexOutOfBoundsException.class, () -> m.set(2, 0, 0));
+            assertEquals(50, m.get(1, 0));
         }
     }
 
@@ -1252,44 +1025,9 @@ class IntMatrixTest extends MatrixTestSupport {
             assertTrue(up.isPresent());
             assertEquals(2, up.get());
 
-            // Test top row
+            // Top row has no element above
             OptionalInt empty = matrix.valueAbove(0, 1);
             assertFalse(empty.isPresent());
-        }
-
-        @Test
-        public void testValueAbove_Shape2By2_PresentNeighborValue() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            OptionalInt up = m.valueAbove(1, 0);
-            assertTrue(up.isPresent());
-            assertEquals(1, up.get());
-        }
-
-        @Test
-        public void testValueAbove_FirstRow() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            OptionalInt up = m.valueAbove(0, 0);
-            assertFalse(up.isPresent());
-        }
-
-        @Test
-        public void testAbove() {
-            IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            u.OptionalInt value = matrix.valueAbove(1, 0);
-            assertEquals(1, value.get());
-            u.OptionalInt empty = matrix.valueAbove(0, 0);
-            assertFalse(empty.isPresent());
-        }
-
-        @Test
-        public void testValueAbove_Shape2By2_InteriorValueAndMissingBoundary() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            OptionalInt up = m.valueAbove(1, 0);
-            assertTrue(up.isPresent());
-            assertEquals(1, up.get());
-
-            OptionalInt noUp = m.valueAbove(0, 0);
-            assertFalse(noUp.isPresent());
         }
     }
 
@@ -1302,44 +1040,9 @@ class IntMatrixTest extends MatrixTestSupport {
             assertTrue(down.isPresent());
             assertEquals(8, down.get());
 
-            // Test bottom row
+            // Bottom row has no element below
             OptionalInt empty = matrix.valueBelow(2, 1);
             assertFalse(empty.isPresent());
-        }
-
-        @Test
-        public void testValueBelow_Shape2By2_PresentNeighborValue() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            OptionalInt down = m.valueBelow(0, 0);
-            assertTrue(down.isPresent());
-            assertEquals(3, down.get());
-        }
-
-        @Test
-        public void testValueBelow_LastRow() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            OptionalInt down = m.valueBelow(1, 0);
-            assertFalse(down.isPresent());
-        }
-
-        @Test
-        public void testBelow() {
-            IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            u.OptionalInt value = matrix.valueBelow(0, 0);
-            assertEquals(3, value.get());
-            u.OptionalInt empty = matrix.valueBelow(1, 0);
-            assertFalse(empty.isPresent());
-        }
-
-        @Test
-        public void testValueBelow_Shape2By2_InteriorValueAndMissingBoundary() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            OptionalInt down = m.valueBelow(0, 0);
-            assertTrue(down.isPresent());
-            assertEquals(3, down.get());
-
-            OptionalInt noDown = m.valueBelow(1, 0);
-            assertFalse(noDown.isPresent());
         }
     }
 
@@ -1352,44 +1055,9 @@ class IntMatrixTest extends MatrixTestSupport {
             assertTrue(left.isPresent());
             assertEquals(4, left.get());
 
-            // Test leftmost column
+            // Leftmost column has no element to the left
             OptionalInt empty = matrix.valueLeft(1, 0);
             assertFalse(empty.isPresent());
-        }
-
-        @Test
-        public void testValueLeft_Shape2By2_PresentNeighborValue() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            OptionalInt left = m.valueLeft(0, 1);
-            assertTrue(left.isPresent());
-            assertEquals(1, left.get());
-        }
-
-        @Test
-        public void testValueLeft_FirstColumn() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            OptionalInt left = m.valueLeft(0, 0);
-            assertFalse(left.isPresent());
-        }
-
-        @Test
-        public void testLeft() {
-            IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            u.OptionalInt value = matrix.valueLeft(0, 1);
-            assertEquals(1, value.get());
-            u.OptionalInt empty = matrix.valueLeft(0, 0);
-            assertFalse(empty.isPresent());
-        }
-
-        @Test
-        public void testValueLeft_Shape2By2_InteriorValueAndMissingBoundary() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            OptionalInt left = m.valueLeft(0, 1);
-            assertTrue(left.isPresent());
-            assertEquals(1, left.get());
-
-            OptionalInt noLeft = m.valueLeft(0, 0);
-            assertFalse(noLeft.isPresent());
         }
     }
 
@@ -1402,44 +1070,9 @@ class IntMatrixTest extends MatrixTestSupport {
             assertTrue(right.isPresent());
             assertEquals(6, right.get());
 
-            // Test rightmost column
+            // Rightmost column has no element to the right
             OptionalInt empty = matrix.valueRight(1, 2);
             assertFalse(empty.isPresent());
-        }
-
-        @Test
-        public void testValueRight_Shape2By2_PresentNeighborValue() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            OptionalInt right = m.valueRight(0, 0);
-            assertTrue(right.isPresent());
-            assertEquals(2, right.get());
-        }
-
-        @Test
-        public void testValueRight_LastColumn() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            OptionalInt right = m.valueRight(0, 1);
-            assertFalse(right.isPresent());
-        }
-
-        @Test
-        public void testRight() {
-            IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            u.OptionalInt value = matrix.valueRight(0, 0);
-            assertEquals(2, value.get());
-            u.OptionalInt empty = matrix.valueRight(0, 1);
-            assertFalse(empty.isPresent());
-        }
-
-        @Test
-        public void testValueRight_Shape2By2_InteriorValueAndMissingBoundary() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            OptionalInt right = m.valueRight(0, 0);
-            assertTrue(right.isPresent());
-            assertEquals(2, right.get());
-
-            OptionalInt noRight = m.valueRight(0, 1);
-            assertFalse(noRight.isPresent());
         }
     }
 
@@ -1447,64 +1080,23 @@ class IntMatrixTest extends MatrixTestSupport {
     class RowViewTests {
 
         @Test
-        public void testRow() {
+        public void testRowView() {
             int[] row0 = matrix.rowView(0);
             assertArrayEquals(new int[] { 1, 2, 3 }, row0);
+            assertEquals(3, row0.length);
 
             int[] row1 = matrix.rowView(1);
             assertArrayEquals(new int[] { 4, 5, 6 }, row1);
 
-            // Test bounds
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.rowView(-1));
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.rowView(3));
         }
 
         @Test
-        public void testRowView_Shape2By3_ArrayValues() {
+        public void testRowView_NonSquare() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
             assertArrayEquals(new int[] { 1, 2, 3 }, m.rowView(0));
             assertArrayEquals(new int[] { 4, 5, 6 }, m.rowView(1));
-        }
-
-        @Test
-        public void testRowView_Shape2By2_ArrayValues() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            int[] row = m.rowView(0);
-            assertArrayEquals(new int[] { 1, 2 }, row);
-        }
-
-        @Test
-        public void testRowView() {
-            IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            int[] firstRow = matrix.rowView(0);
-            assertArrayEquals(new int[] { 1, 2, 3 }, firstRow);
-        }
-
-        @Test
-        public void testLength() {
-            // This is a protected method, test indirectly through row operations
-            int[] row = matrix.rowView(0);
-            assertEquals(3, row.length);
-        }
-
-        @Test
-        public void testRowView_OutOfBounds() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.rowView(-1));
-            assertThrows(IndexOutOfBoundsException.class, () -> m.rowView(2));
-        }
-
-        @Test
-        public void testRowView_InvalidIndex() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.rowView(-1));
-            assertThrows(IndexOutOfBoundsException.class, () -> m.rowView(1));
-        }
-
-        @Test
-        public void testRowView_InvalidIndex_Shape1By2_Validation() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.rowView(5));
         }
     }
 
@@ -1525,58 +1117,23 @@ class IntMatrixTest extends MatrixTestSupport {
     class ColumnCopyTests {
 
         @Test
-        public void testColumn() {
+        public void testColumnCopy() {
             int[] col0 = matrix.columnCopy(0);
             assertArrayEquals(new int[] { 1, 4, 7 }, col0);
 
             int[] col1 = matrix.columnCopy(1);
             assertArrayEquals(new int[] { 2, 5, 8 }, col1);
 
-            // Test bounds
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.columnCopy(-1));
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.columnCopy(3));
         }
 
         @Test
-        public void testColumnCopy_Shape2By3_ArrayValues() {
+        public void testColumnCopy_NonSquare() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
             assertArrayEquals(new int[] { 1, 4 }, m.columnCopy(0));
             assertArrayEquals(new int[] { 2, 5 }, m.columnCopy(1));
             assertArrayEquals(new int[] { 3, 6 }, m.columnCopy(2));
-        }
-
-        @Test
-        public void testColumnCopy_Shape2By2_ArrayValues() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            int[] col = m.columnCopy(0);
-            assertArrayEquals(new int[] { 1, 3 }, col);
-        }
-
-        @Test
-        public void testColumnCopy() {
-            IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            int[] firstColumn = matrix.columnCopy(0);
-            assertArrayEquals(new int[] { 1, 4 }, firstColumn);
-        }
-
-        @Test
-        public void testColumnCopy_OutOfBounds() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.columnCopy(-1));
-            assertThrows(IndexOutOfBoundsException.class, () -> m.columnCopy(2));
-        }
-
-        @Test
-        public void testColumnCopy_InvalidIndex() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.columnCopy(-1));
-            assertThrows(IndexOutOfBoundsException.class, () -> m.columnCopy(2));
-        }
-
-        @Test
-        public void testColumnCopy_InvalidIndex_Shape1By2_Validation() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.columnCopy(5));
         }
     }
 
@@ -1588,58 +1145,18 @@ class IntMatrixTest extends MatrixTestSupport {
             IntMatrix m = matrix.copy();
             m.setRow(0, new int[] { 10, 20, 30 });
             assertArrayEquals(new int[] { 10, 20, 30 }, m.rowView(0));
+            assertArrayEquals(new int[] { 4, 5, 6 }, m.rowView(1));
 
-            // Test wrong size
             assertThrows(IllegalArgumentException.class, () -> m.setRow(0, new int[] { 1, 2 }));
+            assertThrows(IllegalArgumentException.class, () -> m.setRow(0, new int[] { 1, 2, 3, 4 }));
             assertThrows(IllegalArgumentException.class, () -> m.setRow(0, (int[]) null));
-        }
-
-        @Test
-        public void testSetRow_Shape2By2_ArrayValues() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            m.setRow(0, new int[] { 10, 20 });
-            assertArrayEquals(new int[] { 10, 20 }, m.rowView(0));
-            assertArrayEquals(new int[] { 3, 4 }, m.rowView(1)); // unchanged
-        }
-
-        @Test
-        public void testSetRow_WrongSize() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            assertThrows(IllegalArgumentException.class, () -> m.setRow(0, new int[] { 1 }));
-            assertThrows(IllegalArgumentException.class, () -> m.setRow(0, new int[] { 1, 2, 3 }));
-        }
-
-        @Test
-        public void testSetRow_Shape2By2_ArrayValues_RowReplacementAndNeighborPreserved() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            m.setRow(0, new int[] { 10, 20 });
-            assertArrayEquals(new int[] { 10, 20 }, m.rowView(0));
-            assertEquals(3, m.get(1, 0));
-        }
-
-        @Test
-        public void testSetRow_Shape2By2_ArrayValues_ReplacesFirstRow() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            m.setRow(0, new int[] { 9, 8 });
-            assertArrayEquals(new int[] { 9, 8 }, m.rowView(0));
-        }
-
-        @Test
-        public void testSetRow_InvalidLength() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            assertThrows(IllegalArgumentException.class, () -> m.setRow(0, new int[] { 1, 2, 3 }));
         }
 
         @Test
         public void testSetRow_InvalidRowIndex() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 } });
+            assertThrows(IndexOutOfBoundsException.class, () -> m.setRow(-1, new int[] { 1, 2 }));
             assertThrows(IndexOutOfBoundsException.class, () -> m.setRow(5, new int[] { 1, 2 }));
-        }
-
-        @Test
-        public void testSetRow_InvalidLength_Shape1By2_Validation() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            assertThrows(IllegalArgumentException.class, () -> m.setRow(0, new int[] { 1 }));
         }
     }
 
@@ -1651,53 +1168,20 @@ class IntMatrixTest extends MatrixTestSupport {
             IntMatrix m = matrix.copy();
             m.setColumn(0, new int[] { 10, 20, 30 });
             assertArrayEquals(new int[] { 10, 20, 30 }, m.columnCopy(0));
+            assertArrayEquals(new int[] { 2, 5, 8 }, m.columnCopy(1));
 
-            // Test wrong size
             assertThrows(IllegalArgumentException.class, () -> m.setColumn(0, new int[] { 1, 2 }));
             assertThrows(IllegalArgumentException.class, () -> m.setColumn(0, (int[]) null));
         }
 
         @Test
-        public void testSetColumn_Shape2By2_ArrayValues() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            m.setColumn(0, new int[] { 10, 20 });
-            assertArrayEquals(new int[] { 10, 20 }, m.columnCopy(0));
-            assertArrayEquals(new int[] { 2, 4 }, m.columnCopy(1)); // unchanged
-        }
-
-        @Test
-        public void testSetColumn_WrongSize() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            assertThrows(IllegalArgumentException.class, () -> m.setColumn(0, new int[] { 1 }));
-            assertThrows(IllegalArgumentException.class, () -> m.setColumn(0, new int[] { 1, 2, 3 }));
-        }
-
-        @Test
-        public void testSetColumn_Shape2By2() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            m.setColumn(0, new int[] { 10, 30 });
-            assertEquals(10, m.get(0, 0));
-            assertEquals(30, m.get(1, 0));
-            assertEquals(2, m.get(0, 1));
-        }
-
-        @Test
-        public void testSetColumn_Shape2By2_ArrayValues_ReplacesFirstColumn() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            m.setColumn(0, new int[] { 9, 8 });
-            assertArrayEquals(new int[] { 9, 8 }, m.columnCopy(0));
-        }
-
-        // Identity multiplication.
-        @Test
-        public void testSetColumn_ValidInput() {
+        public void testSetColumn_NonSquarePreservesOtherColumns() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
 
             m.setColumn(1, new int[] { 20, 50 });
 
             assertEquals(20, m.get(0, 1));
             assertEquals(50, m.get(1, 1));
-            // Other columns unchanged
             assertEquals(1, m.get(0, 0));
             assertEquals(3, m.get(0, 2));
             assertEquals(4, m.get(1, 0));
@@ -1721,22 +1205,7 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testSetColumn_InvalidLength() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            assertThrows(IllegalArgumentException.class, () -> m.setColumn(0, new int[] { 1, 2, 3 }));
-        }
-
-        @Test
-        public void testSetColumn_InvalidColumnIndex() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.setColumn(5, new int[] { 1 }));
-        }
-
-        @Test
         public void testSetColumn_ThrowsConsistentExceptions() {
-            // Bug fix: IntMatrix.setColumn() had extra 'ArrayIndexOutOfBoundsException' in throws
-            // declaration, inconsistent with all other matrix classes. Verify it throws
-            // IllegalArgumentException for invalid inputs, consistent with the other matrix classes.
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
 
             // Out-of-bounds column index should throw IndexOutOfBoundsException
@@ -1757,14 +1226,6 @@ class IntMatrixTest extends MatrixTestSupport {
             IntMatrix m = matrix.copy();
             m.updateRow(0, x -> x * 2);
             assertArrayEquals(new int[] { 2, 4, 6 }, m.rowView(0));
-        }
-
-        @Test
-        public void testUpdateRow_Shape2By2_ArrayValues() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            m.updateRow(0, x -> x * 2);
-            assertArrayEquals(new int[] { 2, 4 }, m.rowView(0));
-            assertArrayEquals(new int[] { 3, 4 }, m.rowView(1));
         }
 
         @Test
@@ -1829,32 +1290,6 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testUpdateColumn_Shape2By2_ArrayValues() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            m.updateColumn(0, x -> x + 10);
-            assertArrayEquals(new int[] { 11, 13 }, m.columnCopy(0));
-            assertArrayEquals(new int[] { 2, 4 }, m.columnCopy(1)); // unchanged
-        }
-
-        @Test
-        public void testUpdateColumn_Shape2By2() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            m.updateColumn(0, x -> x * 10);
-            assertEquals(10, m.get(0, 0));
-            assertEquals(30, m.get(1, 0));
-            assertEquals(2, m.get(0, 1));
-            assertEquals(4, m.get(1, 1));
-        }
-
-        @Test
-        public void testUpdateColumn_Shape2By2_ArrayValues_PreservesOtherColumn() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            m.updateColumn(0, x -> x * 2);
-            assertArrayEquals(new int[] { 2, 6 }, m.columnCopy(0));
-            assertArrayEquals(new int[] { 2, 4 }, m.columnCopy(1));
-        }
-
-        @Test
         public void testUpdateColumn_AddsTenToFirstColumn() {
             IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
             matrix.updateColumn(0, x -> x + 10);
@@ -1871,36 +1306,17 @@ class IntMatrixTest extends MatrixTestSupport {
     class MainDiagonalCopyTests {
 
         @Test
-        public void testGetLU2RD() {
+        public void testMainDiagonalCopy() {
             int[] diagonal = matrix.mainDiagonalCopy();
             assertArrayEquals(new int[] { 1, 5, 9 }, diagonal);
 
-            // Test non-square matrix
-            IntMatrix nonSquare = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            assertArrayEquals(new int[] { 1 }, nonSquare.mainDiagonalCopy());
+            // Wide non-square matrix
+            IntMatrix wide = IntMatrix.wrap(new int[][] { { 1, 2 } });
+            assertArrayEquals(new int[] { 1 }, wide.mainDiagonalCopy());
         }
 
         @Test
-        public void testMainDiagonalCopy_Shape3By3_ArrayValues() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            assertArrayEquals(new int[] { 1, 5, 9 }, m.mainDiagonalCopy());
-        }
-
-        @Test
-        public void testGetLU2RD_nonSquare() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            assertArrayEquals(new int[] { 1 }, m.mainDiagonalCopy());
-        }
-
-        @Test
-        public void testMainDiagonalCopy() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            int[] diag = m.mainDiagonalCopy();
-            assertArrayEquals(new int[] { 1, 5, 9 }, diag);
-        }
-
-        @Test
-        public void testMainDiagonalCopy_NonSquare() {
+        public void testMainDiagonalCopy_TallNonSquare() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
             assertArrayEquals(new int[] { 1, 4 }, m.mainDiagonalCopy());
         }
@@ -1910,49 +1326,21 @@ class IntMatrixTest extends MatrixTestSupport {
     class SetMainDiagonalTests {
 
         @Test
-        public void testSetLU2RD() {
+        public void testSetMainDiagonal() {
             IntMatrix m = matrix.copy();
             m.setMainDiagonal(new int[] { 10, 20, 30 });
             assertEquals(10, m.get(0, 0));
             assertEquals(20, m.get(1, 1));
             assertEquals(30, m.get(2, 2));
 
-            // Test non-square matrix
+            // Non-square matrix
             IntMatrix nonSquare = IntMatrix.wrap(new int[][] { { 1, 2 } });
             nonSquare.setMainDiagonal(new int[] { 9 });
             assertEquals(9, nonSquare.get(0, 0));
 
-            // Test array too short
+            // Array too short or too long
             assertThrows(IllegalArgumentException.class, () -> m.setMainDiagonal(new int[] { 1, 2 }));
-        }
-
-        @Test
-        public void testSetMainDiagonal_Shape3By3() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            m.setMainDiagonal(new int[] { 10, 20, 30 });
-            assertEquals(10, m.get(0, 0));
-            assertEquals(20, m.get(1, 1));
-            assertEquals(30, m.get(2, 2));
-        }
-
-        @Test
-        public void testSetMainDiagonal_NonSquare() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            m.setMainDiagonal(new int[] { 9 });
-            assertEquals(9, m.get(0, 0));
-        }
-
-        @Test
-        public void testSetMainDiagonal_ArrayTooShort() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            assertThrows(IllegalArgumentException.class, () -> m.setMainDiagonal(new int[] { 1, 2 }));
-        }
-
-        @Test
-        public void testSetMainDiagonal() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            m.setMainDiagonal(new int[] { 9, 8 });
-            assertArrayEquals(new int[] { 9, 8 }, m.mainDiagonalCopy());
+            assertThrows(IllegalArgumentException.class, () -> m.setMainDiagonal(new int[] { 1, 2, 3, 4 }));
         }
 
         @Test
@@ -1961,66 +1349,30 @@ class IntMatrixTest extends MatrixTestSupport {
             assertThrows(IllegalArgumentException.class, () -> m.setMainDiagonal(null));
             assertThrows(IllegalArgumentException.class, () -> m.setAntiDiagonal(null));
         }
-
-        @Test
-        public void testSetLU2RD_invalidLength() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            assertThrows(IllegalArgumentException.class, () -> m.setMainDiagonal(new int[] { 1, 2, 3 }));
-        }
-
-        @Test
-        public void testSetMainDiagonal_InvalidLength() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            assertThrows(IllegalArgumentException.class, () -> m.setMainDiagonal(new int[] { 9 }));
-        }
     }
 
     @Nested
     class UpdateMainDiagonalTests {
 
         @Test
-        public void testUpdateLU2RD() {
+        public void testUpdateMainDiagonal() {
             IntMatrix m = matrix.copy();
             m.updateMainDiagonal(x -> x * 10);
             assertEquals(10, m.get(0, 0));
             assertEquals(50, m.get(1, 1));
             assertEquals(90, m.get(2, 2));
+            assertEquals(2, m.get(0, 1));
 
-            // Test non-square matrix
+            // Non-square matrix
             IntMatrix nonSquare = IntMatrix.wrap(new int[][] { { 1, 2 } });
             nonSquare.updateMainDiagonal(x -> x * 2);
             assertArrayEquals(new int[] { 2 }, nonSquare.mainDiagonalCopy());
         }
 
         @Test
-        public void testUpdateMainDiagonal_Shape3By3() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            m.updateMainDiagonal(x -> x * 10);
-            assertEquals(10, m.get(0, 0));
-            assertEquals(50, m.get(1, 1));
-            assertEquals(90, m.get(2, 2));
-            assertEquals(2, m.get(0, 1)); // unchanged
-        }
-
-        @Test
-        public void testUpdateMainDiagonal_NonSquare() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            m.updateMainDiagonal(x -> x * 2);
-            assertArrayEquals(new int[] { 2 }, m.mainDiagonalCopy());
-        }
-
-        @Test
-        public void testUpdateMainDiagonal() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            m.updateMainDiagonal(x -> x * 2);
-            assertArrayEquals(new int[] { 2, 8 }, m.mainDiagonalCopy());
-        }
-
-        @Test
         public void testUpdateMainDiagonal_SquaresOnlyDiagonalCells() {
             IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
             matrix.updateMainDiagonal(x -> x * x);
-            // matrix is now {{1, 2}, {3, 16}}
             assertEquals(1, matrix.get(0, 0));
             assertEquals(2, matrix.get(0, 1));
             assertEquals(3, matrix.get(1, 0));
@@ -2032,32 +1384,13 @@ class IntMatrixTest extends MatrixTestSupport {
     class AntiDiagonalCopyTests {
 
         @Test
-        public void testGetRU2LD() {
+        public void testAntiDiagonalCopy() {
             int[] antiDiagonal = matrix.antiDiagonalCopy();
             assertArrayEquals(new int[] { 3, 5, 7 }, antiDiagonal);
 
-            // Test non-square matrix
+            // Non-square matrix
             IntMatrix nonSquare = IntMatrix.wrap(new int[][] { { 1, 2 } });
             assertArrayEquals(new int[] { 2 }, nonSquare.antiDiagonalCopy());
-        }
-
-        @Test
-        public void testAntiDiagonalCopy_Shape3By3_ArrayValues() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            assertArrayEquals(new int[] { 3, 5, 7 }, m.antiDiagonalCopy());
-        }
-
-        @Test
-        public void testAntiDiagonalCopy_NonSquare() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            assertArrayEquals(new int[] { 2 }, m.antiDiagonalCopy());
-        }
-
-        @Test
-        public void testAntiDiagonalCopy() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            int[] diag = m.antiDiagonalCopy();
-            assertArrayEquals(new int[] { 3, 5, 7 }, diag);
         }
     }
 
@@ -2065,33 +1398,17 @@ class IntMatrixTest extends MatrixTestSupport {
     class SetAntiDiagonalTests {
 
         @Test
-        public void testSetRU2LD() {
+        public void testSetAntiDiagonal() {
             IntMatrix m = matrix.copy();
             m.setAntiDiagonal(new int[] { 10, 20, 30 });
             assertEquals(10, m.get(0, 2));
             assertEquals(20, m.get(1, 1));
             assertEquals(30, m.get(2, 0));
 
-            // Test non-square matrix
+            // Non-square matrix
             IntMatrix nonSquare = IntMatrix.wrap(new int[][] { { 1, 2 } });
             nonSquare.setAntiDiagonal(new int[] { 9 });
             assertEquals(9, nonSquare.get(0, 1));
-        }
-
-        @Test
-        public void testSetAntiDiagonal_Shape3By3() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            m.setAntiDiagonal(new int[] { 10, 20, 30 });
-            assertEquals(10, m.get(0, 2));
-            assertEquals(20, m.get(1, 1));
-            assertEquals(30, m.get(2, 0));
-        }
-
-        @Test
-        public void testSetAntiDiagonal_NonSquare() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            m.setAntiDiagonal(new int[] { 9 });
-            assertEquals(9, m.get(0, 1));
         }
 
         @Test
@@ -2099,81 +1416,30 @@ class IntMatrixTest extends MatrixTestSupport {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
             assertThrows(IllegalArgumentException.class, () -> m.setAntiDiagonal(new int[] { 1, 2 }));
         }
-
-        @Test
-        public void testSetAntiDiagonal_Shape3By3_ReplacesEveryDiagonalElement() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            m.setAntiDiagonal(new int[] { 30, 50, 70 });
-            assertEquals(30, m.get(0, 2));
-            assertEquals(50, m.get(1, 1));
-            assertEquals(70, m.get(2, 0));
-        }
-
-        @Test
-        public void testSetAntiDiagonal() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            m.setAntiDiagonal(new int[] { 9, 8 });
-            assertArrayEquals(new int[] { 9, 8 }, m.antiDiagonalCopy());
-        }
     }
 
     @Nested
     class UpdateAntiDiagonalTests {
 
         @Test
-        public void testUpdateRU2LD() {
+        public void testUpdateAntiDiagonal() {
             IntMatrix m = matrix.copy();
             m.updateAntiDiagonal(x -> x * 10);
             assertEquals(30, m.get(0, 2));
             assertEquals(50, m.get(1, 1));
             assertEquals(70, m.get(2, 0));
+            assertEquals(2, m.get(0, 1));
 
-            // Test non-square matrix
+            // Non-square matrix
             IntMatrix nonSquare = IntMatrix.wrap(new int[][] { { 1, 2 } });
             nonSquare.updateAntiDiagonal(x -> x * 2);
             assertArrayEquals(new int[] { 4 }, nonSquare.antiDiagonalCopy());
         }
 
         @Test
-        public void testUpdateAntiDiagonal_Shape3By3() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            m.updateAntiDiagonal(x -> x * 10);
-            assertEquals(30, m.get(0, 2));
-            assertEquals(50, m.get(1, 1));
-            assertEquals(70, m.get(2, 0));
-            assertEquals(2, m.get(0, 1)); // unchanged
-        }
-
-        @Test
-        public void testUpdateAntiDiagonal_NonSquare() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            m.updateAntiDiagonal(x -> x * 2);
-            assertArrayEquals(new int[] { 4 }, m.antiDiagonalCopy());
-        }
-
-        @Test
-        public void testUpdateAntiDiagonal_Shape3By3_OffsetsEveryDiagonalElement() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            m.updateAntiDiagonal(x -> x + 100);
-            assertEquals(103, m.get(0, 2));
-            assertEquals(105, m.get(1, 1));
-            assertEquals(107, m.get(2, 0));
-        }
-
-        @Test
-        public void testUpdateAntiDiagonal() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            m.updateAntiDiagonal(x -> x * 2);
-            int[] diag = m.antiDiagonalCopy();
-            assertEquals(4, diag[0]);
-            assertEquals(6, diag[1]);
-        }
-
-        @Test
         public void testUpdateAntiDiagonal_NegatesOnlyDiagonalCells() {
             IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
             matrix.updateAntiDiagonal(x -> -x);
-            // matrix is now {{1, -2}, {-3, 4}}
             assertEquals(1, matrix.get(0, 0));
             assertEquals(-2, matrix.get(0, 1));
             assertEquals(-3, matrix.get(1, 0));
@@ -2216,36 +1482,6 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testUpdateAll_BiFunction() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            m.updateAll((i, j) -> i * 10 + j);
-            assertEquals(0, m.get(0, 0));
-            assertEquals(1, m.get(0, 1));
-            assertEquals(10, m.get(1, 0));
-            assertEquals(11, m.get(1, 1));
-        }
-
-        @Test
-        public void testUpdateAll_UnaryOperator() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            m.updateAll(x -> x * 2);
-            assertEquals(2, m.get(0, 0));
-            assertEquals(4, m.get(0, 1));
-            assertEquals(6, m.get(1, 0));
-            assertEquals(8, m.get(1, 1));
-        }
-
-        @Test
-        public void testUpdateAll_BiFunction_Shape2By2() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            m.updateAll((i, j) -> (i + 1) * 10 + (j + 1));
-            assertEquals(11, m.get(0, 0));
-            assertEquals(12, m.get(0, 1));
-            assertEquals(21, m.get(1, 0));
-            assertEquals(22, m.get(1, 1));
-        }
-
-        @Test
         public void testUpdateAllByIndex() {
             IntMatrix matrix = IntMatrix.wrap(new int[][] { { 0, 0, 0 }, { 0, 0, 0 } });
             matrix.updateAll((i, j) -> i + j);
@@ -2268,15 +1504,11 @@ class IntMatrixTest extends MatrixTestSupport {
         @ParameterizedTest
         @EnumSource(value = ParallelMode.class, names = { "FORCE_OFF", "FORCE_ON" })
         public void testUpdateAll_ExplicitModesTransformEveryValue(final ParallelMode mode) {
-            final ParallelMode previous = Matrices.getParallelMode();
-            Matrices.setParallelMode(mode);
-            try {
+            Matrices.runWithParallelMode(mode, () -> {
                 final var matrix = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
                 matrix.updateAll(value -> value + 10);
                 assertEquals(IntMatrix.wrap(new int[][] { { 11, 12, 13 }, { 14, 15, 16 } }), matrix);
-            } finally {
-                Matrices.setParallelMode(previous);
-            }
+            });
         }
 
         @Test
@@ -2314,16 +1546,6 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testReplaceIfWithIndices() {
-            IntMatrix m = matrix.copy();
-            m.replaceIf((i, j) -> i == j, 0); // Replace diagonal
-            assertEquals(0, m.get(0, 0));
-            assertEquals(0, m.get(1, 1));
-            assertEquals(0, m.get(2, 2));
-            assertEquals(2, m.get(0, 1)); // unchanged
-        }
-
-        @Test
         public void testReplaceIf_Shape2By3() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
             m.replaceIf(x -> x > 3, 0);
@@ -2336,16 +1558,6 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testReplaceIf_WithIndices() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            m.replaceIf((i, j) -> i == j, 0); // Replace diagonal
-            assertEquals(0, m.get(0, 0));
-            assertEquals(0, m.get(1, 1));
-            assertEquals(0, m.get(2, 2));
-            assertEquals(2, m.get(0, 1)); // unchanged
-        }
-
-        @Test
         public void testReplaceIf_Predicate() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
             m.replaceIf(x -> x % 2 == 0, 99);
@@ -2353,37 +1565,6 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(99, m.get(0, 1));
             assertEquals(3, m.get(0, 2));
             assertEquals(99, m.get(1, 0));
-        }
-
-        // Verify it's a deep copy
-        @Test
-        public void testReplaceIf_BiPredicate() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            m.replaceIf((i, j) -> i == j, 0);
-            assertEquals(0, m.get(0, 0));
-            assertEquals(2, m.get(0, 1));
-            assertEquals(3, m.get(1, 0));
-            assertEquals(0, m.get(1, 1));
-        }
-
-        @Test
-        public void testReplaceIf_Predicate_Shape2By2() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            m.replaceIf(x -> x > 2, 99);
-            assertEquals(1, m.get(0, 0));
-            assertEquals(2, m.get(0, 1));
-            assertEquals(99, m.get(1, 0));
-            assertEquals(99, m.get(1, 1));
-        }
-
-        @Test
-        public void testReplaceIf_BiPredicate_Shape2By2() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            m.replaceIf((i, j) -> i == j, 99);
-            assertEquals(99, m.get(0, 0));
-            assertEquals(2, m.get(0, 1));
-            assertEquals(3, m.get(1, 0));
-            assertEquals(99, m.get(1, 1));
         }
 
         @Test
@@ -2415,15 +1596,11 @@ class IntMatrixTest extends MatrixTestSupport {
         @ParameterizedTest
         @EnumSource(value = ParallelMode.class, names = { "FORCE_OFF", "FORCE_ON" })
         public void testReplaceIf_ExplicitModesReplaceOnlyMatchingValues(final ParallelMode mode) {
-            final ParallelMode previous = Matrices.getParallelMode();
-            Matrices.setParallelMode(mode);
-            try {
+            Matrices.runWithParallelMode(mode, () -> {
                 final var matrix = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
                 matrix.replaceIf(value -> value % 2 == 0, 9);
                 assertEquals(IntMatrix.wrap(new int[][] { { 1, 9, 3 }, { 9, 5, 9 } }), matrix);
-            } finally {
-                Matrices.setParallelMode(previous);
-            }
+            });
         }
 
         @Test
@@ -2438,7 +1615,7 @@ class IntMatrixTest extends MatrixTestSupport {
 
             assertThrows(IllegalArgumentException.class, () -> emptyLike.updateMainDiagonal((Throwables.IntUnaryOperator<RuntimeException>) null));
             assertThrows(IllegalArgumentException.class, () -> emptyLike.updateAntiDiagonal((Throwables.IntUnaryOperator<RuntimeException>) null));
-            assertThrows(IllegalArgumentException.class, () -> m.replaceIf((Throwables.IntBiPredicate<RuntimeException>) null, 0));
+            assertThrows(IllegalArgumentException.class, () -> emptyLike.replaceIf((Throwables.IntPredicate<RuntimeException>) null, 0));
             assertThrows(IllegalArgumentException.class, () -> emptyLike.replaceIf((Throwables.IntBiPredicate<RuntimeException>) null, 0));
         }
 
@@ -2470,36 +1647,7 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRowColumnStatistics() {
-            // Test statistics on individual rows
-            List<Integer> rowSums = matrix.rowStreams().map(row -> row.sum()).toList();
-            assertEquals(3, rowSums.size());
-            assertEquals(6, rowSums.get(0).intValue()); // 1+2+3
-            assertEquals(15, rowSums.get(1).intValue()); // 4+5+6
-            assertEquals(24, rowSums.get(2).intValue()); // 7+8+9
-
-            // Test statistics on individual columns
-            List<Integer> colSums = matrix.columnStreams().map(col -> col.sum()).toList();
-            assertEquals(3, colSums.size());
-            assertEquals(12, colSums.get(0).intValue()); // 1+4+7
-            assertEquals(15, colSums.get(1).intValue()); // 2+5+8
-            assertEquals(18, colSums.get(2).intValue()); // 3+6+9
-
-            // Test min/max per row
-            List<Integer> rowMins = matrix.rowStreams().map(row -> row.min().orElse(0)).toList();
-            assertEquals(1, rowMins.get(0).intValue());
-            assertEquals(4, rowMins.get(1).intValue());
-            assertEquals(7, rowMins.get(2).intValue());
-
-            List<Integer> rowMaxs = matrix.rowStreams().map(row -> row.max().orElse(0)).toList();
-            assertEquals(3, rowMaxs.get(0).intValue());
-            assertEquals(6, rowMaxs.get(1).intValue());
-            assertEquals(9, rowMaxs.get(2).intValue());
-        }
-
-        @Test
         public void testScalarOperationsWithMap() {
-            // Test scalar addition using map
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
 
             IntMatrix addScalar = m.map(x -> x + 10);
@@ -2508,39 +1656,24 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(13, addScalar.get(1, 0));
             assertEquals(14, addScalar.get(1, 1));
 
-            // Test scalar subtraction
             IntMatrix subtractScalar = m.map(x -> x - 1);
             assertEquals(0, subtractScalar.get(0, 0));
             assertEquals(1, subtractScalar.get(0, 1));
             assertEquals(2, subtractScalar.get(1, 0));
             assertEquals(3, subtractScalar.get(1, 1));
 
-            // Test scalar multiplication
             IntMatrix multiplyScalar = m.map(x -> x * 3);
             assertEquals(3, multiplyScalar.get(0, 0));
             assertEquals(6, multiplyScalar.get(0, 1));
             assertEquals(9, multiplyScalar.get(1, 0));
             assertEquals(12, multiplyScalar.get(1, 1));
 
-            // Test scalar division
             IntMatrix m2 = IntMatrix.wrap(new int[][] { { 10, 20 }, { 30, 40 } });
             IntMatrix divideScalar = m2.map(x -> x / 10);
             assertEquals(1, divideScalar.get(0, 0));
             assertEquals(2, divideScalar.get(0, 1));
             assertEquals(3, divideScalar.get(1, 0));
             assertEquals(4, divideScalar.get(1, 1));
-        }
-
-        @Test
-        public void testMap_Shape2By2() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix result = m.map(x -> x * 10);
-            assertEquals(10, result.get(0, 0));
-            assertEquals(20, result.get(0, 1));
-            assertEquals(30, result.get(1, 0));
-            assertEquals(40, result.get(1, 1));
-            // Original should be unchanged
-            assertEquals(1, m.get(0, 0));
         }
 
         @Test
@@ -2556,34 +1689,11 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testMap_Shape2By2_ScalesAllCellsAndPreservesSource() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix result = m.map(x -> x * 2);
-            assertEquals(2, result.get(0, 0));
-            assertEquals(4, result.get(0, 1));
-            assertEquals(6, result.get(1, 0));
-            assertEquals(8, result.get(1, 1));
-            // Original should be unchanged
-            assertEquals(1, m.get(0, 0));
-        }
-
-        @Test
         public void testMapNullMapper() {
             IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
 
             assertThrows(IllegalArgumentException.class, () -> matrix.map((Throwables.IntUnaryOperator<RuntimeException>) null));
             assertThrows(IllegalArgumentException.class, () -> matrix.mapToObj((Throwables.IntFunction<String, RuntimeException>) null, String.class));
-        }
-
-        @Test
-        public void testIntMatrixRowsForZeroColumnMatrix() {
-            final IntMatrix matrix = IntMatrix.wrap(new int[][] { {}, {}, {} });
-            final List<int[]> rows = matrix.rowStreams().map(IntStream::toArray).toList();
-
-            assertEquals(3, rows.size());
-            assertArrayEquals(new int[0], rows.get(0));
-            assertArrayEquals(new int[0], rows.get(1));
-            assertArrayEquals(new int[0], rows.get(2));
         }
 
         @Test
@@ -2593,7 +1703,6 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(-1, m.get(0, 0));
             assertEquals(-4, m.get(1, 1));
 
-            // Test operations with negative values
             IntMatrix doubled = m.map(x -> x * 2);
             assertEquals(-2, doubled.get(0, 0));
             assertEquals(-8, doubled.get(1, 1));
@@ -2611,38 +1720,14 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testMapToLong_Shape2By2() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            LongMatrix result = m.mapToLong(x -> (long) x * 1000000);
-            assertEquals(1000000L, result.get(0, 0));
-            assertEquals(4000000L, result.get(1, 1));
-        }
-
-        @Test
-        public void testMapToLong_Shape2By2_ScalesFirstRowToLong() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            LongMatrix result = m.mapToLong(x -> x * 1000L);
-            assertEquals(1000L, result.get(0, 0));
-            assertEquals(4000L, result.get(1, 1));
-        }
-
-        @Test
         public void testMapToLong_Shape2By2_EveryLongValue() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
             LongMatrix result = m.mapToLong(x -> (long) x);
-            assertEquals(1L, result.get(0, 0));
-            assertEquals(2L, result.get(0, 1));
-            assertEquals(3L, result.get(1, 0));
-            assertEquals(4L, result.get(1, 1));
-        }
-
-        @Test
-        public void testMapToLong_Shape2By2_ConvertsEveryCellToLong() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            LongMatrix result = m.mapToLong(i -> (long) i);
             assertEquals(2, result.rowCount());
             assertEquals(2, result.columnCount());
             assertEquals(1L, result.get(0, 0));
+            assertEquals(2L, result.get(0, 1));
+            assertEquals(3L, result.get(1, 0));
             assertEquals(4L, result.get(1, 1));
         }
     }
@@ -2658,39 +1743,15 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testMapToDouble_Shape2By2() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            DoubleMatrix result = m.mapToDouble(x -> x * 0.1);
-            assertEquals(0.1, result.get(0, 0), 0.0001);
-            assertEquals(0.4, result.get(1, 1), 0.0001);
-        }
-
-        @Test
-        public void testMapToDouble_Shape2By2_ScalesFirstRowToDouble() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            DoubleMatrix result = m.mapToDouble(x -> x * 0.5);
-            assertEquals(0.5, result.get(0, 0), 0.0001);
-            assertEquals(2.0, result.get(1, 1), 0.0001);
-        }
-
-        @Test
         public void testMapToDouble_Shape2By2_ConvertsEveryCellToDouble() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
             DoubleMatrix result = m.mapToDouble(x -> (double) x);
+            assertEquals(2, result.rowCount());
+            assertEquals(2, result.columnCount());
             assertEquals(1.0, result.get(0, 0), 0.0);
             assertEquals(2.0, result.get(0, 1), 0.0);
             assertEquals(3.0, result.get(1, 0), 0.0);
             assertEquals(4.0, result.get(1, 1), 0.0);
-        }
-
-        @Test
-        public void testMapToDouble_Shape2By2_ConvertsEveryCellToDouble_Shape2By2() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            DoubleMatrix result = m.mapToDouble(i -> (double) i);
-            assertEquals(2, result.rowCount());
-            assertEquals(2, result.columnCount());
-            assertEquals(1.0, result.get(0, 0), 0.0001);
-            assertEquals(4.0, result.get(1, 1), 0.0001);
         }
     }
 
@@ -2703,14 +1764,6 @@ class IntMatrixTest extends MatrixTestSupport {
             Matrix<String> result = m.mapToObj(x -> "val:" + x, String.class);
             assertEquals("val:1", result.get(0, 0));
             assertEquals("val:4", result.get(1, 1));
-        }
-
-        @Test
-        public void testMapToObj_Shape2By2() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            Matrix<String> result = m.mapToObj(x -> "Value:" + x, String.class);
-            assertEquals("Value:1", result.get(0, 0));
-            assertEquals("Value:4", result.get(1, 1));
         }
 
         @Test
@@ -2770,7 +1823,6 @@ class IntMatrixTest extends MatrixTestSupport {
     @Nested
     class FillTests {
 
-        // Modify copy shouldn't affect original
         @Test
         public void testFillWithValue() {
             IntMatrix m = matrix.copy();
@@ -2783,48 +1835,7 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testFill_WithValue() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            m.fill(99);
-            for (int i = 0; i < m.rowCount(); i++) {
-                for (int j = 0; j < m.columnCount(); j++) {
-                    assertEquals(99, m.get(i, j));
-                }
-            }
-        }
-
-        @Test
-        public void testFill_Value() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            m.fill(99);
-            assertEquals(99, m.get(0, 0));
-            assertEquals(99, m.get(0, 1));
-            assertEquals(99, m.get(1, 0));
-            assertEquals(99, m.get(1, 1));
-        }
-
-        @Test
-        public void testFill_Value_Shape2By2() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            m.fill(9);
-            assertEquals(9, m.get(0, 0));
-            assertEquals(9, m.get(0, 1));
-            assertEquals(9, m.get(1, 0));
-            assertEquals(9, m.get(1, 1));
-        }
-
-        @Test
-        public void testFill() {
-            IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            matrix.fill(5);
-            assertEquals(5, matrix.get(0, 0));
-            assertEquals(5, matrix.get(0, 1));
-            assertEquals(5, matrix.get(1, 0));
-            assertEquals(5, matrix.get(1, 1));
-        }
-
-        @Test
-        public void testIntMatrixFill() {
+        public void testFillNonSquare() {
             IntMatrix matrix = IntMatrix.wrap(new int[2][3]);
             matrix.fill(7);
             for (int i = 0; i < 2; i++) {
@@ -2851,18 +1862,6 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testCopyFromAtPosition() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 } });
-            int[][] patch = { { 1, 2 }, { 3, 4 } };
-            m.copyFrom(1, 1, patch);
-            assertEquals(0, m.get(0, 0)); // unchanged
-            assertEquals(1, m.get(1, 1));
-            assertEquals(2, m.get(1, 2));
-            assertEquals(3, m.get(2, 1));
-            assertEquals(4, m.get(2, 2));
-        }
-
-        @Test
         public void testCopyFrom_Shape2By2() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
             m.copyFrom(new int[][] { { 10, 20 }, { 30, 40 } });
@@ -2881,26 +1880,6 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(88, m.get(1, 2));
         }
 
-        @Test
-        public void testCopyFrom_Shape2By2_EveryCellValue() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            m.copyFrom(new int[][] { { 9, 8 }, { 7, 6 } });
-            assertEquals(9, m.get(0, 0));
-            assertEquals(8, m.get(0, 1));
-            assertEquals(7, m.get(1, 0));
-            assertEquals(6, m.get(1, 1));
-        }
-
-        @Test
-        public void testCopyFrom_WithOffset() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            m.copyFrom(1, 1, new int[][] { { 99 } });
-            assertEquals(1, m.get(0, 0));
-            assertEquals(99, m.get(1, 1));
-            assertEquals(9, m.get(2, 2));
-        }
-
-        // Original unchanged
         @Test
         public void testCopyFrom_WithOffset_PartialFill() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 } });
@@ -2937,13 +1916,6 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(4, matrix.get(2, 2));
         }
 
-        @Test
-        public void testCopyFrom_OutOfBounds() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            int[][] patch = { { 1, 2 }, { 3, 4 } };
-            assertThrows(IndexOutOfBoundsException.class, () -> m.copyFrom(-1, 0, patch));
-        }
-
         @ParameterizedTest
         @CsvSource({ "-1, 0", "3, 0", "0, -1", "0, 3" })
         public void testCopyFrom_RejectsOffsetsOutsideDestination(final int row, final int column) {
@@ -2968,51 +1940,6 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(1, matrix.get(0, 0));
             assertEquals(99, copy.get(0, 0));
         }
-
-        @Test
-        public void testCopy_Shape2By2() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix copy = m.copy();
-            assertEquals(m.rowCount(), copy.rowCount());
-            assertEquals(m.columnCount(), copy.columnCount());
-            assertEquals(1, copy.get(0, 0));
-
-            // Modify copy shouldn't affect original
-            copy.set(0, 0, 99);
-            assertEquals(1, m.get(0, 0));
-            assertEquals(99, copy.get(0, 0));
-        }
-
-        @Test
-        public void testCopy_Shape2By2_DimensionsAndIndependentStorage() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix copy = m.copy();
-            assertEquals(2, copy.rowCount());
-            assertEquals(2, copy.columnCount());
-            assertEquals(1, copy.get(0, 0));
-
-            // Verify it's a deep copy
-            copy.set(0, 0, 99);
-            assertEquals(1, m.get(0, 0));
-        }
-
-        @Test
-        public void testExactIntMultiplicationNarrowsFinishedCellsAndResetsEveryScratchRow() {
-            final IntMatrix left = IntMatrix
-                    .wrap(new int[][] { { 2_000_000_000, 2_000_000_000, -2_000_000_000 }, { -2_000_000_000, -2_000_000_000, 2_000_000_000 }, { 1, 2, 3 } });
-            final IntMatrix right = IntMatrix.wrap(new int[][] { { 1, -1 }, { 1, -1 }, { 1, -1 } });
-            final IntMatrix leftBefore = left.copy();
-            final IntMatrix rightBefore = right.copy();
-
-            final IntMatrix product = left.matrixMultiplyExact(right);
-
-            assertEquals(IntMatrix.wrap(new int[][] { { 2_000_000_000, -2_000_000_000 }, { -2_000_000_000, 2_000_000_000 }, { 6, -6 } }), product);
-            assertEquals(leftBefore, left);
-            assertEquals(rightBefore, right);
-            assertNotSame(product.rowView(0), product.rowView(1));
-            assertEquals(0,
-                    IntMatrix.wrap(new int[] { 100_000, 100_000 }).matrixMultiplyExact(IntMatrix.wrap(new int[][] { { 100_000 }, { -100_000 } })).get(0, 0));
-        }
     }
 
     @Nested
@@ -3025,21 +1952,11 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(3, subset.columnCount());
             assertEquals(4, subset.get(0, 0));
             assertEquals(7, subset.get(1, 0));
+            assertEquals(9, subset.get(1, 2));
 
-            // Test bounds
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.copyRows(-1, 2));
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.copyRows(0, 4));
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.copyRows(2, 1));
-        }
-
-        @Test
-        public void testCopyRows_Shape3By3() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            IntMatrix subset = m.copyRows(1, 3);
-            assertEquals(2, subset.rowCount());
-            assertEquals(3, subset.columnCount());
-            assertEquals(4, subset.get(0, 0));
-            assertEquals(9, subset.get(1, 2));
         }
 
         @Test
@@ -3052,7 +1969,6 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(6, copy.get(1, 1));
         }
 
-        // Regression: copy with an empty range in either dimension must not throw.
         @Test
         public void testCopyRowsEmptyRange_ReturnsEmptyMatrix() {
             // Regression: copyRows(from, from) on a matrix with columns > 0 must not throw.
@@ -3063,20 +1979,6 @@ class IntMatrixTest extends MatrixTestSupport {
             IntMatrix emptyAtEnd = matrix.copyRows(matrix.rowCount(), matrix.rowCount());
             assertEquals(0, emptyAtEnd.rowCount());
             assertEquals(3, emptyAtEnd.columnCount());
-        }
-
-        @Test
-        public void testCopy_InvalidRange() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.copyRows(0, 5));
-        }
-
-        @Test
-        public void testCopyRows_OutOfBounds() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.copyRows(-1, 2));
-            assertThrows(IndexOutOfBoundsException.class, () -> m.copyRows(0, 3));
-            assertThrows(IndexOutOfBoundsException.class, () -> m.copyRows(2, 1));
         }
     }
 
@@ -3093,19 +1995,8 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(5, submatrix.get(1, 0));
             assertEquals(6, submatrix.get(1, 1));
 
-            // Test bounds
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.copyRegion(0, 2, -1, 2));
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.copyRegion(0, 2, 0, 4));
-        }
-
-        @Test
-        public void testCopyRegion_Shape3By3() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            IntMatrix submatrix = m.copyRegion(0, 2, 1, 3);
-            assertEquals(2, submatrix.rowCount());
-            assertEquals(2, submatrix.columnCount());
-            assertEquals(2, submatrix.get(0, 0));
-            assertEquals(6, submatrix.get(1, 1));
         }
 
         @Test
@@ -3132,10 +2023,8 @@ class IntMatrixTest extends MatrixTestSupport {
         public void testCopyRegion_IndependentOfOriginal() {
             IntMatrix src = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
             IntMatrix region = src.copyRegion(0, 2, 1, 3);
-            // Mutating the region must NOT change the original.
             region.set(0, 0, 999);
             assertEquals(2, src.get(0, 1));
-            // Mutating the original must NOT change the region.
             src.set(0, 1, 888);
             assertEquals(999, region.get(0, 0));
         }
@@ -3155,13 +2044,6 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(0, bothEmpty.rowCount());
             assertEquals(0, bothEmpty.columnCount());
         }
-
-        @Test
-        public void testCopyRegion_OutOfBounds() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.copyRegion(0, 2, -1, 2));
-            assertThrows(IndexOutOfBoundsException.class, () -> m.copyRegion(0, 2, 0, 3));
-        }
     }
 
     @Nested
@@ -3171,6 +2053,8 @@ class IntMatrixTest extends MatrixTestSupport {
         public void testResize() {
             IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
             IntMatrix extended = matrix.resize(3, 3);
+            assertEquals(3, extended.rowCount());
+            assertEquals(3, extended.columnCount());
             assertEquals(1, extended.get(0, 0));
             assertEquals(2, extended.get(0, 1));
             assertEquals(0, extended.get(0, 2));
@@ -3209,10 +2093,11 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(1, extended.get(0, 0));
             assertEquals(0, extended.get(3, 3)); // new cells are 0
 
-            // Test truncation
             IntMatrix truncated = matrix.resize(2, 2);
             assertEquals(2, truncated.rowCount());
             assertEquals(2, truncated.columnCount());
+            assertEquals(1, truncated.get(0, 0));
+            assertEquals(5, truncated.get(1, 1));
         }
 
         @Test
@@ -3221,53 +2106,10 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(4, extended.rowCount());
             assertEquals(4, extended.columnCount());
             assertEquals(1, extended.get(0, 0));
-            assertEquals(-1, extended.get(3, 3)); // new cell
+            assertEquals(-1, extended.get(3, 3));
 
-            // Test negative dimensions
             assertThrows(IllegalArgumentException.class, () -> matrix.resize(-1, 3, 0));
             assertThrows(IllegalArgumentException.class, () -> matrix.resize(3, -1, 0));
-        }
-
-        // Original values at offset position
-        @Test
-        public void testResize_Larger() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix extended = m.resize(4, 4);
-            assertEquals(4, extended.rowCount());
-            assertEquals(4, extended.columnCount());
-            assertEquals(1, extended.get(0, 0));
-            assertEquals(4, extended.get(1, 1));
-            assertEquals(0, extended.get(3, 3)); // new cells are 0
-        }
-
-        @Test
-        public void testResize_Smaller() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            IntMatrix truncated = m.resize(2, 2);
-            assertEquals(2, truncated.rowCount());
-            assertEquals(2, truncated.columnCount());
-            assertEquals(1, truncated.get(0, 0));
-            assertEquals(5, truncated.get(1, 1));
-        }
-
-        @Test
-        public void testResize_WithDefaultValue() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix extended = m.resize(3, 3, -1);
-            assertEquals(3, extended.rowCount());
-            assertEquals(3, extended.columnCount());
-            assertEquals(1, extended.get(0, 0));
-            assertEquals(-1, extended.get(2, 2)); // new cell
-        }
-
-        @Test
-        public void testResize_NewSize() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix extended = m.resize(3, 3);
-            assertEquals(3, extended.rowCount());
-            assertEquals(3, extended.columnCount());
-            assertEquals(1, extended.get(0, 0));
-            assertEquals(0, extended.get(2, 2));
         }
 
         @Test
@@ -3279,17 +2121,7 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(1, extended.get(0, 0));
             assertEquals(99, extended.get(0, 2));
             assertEquals(99, extended.get(1, 0));
-        }
-
-        @Test
-        public void testResize_WithDefaultValue_Shape1By2_CustomPaddingValue() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            IntMatrix extended = m.resize(2, 3, 99);
-            assertEquals(2, extended.rowCount());
-            assertEquals(3, extended.columnCount());
-            assertEquals(1, extended.get(0, 0));
             assertEquals(99, extended.get(1, 1));
-            assertEquals(99, extended.get(0, 2));
         }
 
         @Test
@@ -3306,30 +2138,18 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(IntMatrix.wrap(new int[][] { { 1 }, { 3 }, { 9 } }), matrix.resize(3, 1, 9));
             assertEquals(IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } }), matrix);
         }
-
-        @Test
-        public void testResize_WithNegativeDimensions() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            assertThrows(IllegalArgumentException.class, () -> m.resize(-1, 3, 0));
-            assertThrows(IllegalArgumentException.class, () -> m.resize(3, -1, 0));
-        }
     }
 
     @Nested
     class PadTests {
 
-        // Check original values
         @Test
         public void testPadDirectional() {
             IntMatrix extended = matrix.pad(1, 1, 2, 2);
             assertEquals(5, extended.rowCount()); // 1 + 3 + 1
             assertEquals(7, extended.columnCount()); // 2 + 3 + 2
-
-            // Original values should be at offset position
             assertEquals(1, extended.get(1, 2));
             assertEquals(5, extended.get(2, 3));
-
-            // New cells should be 0
             assertEquals(0, extended.get(0, 0));
         }
 
@@ -3338,91 +2158,32 @@ class IntMatrixTest extends MatrixTestSupport {
             IntMatrix extended = matrix.pad(1, 1, 1, 1, -1);
             assertEquals(5, extended.rowCount());
             assertEquals(5, extended.columnCount());
-
-            // Check original values
             assertEquals(1, extended.get(1, 1));
-
-            // Check new values
             assertEquals(-1, extended.get(0, 0));
             assertEquals(-1, extended.get(4, 4));
 
-            // Test negative values
             assertThrows(IllegalArgumentException.class, () -> matrix.pad(-1, 1, 1, 1, 0));
         }
 
         @Test
-        public void testPad_Directional() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            IntMatrix extended = m.pad(1, 1, 2, 2);
-            assertEquals(5, extended.rowCount()); // 1 + 3 + 1
-            assertEquals(7, extended.columnCount()); // 2 + 3 + 2
-
-            // Original values at offset position
-            assertEquals(1, extended.get(1, 2));
-            assertEquals(5, extended.get(2, 3));
-
-            // New cells are 0
-            assertEquals(0, extended.get(0, 0));
-        }
-
-        @Test
-        public void testPad_DirectionalWithDefault() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            IntMatrix extended = m.pad(1, 1, 1, 1, -1);
-            assertEquals(5, extended.rowCount());
-            assertEquals(5, extended.columnCount());
-
-            // Check original values
-            assertEquals(1, extended.get(1, 1));
-
-            // Check new values
-            assertEquals(-1, extended.get(0, 0));
-            assertEquals(-1, extended.get(4, 4));
-        }
-
-        @Test
-        public void testPad_Directions() {
+        public void testPad_SingleCell() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 5 } });
             IntMatrix extended = m.pad(1, 1, 1, 1);
             assertEquals(3, extended.rowCount());
             assertEquals(3, extended.columnCount());
             assertEquals(5, extended.get(1, 1));
             assertEquals(0, extended.get(0, 0));
+
+            IntMatrix withDefault = m.pad(1, 1, 1, 1, 9);
+            assertEquals(3, withDefault.rowCount());
+            assertEquals(3, withDefault.columnCount());
+            assertEquals(5, withDefault.get(1, 1));
+            assertEquals(9, withDefault.get(0, 0));
+            assertEquals(9, withDefault.get(2, 2));
         }
 
         @Test
-        public void testPad_DirectionsWithDefault() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 5 } });
-            IntMatrix extended = m.pad(1, 1, 1, 1, 9);
-            assertEquals(3, extended.rowCount());
-            assertEquals(3, extended.columnCount());
-            assertEquals(5, extended.get(1, 1));
-            assertEquals(9, extended.get(0, 0));
-            assertEquals(9, extended.get(2, 2));
-        }
-
-        @Test
-        public void testPad_Directional_Shape2By2() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix extended = m.pad(1, 1, 1, 1);
-            assertEquals(4, extended.rowCount());
-            assertEquals(4, extended.columnCount());
-            assertEquals(1, extended.get(1, 1));
-            assertEquals(0, extended.get(0, 0));
-        }
-
-        @Test
-        public void testPad_Directional_WithDefaultValue() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            IntMatrix extended = m.pad(1, 1, 1, 1, 99);
-            assertEquals(3, extended.rowCount());
-            assertEquals(4, extended.columnCount());
-            assertEquals(1, extended.get(1, 1));
-            assertEquals(99, extended.get(0, 0));
-        }
-
-        @Test
-        public void testPad() {
+        public void testPad_Shape1By2() {
             IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2 } });
             IntMatrix extended = matrix.pad(1, 1, 1, 1);
             assertEquals(3, extended.rowCount());
@@ -3440,9 +2201,6 @@ class IntMatrixTest extends MatrixTestSupport {
         public void testPadWithFill() {
             IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2 } });
             IntMatrix padded = matrix.pad(1, 1, 2, 2, 9);
-            // Result: [[9, 9, 9, 9, 9, 9],
-            //          [9, 9, 1, 2, 9, 9],
-            //          [9, 9, 9, 9, 9, 9]]
             assertEquals(3, padded.rowCount());
             assertEquals(6, padded.columnCount());
             assertEquals(9, padded.get(0, 0));
@@ -3486,7 +2244,6 @@ class IntMatrixTest extends MatrixTestSupport {
 
         @Test
         public void testPad_EmptyMatrixWithPaddingFillsFully() {
-            // Padding an empty matrix should produce a matrix entirely filled with defaultValue.
             IntMatrix empty = IntMatrix.empty();
             IntMatrix padded = empty.pad(1, 1, 1, 1, 9);
             assertEquals(2, padded.rowCount());
@@ -3514,12 +2271,6 @@ class IntMatrixTest extends MatrixTestSupport {
             assertNotSame(matrix, copy);
         }
 
-        @Test
-        public void testPad_DirectionalWithNegativeValues() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            assertThrows(IllegalArgumentException.class, () -> m.pad(-1, 1, 1, 1, 0));
-        }
-
         @ParameterizedTest
         @CsvSource({ "-1, 0, 0, 0", "0, -1, 0, 0", "0, 0, -1, 0", "0, 0, 0, -1", "2147483647, 0, 0, 0", "0, 0, 0, 2147483647" })
         public void testPad_RejectsNegativeOrOverflowingDimensions(final int top, final int bottom, final int left, final int right) {
@@ -3533,58 +2284,11 @@ class IntMatrixTest extends MatrixTestSupport {
     class FlipHorizontallyInPlaceTests {
 
         @Test
-        public void testReverseH() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            m.flipHorizontallyInPlace();
-            assertEquals(3, m.get(0, 0));
-            assertEquals(2, m.get(0, 1));
-            assertEquals(1, m.get(0, 2));
-            assertEquals(6, m.get(1, 0));
-            assertEquals(5, m.get(1, 1));
-            assertEquals(4, m.get(1, 2));
-        }
-
-        @Test
         public void testFlipHorizontallyInPlace() {
             IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
             matrix.flipHorizontallyInPlace();
             assertArrayEquals(new int[] { 3, 2, 1 }, matrix.rowView(0));
             assertArrayEquals(new int[] { 6, 5, 4 }, matrix.rowView(1));
-        }
-    }
-
-    @Nested
-    class FlipVerticallyInPlaceTests {
-
-        @Test
-        public void testReverseV() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
-            m.flipVerticallyInPlace();
-            assertEquals(5, m.get(0, 0));
-            assertEquals(6, m.get(0, 1));
-            assertEquals(3, m.get(1, 0));
-            assertEquals(4, m.get(1, 1));
-            assertEquals(1, m.get(2, 0));
-            assertEquals(2, m.get(2, 1));
-        }
-
-        @Test
-        public void testFlipVerticallyInPlace() {
-            IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
-            matrix.flipVerticallyInPlace();
-            assertArrayEquals(new int[] { 5, 6 }, matrix.rowView(0));
-            assertArrayEquals(new int[] { 3, 4 }, matrix.rowView(1));
-            assertArrayEquals(new int[] { 1, 2 }, matrix.rowView(2));
-        }
-
-        @Test
-        public void testFlipVerticallyInPlace_OddRowCount() {
-            // The middle row should remain untouched; outer rows should be swapped.
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
-            m.flipVerticallyInPlace();
-            assertArrayEquals(new int[] { 5, 6 }, m.rowCopy(0));
-            assertArrayEquals(new int[] { 3, 4 }, m.rowCopy(1));
-            assertArrayEquals(new int[] { 1, 2 }, m.rowCopy(2));
         }
     }
 
@@ -3598,7 +2302,6 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(2, flipped.get(0, 1));
             assertEquals(1, flipped.get(0, 2));
 
-            // Original should be unchanged
             assertEquals(1, matrix.get(0, 0));
         }
 
@@ -3609,7 +2312,6 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(3, flipped.get(0, 0));
             assertEquals(2, flipped.get(0, 1));
             assertEquals(1, flipped.get(0, 2));
-            // Original unchanged
             assertEquals(1, m.get(0, 0));
         }
     }
@@ -3617,7 +2319,6 @@ class IntMatrixTest extends MatrixTestSupport {
     @Nested
     class FlipVerticallyTests {
 
-        // Test empty matrix
         @Test
         public void testFlipV() {
             IntMatrix flipped = matrix.flipVertically();
@@ -3625,7 +2326,6 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(8, flipped.get(0, 1));
             assertEquals(9, flipped.get(0, 2));
 
-            // Original should be unchanged
             assertEquals(1, matrix.get(0, 0));
         }
 
@@ -3635,7 +2335,6 @@ class IntMatrixTest extends MatrixTestSupport {
             IntMatrix flipped = m.flipVertically();
             assertEquals(3, flipped.get(0, 0));
             assertEquals(1, flipped.get(1, 0));
-            // Original unchanged
             assertEquals(1, m.get(0, 0));
         }
 
@@ -3646,7 +2345,6 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(5, flipped.get(0, 0));
             assertEquals(3, flipped.get(1, 0));
             assertEquals(1, flipped.get(2, 0));
-            // Original unchanged
             assertEquals(1, m.get(0, 0));
         }
     }
@@ -3664,17 +2362,6 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(1, rotated.get(0, 1));
             assertEquals(4, rotated.get(1, 0));
             assertEquals(2, rotated.get(1, 1));
-        }
-
-        @Test
-        public void testRotate90_Shape2By3() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            IntMatrix rotated = m.rotate90();
-            assertEquals(3, rotated.rowCount());
-            assertEquals(2, rotated.columnCount());
-            assertEquals(4, rotated.get(0, 0));
-            assertEquals(1, rotated.get(0, 1));
-            assertEquals(6, rotated.get(2, 0));
         }
 
         @Test
@@ -3733,19 +2420,11 @@ class IntMatrixTest extends MatrixTestSupport {
     class Rotate270Tests {
 
         @Test
-        public void testRotate270() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            IntMatrix rotated = m.rotate270();
-            assertEquals(3, rotated.rowCount());
-            assertEquals(2, rotated.columnCount());
-            assertEquals(3, rotated.get(0, 0));
-            assertEquals(6, rotated.get(0, 1));
-        }
-
-        @Test
         public void testRotate270NonSquare() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
             IntMatrix r = m.rotate270();
+            assertEquals(3, r.rowCount());
+            assertEquals(2, r.columnCount());
             assertArrayEquals(new int[] { 3, 6 }, r.rowCopy(0));
             assertArrayEquals(new int[] { 2, 5 }, r.rowCopy(1));
             assertArrayEquals(new int[] { 1, 4 }, r.rowCopy(2));
@@ -3761,12 +2440,9 @@ class IntMatrixTest extends MatrixTestSupport {
             IntMatrix transposed = m.transpose();
             assertEquals(3, transposed.rowCount());
             assertEquals(2, transposed.columnCount());
-            assertEquals(1, transposed.get(0, 0));
-            assertEquals(4, transposed.get(0, 1));
-            assertEquals(2, transposed.get(1, 0));
-            assertEquals(5, transposed.get(1, 1));
-            assertEquals(3, transposed.get(2, 0));
-            assertEquals(6, transposed.get(2, 1));
+            assertArrayEquals(new int[] { 1, 4 }, transposed.rowCopy(0));
+            assertArrayEquals(new int[] { 2, 5 }, transposed.rowCopy(1));
+            assertArrayEquals(new int[] { 3, 6 }, transposed.rowCopy(2));
         }
 
         @Test
@@ -3787,23 +2463,12 @@ class IntMatrixTest extends MatrixTestSupport {
             IntMatrix t = m.transpose();
             assertEquals(4, t.rowCount());
             assertEquals(2, t.columnCount());
-            // (i,j) in m -> (j,i) in t
             for (int i = 0; i < m.rowCount(); i++) {
                 for (int j = 0; j < m.columnCount(); j++) {
                     assertEquals(m.get(i, j), t.get(j, i));
                 }
             }
-            // Transpose-of-transpose returns to original.
             assertEquals(m, t.transpose());
-        }
-
-        @Test
-        public void testTransposeNonSquare() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            IntMatrix t = m.transpose();
-            assertArrayEquals(new int[] { 1, 4 }, t.rowCopy(0));
-            assertArrayEquals(new int[] { 2, 5 }, t.rowCopy(1));
-            assertArrayEquals(new int[] { 3, 6 }, t.rowCopy(2));
         }
 
         @Test
@@ -3843,7 +2508,6 @@ class IntMatrixTest extends MatrixTestSupport {
         @Test
         public void testReshape_ExpandWithDefaults() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            // reshape allows different sizes; extra positions are filled with default values (0)
             IntMatrix reshaped = m.reshapeAndPad(3, 3);
             assertEquals(3, reshaped.rowCount());
             assertEquals(3, reshaped.columnCount());
@@ -3851,7 +2515,6 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(2, reshaped.get(0, 1));
             assertEquals(3, reshaped.get(0, 2));
             assertEquals(4, reshaped.get(1, 0));
-            // Extra positions filled with 0
             assertEquals(0, reshaped.get(1, 1));
             assertEquals(0, reshaped.get(2, 2));
         }
@@ -3882,13 +2545,11 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(3, r.columnCount());
             assertArrayEquals(new int[] { 1, 2, 3 }, r.rowCopy(0));
             assertArrayEquals(new int[] { 4, 5, 6 }, r.rowCopy(1));
-            // Last cell of the source goes into row 2; the extra cells should be zero-padded.
             assertArrayEquals(new int[] { 7, 0, 0 }, r.rowCopy(2));
         }
 
         @Test
         public void testReshape_OvershootFillsTrailingRowsWithZeros() {
-            // newRowCount * newColumnCount > elementCount: trailing rows should be all zeros.
             IntMatrix src = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
             IntMatrix r = src.reshapeAndPad(4, 2);
             assertArrayEquals(new int[] { 1, 2 }, r.rowCopy(0));
@@ -3922,17 +2583,9 @@ class IntMatrixTest extends MatrixTestSupport {
             IntMatrix repeated = m.repeatElements(2, 3);
             assertEquals(2, repeated.rowCount());
             assertEquals(6, repeated.columnCount());
+            assertArrayEquals(new int[] { 1, 1, 1, 2, 2, 2 }, repeated.rowView(0));
+            assertArrayEquals(new int[] { 1, 1, 1, 2, 2, 2 }, repeated.rowView(1));
 
-            // Check pattern
-            assertEquals(1, repeated.get(0, 0));
-            assertEquals(1, repeated.get(0, 1));
-            assertEquals(1, repeated.get(0, 2));
-            assertEquals(2, repeated.get(0, 3));
-            assertEquals(2, repeated.get(0, 4));
-            assertEquals(2, repeated.get(0, 5));
-            assertEquals(1, repeated.get(1, 0)); // second row same as first
-
-            // Test invalid arguments
             assertThrows(IllegalArgumentException.class, () -> m.repeatElements(0, 1));
             assertThrows(IllegalArgumentException.class, () -> m.repeatElements(1, 0));
         }
@@ -3946,30 +2599,9 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(1, result.get(0, 0));
             assertEquals(1, result.get(0, 1));
             assertEquals(1, result.get(1, 0));
-            assertEquals(4, result.get(3, 3));
-        }
-
-        @Test
-        public void testRepeatElements_Shape2By2_RepeatedBlockAndAdjacentValue() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix result = m.repeatElements(2, 2);
-            assertEquals(4, result.rowCount());
-            assertEquals(4, result.columnCount());
-            assertEquals(1, result.get(0, 0));
-            assertEquals(1, result.get(0, 1));
-            assertEquals(1, result.get(1, 0));
             assertEquals(1, result.get(1, 1));
             assertEquals(2, result.get(0, 2));
-        }
-
-        @Test
-        public void testRepeatElements_RepeatsCellsTwiceVerticallyAndThreeTimesHorizontally() {
-            IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            IntMatrix repeated = matrix.repeatElements(2, 3);
-            assertEquals(2, repeated.rowCount());
-            assertEquals(6, repeated.columnCount());
-            assertArrayEquals(new int[] { 1, 1, 1, 2, 2, 2 }, repeated.rowView(0));
-            assertArrayEquals(new int[] { 1, 1, 1, 2, 2, 2 }, repeated.rowView(1));
+            assertEquals(4, result.get(3, 3));
         }
 
         @Test
@@ -3980,13 +2612,6 @@ class IntMatrixTest extends MatrixTestSupport {
             assertNotSame(matrix, result);
             result.set(0, 0, 0);
             assertEquals(1, matrix.get(0, 0));
-        }
-
-        @Test
-        public void testRepeatElements_InvalidArguments() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            assertThrows(IllegalArgumentException.class, () -> m.repeatElements(0, 1));
-            assertThrows(IllegalArgumentException.class, () -> m.repeatElements(1, 0));
         }
 
         @ParameterizedTest
@@ -4006,23 +2631,11 @@ class IntMatrixTest extends MatrixTestSupport {
             IntMatrix repeated = m.repeatMatrix(2, 3);
             assertEquals(4, repeated.rowCount());
             assertEquals(6, repeated.columnCount());
+            assertArrayEquals(new int[] { 1, 2, 1, 2, 1, 2 }, repeated.rowView(0));
+            assertArrayEquals(new int[] { 3, 4, 3, 4, 3, 4 }, repeated.rowView(1));
+            assertArrayEquals(new int[] { 1, 2, 1, 2, 1, 2 }, repeated.rowView(2));
+            assertArrayEquals(new int[] { 3, 4, 3, 4, 3, 4 }, repeated.rowView(3));
 
-            // Check pattern
-            assertEquals(1, repeated.get(0, 0));
-            assertEquals(2, repeated.get(0, 1));
-            assertEquals(1, repeated.get(0, 2)); // repeat starts
-            assertEquals(2, repeated.get(0, 3));
-            assertEquals(1, repeated.get(0, 4)); // another repeat
-            assertEquals(2, repeated.get(0, 5));
-
-            assertEquals(3, repeated.get(1, 0));
-            assertEquals(4, repeated.get(1, 1));
-
-            // Check vertical repeat
-            assertEquals(1, repeated.get(2, 0)); // vertical repeat starts
-            assertEquals(2, repeated.get(2, 1));
-
-            // Test invalid arguments
             assertThrows(IllegalArgumentException.class, () -> m.repeatMatrix(0, 1));
             assertThrows(IllegalArgumentException.class, () -> m.repeatMatrix(1, 0));
         }
@@ -4036,31 +2649,8 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(1, result.get(0, 0));
             assertEquals(2, result.get(0, 1));
             assertEquals(1, result.get(0, 2));
-            assertEquals(1, result.get(1, 0));
-        }
-
-        @Test
-        public void testRepeatMatrix_Shape1By2_RepeatsRowInBothDirections() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            IntMatrix result = m.repeatMatrix(2, 2);
-            assertEquals(2, result.rowCount());
-            assertEquals(4, result.columnCount());
-            assertEquals(1, result.get(0, 0));
-            assertEquals(2, result.get(0, 1));
-            assertEquals(1, result.get(0, 2));
             assertEquals(2, result.get(0, 3));
-        }
-
-        @Test
-        public void testRepeatMatrix_TilesTwiceVerticallyAndThreeTimesHorizontally() {
-            IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix repeated = matrix.repeatMatrix(2, 3);
-            assertEquals(4, repeated.rowCount());
-            assertEquals(6, repeated.columnCount());
-            assertArrayEquals(new int[] { 1, 2, 1, 2, 1, 2 }, repeated.rowView(0));
-            assertArrayEquals(new int[] { 3, 4, 3, 4, 3, 4 }, repeated.rowView(1));
-            assertArrayEquals(new int[] { 1, 2, 1, 2, 1, 2 }, repeated.rowView(2));
-            assertArrayEquals(new int[] { 3, 4, 3, 4, 3, 4 }, repeated.rowView(3));
+            assertEquals(1, result.get(1, 0));
         }
 
         @Test
@@ -4068,8 +2658,6 @@ class IntMatrixTest extends MatrixTestSupport {
             final IntMatrix noRows = new IntMatrix(new int[0][], 2);
             final IntMatrix noColumns = IntMatrix.wrap(new int[][] { {}, {} });
 
-            // Large repeat factors must not cause repeated work when there are no cells to copy.
-            // Keep the counts bounded so this shape regression remains safe on older implementations.
             final IntMatrix repeatedRows = noRows.repeatMatrix(100_000, 3);
             assertEquals(0, repeatedRows.rowCount());
             assertEquals(6, repeatedRows.columnCount());
@@ -4098,13 +2686,6 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(1, matrix.get(0, 0));
         }
 
-        @Test
-        public void testRepeatMatrix_InvalidArguments() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            assertThrows(IllegalArgumentException.class, () -> m.repeatMatrix(0, 1));
-            assertThrows(IllegalArgumentException.class, () -> m.repeatMatrix(1, 0));
-        }
-
         @ParameterizedTest
         @CsvSource({ "2147483647, 1", "1, 2147483647" })
         public void testRepeatMatrix_RejectsOverflowBeforeAllocation(final int rows, final int columns) {
@@ -4127,16 +2708,6 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testFlatten_Shape3By3() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            IntList flat = m.flatten();
-            assertEquals(9, flat.size());
-            for (int i = 0; i < 9; i++) {
-                assertEquals(i + 1, flat.get(i));
-            }
-        }
-
-        @Test
         public void testFlatten_Shape2By3_ArrayValues() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
             IntList flat = m.flatten();
@@ -4148,32 +2719,7 @@ class IntMatrixTest extends MatrixTestSupport {
         public void testFlatten_Shape2By2() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
             IntList flattened = m.flatten();
-            assertEquals(4, flattened.size());
-            assertEquals(1, flattened.get(0));
-            assertEquals(2, flattened.get(1));
-            assertEquals(3, flattened.get(2));
-            assertEquals(4, flattened.get(3));
-        }
-
-        @Test
-        public void testFlatten_SquareRowMajorList() {
-            IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntList list = matrix.flatten();
-            assertEquals(IntList.of(1, 2, 3, 4), list);
-        }
-
-        @Test
-        public void testEmptyMatrixOperations() {
-            // Test various operations on empty matrix
-            assertTrue(emptyMatrix.flatten().isEmpty());
-            assertEquals(0, emptyMatrix.copy().rowCount);
-            assertEquals(emptyMatrix, emptyMatrix.transpose());
-            assertEquals(emptyMatrix, emptyMatrix.rotate90());
-
-            IntMatrix extended = emptyMatrix.resize(2, 2, 5);
-            assertEquals(2, extended.rowCount());
-            assertEquals(2, extended.columnCount());
-            assertEquals(5, extended.get(0, 0));
+            assertEquals(IntList.of(1, 2, 3, 4), flattened);
         }
 
         @Test
@@ -4202,23 +2748,7 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testMutateViaFlatArray_Shape3By3() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            List<Integer> sums = new ArrayList<>();
-            m.mutateViaFlatArray(row -> {
-                int sum = 0;
-                for (int val : row) {
-                    sum += val;
-                }
-                sums.add(sum);
-            });
-            assertEquals(1, sums.size());
-            assertEquals(45, sums.get(0).intValue());
-        }
-
-        @Test
         public void testMutateViaFlatArrayWithMultipleRows() {
-            // Test mutateViaFlatArray to ensure it processes the flattened array correctly
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
             List<Integer> maxValues = new ArrayList<>();
 
@@ -4232,9 +2762,8 @@ class IntMatrixTest extends MatrixTestSupport {
                 maxValues.add(max);
             });
 
-            // mutateViaFlatArray flattens all rows into one array, so there's only 1 result
             assertEquals(1, maxValues.size());
-            assertEquals(6, maxValues.get(0).intValue()); // max of [1,2,3,4,5,6] is 6
+            assertEquals(6, maxValues.get(0).intValue());
         }
 
         @Test
@@ -4258,14 +2787,6 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testMutateViaFlatArray() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            AtomicInteger count = new AtomicInteger(0);
-            m.mutateViaFlatArray(row -> count.addAndGet(row.length));
-            assertEquals(4, count.get());
-        }
-
-        @Test
         public void testMutateViaFlatArray_SortsAllCellsInRowOrder() {
             IntMatrix matrix = IntMatrix.wrap(new int[][] { { 5, 3 }, { 4, 1 } });
             matrix.mutateViaFlatArray(arr -> java.util.Arrays.sort(arr));
@@ -4280,23 +2801,6 @@ class IntMatrixTest extends MatrixTestSupport {
     class StackVerticallyTests {
 
         @Test
-        public void testVstack() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 7, 8, 9 }, { 10, 11, 12 } });
-            IntMatrix stacked = m1.stackVertically(m2);
-
-            assertEquals(4, stacked.rowCount());
-            assertEquals(3, stacked.columnCount());
-            assertEquals(1, stacked.get(0, 0));
-            assertEquals(7, stacked.get(2, 0));
-            assertEquals(12, stacked.get(3, 2));
-
-            // Test different column counts
-            IntMatrix m3 = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            assertThrows(IllegalArgumentException.class, () -> m1.stackVertically(m3));
-        }
-
-        @Test
         public void testStackVertically_Shape2By3() {
             final IntMatrix top = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
             final IntMatrix bottom = IntMatrix.wrap(new int[][] { { 7, 8, 9 }, { 10, 11, 12 } });
@@ -4304,13 +2808,6 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 }, { 10, 11, 12 } }), stacked);
             assertEquals(IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } }), top);
             assertEquals(IntMatrix.wrap(new int[][] { { 7, 8, 9 }, { 10, 11, 12 } }), bottom);
-        }
-
-        @Test
-        public void testStackVertically_DifferentColumnCounts() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 1, 2, 3 } });
-            assertThrows(IllegalArgumentException.class, () -> m1.stackVertically(m2));
         }
 
         @Test
@@ -4324,16 +2821,6 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testStackVertically_DifferentColumnCount() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 3, 4, 5 } });
-            assertThrows(IllegalArgumentException.class, () -> m1.stackVertically(m2));
-        }
-
-        // IntMatrix doesn't have mapToFloat method - removed test
-        // @Test
-        // public void testToFloatMatrix() {
-        @Test
         public void testStackVertically_Shape1By2() {
             final IntMatrix top = IntMatrix.wrap(new int[][] { { 1, 2 } });
             final IntMatrix bottom = IntMatrix.wrap(new int[][] { { 3, 4 } });
@@ -4344,23 +2831,11 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testStackVertically_IncompatibleCols() {
+        public void testStackVertically_DifferentColumnCounts() {
             IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 3 } });
+            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 1, 2, 3 } });
             assertThrows(IllegalArgumentException.class, () -> m1.stackVertically(m2));
-        }
-
-        @Test
-        public void testStackVertically() {
-            IntMatrix a = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            IntMatrix b = IntMatrix.wrap(new int[][] { { 7, 8, 9 }, { 10, 11, 12 } });
-            IntMatrix c = a.stackVertically(b);
-            assertEquals(4, c.rowCount());
-            assertEquals(3, c.columnCount());
-            assertArrayEquals(new int[] { 1, 2, 3 }, c.rowView(0));
-            assertArrayEquals(new int[] { 4, 5, 6 }, c.rowView(1));
-            assertArrayEquals(new int[] { 7, 8, 9 }, c.rowView(2));
-            assertArrayEquals(new int[] { 10, 11, 12 }, c.rowView(3));
+            assertThrows(IllegalArgumentException.class, () -> m1.stackVertically(IntMatrix.wrap(new int[][] { { 3 } })));
         }
 
         @Test
@@ -4378,23 +2853,6 @@ class IntMatrixTest extends MatrixTestSupport {
     class StackHorizontallyTests {
 
         @Test
-        public void testHstack() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 5, 6 }, { 7, 8 } });
-            IntMatrix stacked = m1.stackHorizontally(m2);
-
-            assertEquals(2, stacked.rowCount());
-            assertEquals(4, stacked.columnCount());
-            assertEquals(1, stacked.get(0, 0));
-            assertEquals(5, stacked.get(0, 2));
-            assertEquals(8, stacked.get(1, 3));
-
-            // Test different row counts
-            IntMatrix m3 = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            assertThrows(IllegalArgumentException.class, () -> m1.stackHorizontally(m3));
-        }
-
-        @Test
         public void testStackHorizontally_Shape2By2() {
             IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
             IntMatrix m2 = IntMatrix.wrap(new int[][] { { 5, 6 }, { 7, 8 } });
@@ -4402,36 +2860,8 @@ class IntMatrixTest extends MatrixTestSupport {
 
             assertEquals(2, stacked.rowCount());
             assertEquals(4, stacked.columnCount());
-            assertEquals(1, stacked.get(0, 0));
-            assertEquals(5, stacked.get(0, 2));
-            assertEquals(8, stacked.get(1, 3));
-        }
-
-        @Test
-        public void testStackHorizontally_DifferentRowCounts() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 5, 6 } });
-            assertThrows(IllegalArgumentException.class, () -> m1.stackHorizontally(m2));
-        }
-
-        @Test
-        public void testStackHorizontally_Shape2By2_DimensionsAndBothInputs() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 5, 6 }, { 7, 8 } });
-            IntMatrix stacked = m1.stackHorizontally(m2);
-            assertEquals(2, stacked.rowCount());
-            assertEquals(4, stacked.columnCount());
-            assertEquals(1, stacked.get(0, 0));
-            assertEquals(2, stacked.get(0, 1));
-            assertEquals(5, stacked.get(0, 2));
-            assertEquals(6, stacked.get(0, 3));
-        }
-
-        @Test
-        public void testStackHorizontally_DifferentRowCount() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 3, 4 }, { 5, 6 } });
-            assertThrows(IllegalArgumentException.class, () -> m1.stackHorizontally(m2));
+            assertArrayEquals(new int[] { 1, 2, 5, 6 }, stacked.rowView(0));
+            assertArrayEquals(new int[] { 3, 4, 7, 8 }, stacked.rowView(1));
         }
 
         @Test
@@ -4443,31 +2873,8 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(2, stacked.columnCount());
             assertEquals(1, stacked.get(0, 0));
             assertEquals(2, stacked.get(0, 1));
-        }
-
-        @Test
-        public void testStackHorizontally_IncompatibleRows() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 2 }, { 3 } });
-            assertThrows(IllegalArgumentException.class, () -> m1.stackHorizontally(m2));
-        }
-
-        @Test
-        public void testStackHorizontally() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1 }, { 2 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 3 }, { 4 } });
-            IntMatrix result = m1.stackHorizontally(m2);
-            assertEquals(2, result.rowCount());
-            assertEquals(2, result.columnCount());
-            assertEquals(1, result.get(0, 0));
-            assertEquals(3, result.get(0, 1));
-        }
-
-        @Test
-        public void testStackHorizontally_IncompatibleRows_Shape1By1_Validation() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 3 }, { 4 } });
-            assertThrows(IllegalArgumentException.class, () -> m1.stackHorizontally(m2));
+            assertEquals(3, stacked.get(1, 0));
+            assertEquals(4, stacked.get(1, 1));
         }
 
         @Test
@@ -4479,6 +2886,14 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(6, c.columnCount());
             assertArrayEquals(new int[] { 1, 2, 3, 7, 8, 9 }, c.rowView(0));
             assertArrayEquals(new int[] { 4, 5, 6, 10, 11, 12 }, c.rowView(1));
+        }
+
+        @Test
+        public void testStackHorizontally_DifferentRowCounts() {
+            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
+            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 5, 6 } });
+            assertThrows(IllegalArgumentException.class, () -> m1.stackHorizontally(m2));
+            assertThrows(IllegalArgumentException.class, () -> m2.stackHorizontally(m1));
         }
 
         @Test
@@ -4503,21 +2918,13 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(8, sum.get(0, 1));
             assertEquals(10, sum.get(1, 0));
             assertEquals(12, sum.get(1, 1));
-
-            // Test different dimensions
-            IntMatrix m3 = IntMatrix.wrap(new int[][] { { 1, 2, 3 } });
-            assertThrows(IllegalArgumentException.class, () -> m1.add(m3));
         }
 
-        // assertThrows(IllegalArgumentException.class, () -> matrix.copyRows(0, 0));
-        // assertThrows(IllegalArgumentException.class, () -> matrix.copyRegion(0, 0, 0, 1));
         @Test
         public void testLargeMatrixArithmetic() {
-            // Test with larger matrices to ensure performance
             int[][] arr1 = new int[10][10];
             int[][] arr2 = new int[10][10];
 
-            // Fill with test data
             for (int i = 0; i < 10; i++) {
                 for (int j = 0; j < 10; j++) {
                     arr1[i][j] = i * 10 + j + 1;
@@ -4528,103 +2935,52 @@ class IntMatrixTest extends MatrixTestSupport {
             IntMatrix large1 = IntMatrix.wrap(arr1);
             IntMatrix large2 = IntMatrix.wrap(arr2);
 
-            // Test addition
             IntMatrix largeSum = large1.add(large2);
             assertEquals(3, largeSum.get(0, 0)); // 1 + 2 = 3
             assertEquals(300, largeSum.get(9, 9)); // 100 + 200 = 300
 
-            // Test that sum of all elements is correct
             long totalSum = largeSum.rowMajorStream().asLongStream().sum();
-            assertEquals(15150, totalSum); // (1+2+...+100) + 2*(1+2+...+100) = 3*(1+2+...+100) = 3*5050 = 15150
+            assertEquals(15150, totalSum);
         }
 
         @Test
         public void testAdd_DifferentDimensions() {
             IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 1, 2, 3 } });
-            assertThrows(IllegalArgumentException.class, () -> m1.add(m2));
+            assertThrows(IllegalArgumentException.class, () -> m1.add(IntMatrix.wrap(new int[][] { { 1, 2, 3 } })));
+            assertThrows(IllegalArgumentException.class,
+                    () -> IntMatrix.wrap(new int[][] { { 1, 2 } }).add(IntMatrix.wrap(new int[][] { { 3, 4 }, { 5, 6 } })));
+            assertThrows(IllegalArgumentException.class, () -> IntMatrix.wrap(new int[][] { { 1, 2 } }).add(IntMatrix.wrap(new int[][] { { 3 } })));
         }
 
         @Test
         public void testArithmeticEdgeCases() {
-            // Test with zero matrix
             IntMatrix zeros = IntMatrix.wrap(new int[][] { { 0, 0 }, { 0, 0 } });
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
 
-            IntMatrix addZero = m.add(zeros);
-            assertEquals(m, addZero);
+            assertEquals(m, m.add(zeros));
+            assertEquals(m, m.subtract(zeros));
+            assertEquals(zeros, m.matrixMultiply(zeros));
 
-            IntMatrix subtractZero = m.subtract(zeros);
-            assertEquals(m, subtractZero);
-
-            // Test multiplication with zero matrix
-            IntMatrix multiplyZero = m.matrixMultiply(zeros);
-            assertEquals(zeros, multiplyZero);
-
-            // Test addition commutativity
             IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
             IntMatrix m2 = IntMatrix.wrap(new int[][] { { 5, 6 }, { 7, 8 } });
             assertEquals(m1.add(m2), m2.add(m1));
 
-            // Test subtraction anti-commutativity
             IntMatrix diff1 = m1.subtract(m2);
             IntMatrix diff2 = m2.subtract(m1);
             assertEquals(diff1.get(0, 0), -diff2.get(0, 0));
             assertEquals(diff1.get(1, 1), -diff2.get(1, 1));
         }
 
-        @Test
-        public void testAdd_DifferentDimensions_Shape1By2_Validation() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 3, 4 }, { 5, 6 } });
-            assertThrows(IllegalArgumentException.class, () -> m1.add(m2));
-        }
-
-        @Test
-        public void testAdd_Shape2By2_EveryCellSum() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 10, 20 }, { 30, 40 } });
-            IntMatrix result = m1.add(m2);
-            assertEquals(11, result.get(0, 0));
-            assertEquals(22, result.get(0, 1));
-            assertEquals(33, result.get(1, 0));
-            assertEquals(44, result.get(1, 1));
-        }
-
-        @Test
-        public void testAdd_AllFourCellValues() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 5, 6 }, { 7, 8 } });
-            IntMatrix result = m1.add(m2);
-            assertEquals(6, result.get(0, 0));
-            assertEquals(8, result.get(0, 1));
-            assertEquals(10, result.get(1, 0));
-            assertEquals(12, result.get(1, 1));
-        }
-
-        @Test
-        public void testAdd_IncompatibleDimensions() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 3 } });
-            assertThrows(IllegalArgumentException.class, () -> m1.add(m2));
-        }
-
-        // IntMatrix.java: IntMatrix matrix = IntMatrix.from(new char[][] {{'A', 'B'}, {'C', 'D'}});
-        // matrix.get(0, 0) returns 65
         @ParameterizedTest
         @EnumSource(value = ParallelMode.class, names = { "FORCE_OFF", "FORCE_ON" })
         public void testAdd_ExplicitModesPreserveBothOperands(final ParallelMode mode) {
-            final ParallelMode previous = Matrices.getParallelMode();
-            Matrices.setParallelMode(mode);
-            try {
+            Matrices.runWithParallelMode(mode, () -> {
                 final var left = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
                 final var right = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
                 assertEquals(IntMatrix.wrap(new int[][] { { 2, 4, 6 }, { 8, 10, 12 } }), left.add(right));
                 assertEquals(IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } }), left);
                 assertEquals(IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } }), right);
-            } finally {
-                Matrices.setParallelMode(previous);
-            }
+            });
         }
 
         @Test
@@ -4632,12 +2988,9 @@ class IntMatrixTest extends MatrixTestSupport {
             IntMatrix m1 = IntMatrix.wrap(new int[][] { { Integer.MAX_VALUE, 1 } });
             IntMatrix m2 = IntMatrix.wrap(new int[][] { { 1, Integer.MAX_VALUE } });
 
-            // Addition overflow
             IntMatrix sum = m1.add(m2);
-            // Overflow wraps around to negative
             assertTrue(sum.get(0, 0) < 0);
 
-            // Test max and min values
             IntMatrix extremes = IntMatrix.wrap(new int[][] { { Integer.MAX_VALUE, Integer.MIN_VALUE } });
             assertEquals(Integer.MAX_VALUE, extremes.get(0, 0));
             assertEquals(Integer.MIN_VALUE, extremes.get(0, 1));
@@ -4670,6 +3023,74 @@ class IntMatrixTest extends MatrixTestSupport {
     }
 
     @Nested
+    class AddExactTests {
+
+        @ParameterizedTest
+        @ValueSource(ints = { 1, 2, 147 })
+        public void testAddExactAndSubtractExact_KeepMessageInHotCode(final int columnCount) {
+            final IntMatrix max = rowWithLast(columnCount, Integer.MAX_VALUE);
+            final IntMatrix min = rowWithLast(columnCount, Integer.MIN_VALUE);
+            final IntMatrix one = rowWithLast(columnCount, 1);
+
+            assertMessageStaysWhenHot("integer overflow", () -> max.addExact(one));
+            assertMessageStaysWhenHot("integer overflow", () -> min.subtractExact(one));
+        }
+
+        /** Checks every pair of boundary values, at the first cell and at a later one, against the exact result. */
+        @Test
+        public void testAddExactAndSubtractExact_AcceptExactlyTheIntRange() {
+            final int[] values = { Integer.MIN_VALUE, Integer.MIN_VALUE + 1, -1, 0, 1, Integer.MAX_VALUE - 1, Integer.MAX_VALUE };
+
+            for (final int x : values) {
+                for (final int y : values) {
+                    for (final int columnCount : new int[] { 1, 2, 16, 17, 18, 40 }) {
+                        final IntMatrix left = rowWithLast(columnCount, x);
+                        final IntMatrix right = rowWithLast(columnCount, y);
+
+                        for (final ParallelMode mode : EXPLICIT_MODES) {
+                            assertExactElementwiseCell((long) x + y, columnCount, mode, IntMatrix::addExact, left, right);
+                            assertExactElementwiseCell((long) x - y, columnCount, mode, IntMatrix::subtractExact, left, right);
+                        }
+                    }
+                }
+            }
+        }
+
+        @Test
+        public void testAddExactAndSubtractExact_FindSingleOverflowOnEitherSideOfChunkBoundary() {
+            final int columnCount = 2 * ELEMENTWISE_CHUNK + 3;
+            final int[] columns = { 0, 1, ELEMENTWISE_CHUNK - 1, ELEMENTWISE_CHUNK, ELEMENTWISE_CHUNK + 1, 2 * ELEMENTWISE_CHUNK, 2 * ELEMENTWISE_CHUNK + 1,
+                    columnCount - 1 };
+
+            for (final int column : columns) {
+                final int[][] left = new int[2][columnCount];
+                final int[][] right = new int[2][columnCount];
+                right[1][column] = 1;
+
+                for (final ParallelMode mode : EXPLICIT_MODES) {
+                    left[1][column] = Integer.MAX_VALUE;
+                    assertThrows(ArithmeticException.class, () -> under(mode, () -> IntMatrix.wrap(left).addExact(IntMatrix.wrap(right))));
+                    assertEquals(Integer.MAX_VALUE - 1, under(mode, () -> IntMatrix.wrap(left).subtractExact(IntMatrix.wrap(right))).get(1, column));
+
+                    left[1][column] = Integer.MIN_VALUE;
+                    assertThrows(ArithmeticException.class, () -> under(mode, () -> IntMatrix.wrap(left).subtractExact(IntMatrix.wrap(right))));
+                    assertEquals(Integer.MIN_VALUE + 1, under(mode, () -> IntMatrix.wrap(left).addExact(IntMatrix.wrap(right))).get(1, column));
+                }
+            }
+        }
+
+        @Test
+        public void testAddExact_SequentialMultiRowValidAndLaterRowOverflow() {
+            final IntMatrix addSeqA = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
+            final IntMatrix addSeqB = IntMatrix.wrap(new int[][] { { 10, 20, 30 }, { 40, 50, 60 }, { 70, 80, 90 } });
+            assertEquals(IntMatrix.wrap(new int[][] { { 11, 22, 33 }, { 44, 55, 66 }, { 77, 88, 99 } }),
+                    under(ParallelMode.FORCE_OFF, () -> addSeqA.addExact(addSeqB)));
+            final IntMatrix addSeqOverflow = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, Integer.MAX_VALUE, 6 }, { 7, 8, 9 } });
+            assertThrows(ArithmeticException.class, () -> under(ParallelMode.FORCE_OFF, () -> addSeqOverflow.addExact(addSeqB)));
+        }
+    }
+
+    @Nested
     class SubtractTests {
 
         @Test
@@ -4682,69 +3103,27 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(4, diff.get(0, 1));
             assertEquals(4, diff.get(1, 0));
             assertEquals(4, diff.get(1, 1));
-
-            // Test different dimensions
-            IntMatrix m3 = IntMatrix.wrap(new int[][] { { 1, 2, 3 } });
-            assertThrows(IllegalArgumentException.class, () -> m1.subtract(m3));
         }
 
         @Test
         public void testSubtract_DifferentDimensions() {
             IntMatrix m1 = IntMatrix.wrap(new int[][] { { 5, 6 }, { 7, 8 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 1, 2, 3 } });
-            assertThrows(IllegalArgumentException.class, () -> m1.subtract(m2));
-        }
-
-        @Test
-        public void testSubtract_DifferentDimensions_Shape1By2_Validation() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 3, 4 }, { 5, 6 } });
-            assertThrows(IllegalArgumentException.class, () -> m1.subtract(m2));
-        }
-
-        @Test
-        public void testSubtract_Shape2By2_EveryCellDifference() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 10, 20 }, { 30, 40 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix result = m1.subtract(m2);
-            assertEquals(9, result.get(0, 0));
-            assertEquals(18, result.get(0, 1));
-            assertEquals(27, result.get(1, 0));
-            assertEquals(36, result.get(1, 1));
-        }
-
-        @Test
-        public void testSubtract_AllFourCellValues() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 5, 6 }, { 7, 8 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix result = m1.subtract(m2);
-            assertEquals(4, result.get(0, 0));
-            assertEquals(4, result.get(0, 1));
-            assertEquals(4, result.get(1, 0));
-            assertEquals(4, result.get(1, 1));
-        }
-
-        @Test
-        public void testSubtract_IncompatibleDimensions() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 3 } });
-            assertThrows(IllegalArgumentException.class, () -> m1.subtract(m2));
+            assertThrows(IllegalArgumentException.class, () -> m1.subtract(IntMatrix.wrap(new int[][] { { 1, 2, 3 } })));
+            assertThrows(IllegalArgumentException.class,
+                    () -> IntMatrix.wrap(new int[][] { { 1, 2 } }).subtract(IntMatrix.wrap(new int[][] { { 3, 4 }, { 5, 6 } })));
+            assertThrows(IllegalArgumentException.class, () -> IntMatrix.wrap(new int[][] { { 1, 2 } }).subtract(IntMatrix.wrap(new int[][] { { 3 } })));
         }
 
         @ParameterizedTest
         @EnumSource(value = ParallelMode.class, names = { "FORCE_OFF", "FORCE_ON" })
         public void testSubtract_ExplicitModesPreserveBothOperands(final ParallelMode mode) {
-            final ParallelMode previous = Matrices.getParallelMode();
-            Matrices.setParallelMode(mode);
-            try {
+            Matrices.runWithParallelMode(mode, () -> {
                 final var left = IntMatrix.wrap(new int[][] { { 7, 8, 9 }, { 10, 11, 12 } });
                 final var right = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
                 assertEquals(IntMatrix.wrap(new int[][] { { 6, 6, 6 }, { 6, 6, 6 } }), left.subtract(right));
                 assertEquals(IntMatrix.wrap(new int[][] { { 7, 8, 9 }, { 10, 11, 12 } }), left);
                 assertEquals(IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } }), right);
-            } finally {
-                Matrices.setParallelMode(previous);
-            }
+            });
         }
     }
 
@@ -4769,14 +3148,8 @@ class IntMatrixTest extends MatrixTestSupport {
             IntMatrix m2 = IntMatrix.wrap(new int[][] { { 5, 6 }, { 7, 8 } });
             IntMatrix product = m1.matrixMultiply(m2);
 
-            assertEquals(19, product.get(0, 0)); // 1*5 + 2*7
-            assertEquals(22, product.get(0, 1)); // 1*6 + 2*8
-            assertEquals(43, product.get(1, 0)); // 3*5 + 4*7
-            assertEquals(50, product.get(1, 1)); // 3*6 + 4*8
-
-            // Test incompatible dimensions
-            IntMatrix m3 = IntMatrix.wrap(new int[][] { { 1, 2, 3 } });
-            assertThrows(IllegalArgumentException.class, () -> m1.matrixMultiply(m3));
+            assertArrayEquals(new int[] { 19, 22 }, product.rowCopy(0));
+            assertArrayEquals(new int[] { 43, 50 }, product.rowCopy(1));
         }
 
         @Test
@@ -4787,63 +3160,11 @@ class IntMatrixTest extends MatrixTestSupport {
 
             assertEquals(1, product.rowCount());
             assertEquals(1, product.columnCount());
-            assertEquals(32, product.get(0, 0)); // 1*4 + 2*5 + 3*6 = 4 + 10 + 18 = 32
-        }
-
-        @Test
-        public void testMatrixMultiply_Shape2By2() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 2, 3 }, { 4, 5 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix result = m1.matrixMultiply(m2);
-            assertEquals(11, result.get(0, 0));
-            assertEquals(16, result.get(0, 1));
-            assertEquals(19, result.get(1, 0));
-            assertEquals(28, result.get(1, 1));
-        }
-
-        @Test
-        public void testMatrixMultiply_Shape2By2_EveryCellProduct() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 10, 20 }, { 30, 40 } });
-            IntMatrix result = m1.matrixMultiply(m2);
-            assertEquals(70, result.get(0, 0));
-            assertEquals(100, result.get(0, 1));
-            assertEquals(150, result.get(1, 0));
-            assertEquals(220, result.get(1, 1));
-        }
-
-        @Test
-        public void testMatrixMultiply() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 2, 0 }, { 1, 2 } });
-            IntMatrix result = m1.matrixMultiply(m2);
-            assertEquals(4, result.get(0, 0));
-            assertEquals(4, result.get(0, 1));
-            assertEquals(10, result.get(1, 0));
-            assertEquals(8, result.get(1, 1));
-        }
-
-        @Test
-        public void testMatrixMultiply_IncompatibleDimensions() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 3 } });
-            assertThrows(IllegalArgumentException.class, () -> m1.matrixMultiply(m2));
-        }
-
-        @Test
-        public void testMatrixMultiply_SquareProductChecksEveryCell() {
-            IntMatrix a = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix b = IntMatrix.wrap(new int[][] { { 5, 6 }, { 7, 8 } });
-            IntMatrix product = a.matrixMultiply(b);
-            assertEquals(19, product.get(0, 0));
-            assertEquals(22, product.get(0, 1));
-            assertEquals(43, product.get(1, 0));
-            assertEquals(50, product.get(1, 1));
+            assertEquals(32, product.get(0, 0));
         }
 
         @Test
         public void testMatrixMultiply_MathematicalCorrectness() {
-            // Identity multiplication.
             IntMatrix m = IntMatrix.wrap(new int[][] { { 2, 3 }, { 4, 5 } });
             IntMatrix id = IntMatrix.wrap(new int[][] { { 1, 0 }, { 0, 1 } });
             assertEquals(m, m.matrixMultiply(id));
@@ -4855,35 +3176,20 @@ class IntMatrixTest extends MatrixTestSupport {
             IntMatrix product = a.matrixMultiply(b);
             assertEquals(2, product.rowCount());
             assertEquals(4, product.columnCount());
-            // row 0 = [1*1+2*0+3*1, 1*0+2*1+3*1, 1*1+2*1+3*0, 1*1+2*1+3*1] = [4, 5, 3, 6]
             assertArrayEquals(new int[] { 4, 5, 3, 6 }, product.rowCopy(0));
-            // row 1 = [4+0+6, 0+5+6, 4+5+0, 4+5+6] = [10, 11, 9, 15]
             assertArrayEquals(new int[] { 10, 11, 9, 15 }, product.rowCopy(1));
-        }
-
-        @Test
-        public void testMatrixMultiplyProduct() {
-            IntMatrix a = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix b = IntMatrix.wrap(new int[][] { { 5, 6 }, { 7, 8 } });
-            IntMatrix p = a.matrixMultiply(b);
-            assertArrayEquals(new int[] { 19, 22 }, p.rowCopy(0));
-            assertArrayEquals(new int[] { 43, 50 }, p.rowCopy(1));
         }
 
         @ParameterizedTest
         @EnumSource(value = ParallelMode.class, names = { "FORCE_OFF", "FORCE_ON" })
         public void testMatrixMultiply_ExplicitModesComputeRectangularProduct(final ParallelMode mode) {
-            final ParallelMode previous = Matrices.getParallelMode();
-            Matrices.setParallelMode(mode);
-            try {
+            Matrices.runWithParallelMode(mode, () -> {
                 final var left = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
                 final var right = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
                 assertEquals(IntMatrix.wrap(new int[][] { { 9, 12, 15 }, { 19, 26, 33 }, { 29, 40, 51 } }), left.matrixMultiply(right));
                 assertEquals(IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } }), left);
                 assertEquals(IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } }), right);
-            } finally {
-                Matrices.setParallelMode(previous);
-            }
+            });
         }
 
         @Test
@@ -4895,28 +3201,159 @@ class IntMatrixTest extends MatrixTestSupport {
 
         @Test
         public void testMatrixMultiplyWithOverflow() {
-            // Test multiplication that causes overflow
             IntMatrix m1 = IntMatrix.wrap(new int[][] { { Integer.MAX_VALUE / 2 } });
             IntMatrix m2 = IntMatrix.wrap(new int[][] { { 3 } });
             IntMatrix product = m1.matrixMultiply(m2);
 
-            // Result will overflow - verify it wraps around
             assertTrue(product.get(0, 0) != (Integer.MAX_VALUE / 2) * 3L);
         }
 
         @Test
-        public void testMatrixMultiply_IncompatibleShapesThrows() {
-            IntMatrix a = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix b = IntMatrix.wrap(new int[][] { { 1, 2, 3 } });
-            // a is 2x2 and b is 1x3; columnCount(a)=2 != rowCount(b)=1
-            assertThrows(IllegalArgumentException.class, () -> a.matrixMultiply(b));
+        public void testMatrixMultiply_IncompatibleDimensions() {
+            assertThrows(IllegalArgumentException.class,
+                    () -> IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } }).matrixMultiply(IntMatrix.wrap(new int[][] { { 1, 2, 3 } })));
+            assertThrows(IllegalArgumentException.class,
+                    () -> IntMatrix.wrap(new int[][] { { 1, 2, 3 } }).matrixMultiply(IntMatrix.wrap(new int[][] { { 1, 2 } })));
         }
 
         @Test
-        public void testMatrixMultiplyIncompatibleShapesRejected() {
-            IntMatrix a = IntMatrix.wrap(new int[][] { { 1, 2, 3 } }); // 1x3
-            IntMatrix b = IntMatrix.wrap(new int[][] { { 1, 2 } }); // 1x2
-            assertThrows(IllegalArgumentException.class, () -> a.matrixMultiply(b));
+        public void testMatrixMultiply_PackageExampleWrapSharesCopyOfOwnsAndProductValues() {
+            final int[][] source = { { 1, 2, 3 }, { 4, 5, 6 } };
+
+            final IntMatrix wrapped = IntMatrix.wrap(source);
+            final IntMatrix owned = IntMatrix.copyOf(source);
+            source[0][0] = 10;
+
+            assertEquals(10, wrapped.get(0, 0));
+            assertEquals(1, owned.get(0, 0));
+
+            final IntMatrix right = IntMatrix.wrap(new int[][] { { 7, 8 }, { 9, 10 }, { 11, 12 } });
+            final IntMatrix product = owned.matrixMultiply(right);
+
+            assertEquals(2, product.rowCount());
+            assertEquals(2, product.columnCount());
+            assertArrayEquals(new int[][] { { 58, 64 }, { 139, 154 } }, product.unsafeBackingArray());
+            assertEquals("[[58, 64], [139, 154]]", product.toString());
+        }
+
+        @Test
+        public void testMatrixMultiply_PackedVectorPastChunkBoundaryAcrossPlainWidenedAndExact() {
+            final int inner = 70_000;
+            final int[][] iLeft = new int[3][inner];
+            final int[][] iRight = new int[inner][1];
+            final Random rnd = new Random(53);
+            final long[] expectedWidened = new long[3];
+            for (int k = 0; k < inner; k++) {
+                final int rv = rnd.nextInt(41) - 20;
+                iRight[k][0] = rv;
+                for (int i = 0; i < 3; i++) {
+                    final int lv = rnd.nextInt(41) - 20;
+                    iLeft[i][k] = lv;
+                    expectedWidened[i] += (long) lv * rv;
+                }
+            }
+            final IntMatrix il = IntMatrix.wrap(iLeft);
+            final IntMatrix ir = IntMatrix.wrap(iRight);
+            for (final ParallelMode mode : EXPLICIT_MODES) {
+                final IntMatrix prod = under(mode, () -> il.matrixMultiply(ir));
+                final LongMatrix wideProd = under(mode, () -> il.matrixMultiplyWidened(ir));
+                final IntMatrix exactProd = under(mode, () -> il.matrixMultiplyExact(ir));
+                final LongMatrix wideExactProd = under(mode, () -> il.matrixMultiplyWidenedExact(ir));
+                for (int i = 0; i < 3; i++) {
+                    assertEquals((int) expectedWidened[i], prod.get(i, 0));
+                    assertEquals(expectedWidened[i], wideProd.get(i, 0));
+                    assertEquals((int) expectedWidened[i], exactProd.get(i, 0));
+                    assertEquals(expectedWidened[i], wideExactProd.get(i, 0));
+                }
+            }
+        }
+
+        @Test
+        public void testMatrixMultiply_DirectTiledParallelFallbackAndHeapGuardedParallelTiledDispatch() {
+            // Direct small-heap test of IntMatrix.multiplyTiled & multiplyWidenedTiled (< 500 KiB on any CPU count).
+            final int directM = 70;
+            final int directK = 140;
+            final int directN = 300;
+            final int[][] dLeft = new int[directM][directK];
+            final int[][] dRight = new int[directK][directN];
+            final Random dRng = new Random(91);
+            for (int i = 0; i < directM; i++) {
+                if (i % 9 == 0) {
+                    continue; // zero row
+                }
+                for (int k = 0; k < directK; k++) {
+                    dLeft[i][k] = (k % 5 == 0) ? 0 : dRng.nextInt(200) - 100;
+                }
+            }
+            for (int k = 0; k < directK; k++) {
+                for (int j = 0; j < directN; j++) {
+                    dRight[k][j] = dRng.nextInt(200) - 100;
+                }
+            }
+            final int[][] directTiledInt = IntMatrix.newRows(directM, directN);
+            final long[][] directTiledLong = LongMatrix.newRows(directM, directN);
+            IntMatrix.multiplyTiled(dLeft, dRight, directTiledInt, 0, directM, 0, directN, directK);
+            IntMatrix.multiplyWidenedTiled(dLeft, dRight, directTiledLong, 0, directM, 0, directN, directK);
+            final IntMatrix refDirectInt = under(ParallelMode.FORCE_OFF, () -> IntMatrix.wrap(dLeft).matrixMultiply(IntMatrix.wrap(dRight)));
+            final LongMatrix refDirectLong = under(ParallelMode.FORCE_OFF, () -> IntMatrix.wrap(dLeft).matrixMultiplyWidened(IntMatrix.wrap(dRight)));
+            assertEquals(refDirectInt, IntMatrix.wrap(directTiledInt));
+            assertEquals(refDirectLong, LongMatrix.wrap(directTiledLong));
+
+            // Parallel fallback branch: blockRows >= 32 && !shouldTileMatrixMultiply(...).
+            final int tiledRows = 32 * Matrices.MATRIX_MULTIPLY_TARGET_TASK_COUNT;
+            final int[][] tallTinyLeft = new int[tiledRows][4];
+            final int[][] tinyRight = { { 1, 2, 3, 4 }, { 5, 6, 7, 8 }, { 9, 10, 11, 12 }, { 13, 14, 15, 16 } };
+            for (int i = 0; i < tiledRows; i++) {
+                tallTinyLeft[i][0] = i % 7;
+                tallTinyLeft[i][3] = 1;
+            }
+            final IntMatrix tallTinyL = IntMatrix.wrap(tallTinyLeft);
+            final IntMatrix tinyR = IntMatrix.wrap(tinyRight);
+            final IntMatrix fallbackIntProd = under(ParallelMode.FORCE_ON, () -> tallTinyL.matrixMultiply(tinyR));
+            final LongMatrix fallbackWideProd = under(ParallelMode.FORCE_ON, () -> tallTinyL.matrixMultiplyWidened(tinyR));
+            assertEquals((0 % 7) * 1 + 13, fallbackIntProd.get(0, 0));
+            assertEquals(((tiledRows - 1) % 7) * 4L + 16L, fallbackWideProd.get(tiledRows - 1, 3));
+
+            // End-to-end parallel tiled dispatch (blockRows >= 32 && right >= 8 MiB), gated on available heap.
+            final int tiledInner = 2048;
+            final int tiledCols = 1024;
+            final long requiredIntHeap = ((long) tiledRows * tiledInner * Integer.BYTES) + ((long) tiledInner * tiledCols * Integer.BYTES)
+                    + ((long) tiledRows * tiledCols * Long.BYTES);
+            if (Runtime.getRuntime().maxMemory() >= requiredIntHeap * 3L) {
+                final int[][] sparseIntLeft = new int[tiledRows][tiledInner];
+                final int[][] intRightData = new int[tiledInner][tiledCols];
+                for (int j = 0; j < tiledCols; j++) {
+                    intRightData[0][j] = j + 1;
+                    intRightData[100][j] = (j % 7) - 3;
+                    intRightData[tiledInner - 1][j] = 100_000 + j;
+                }
+                for (int i = 0; i < tiledRows; i++) {
+                    sparseIntLeft[i][0] = (i % 5) + 1;
+                    sparseIntLeft[i][100] = -2;
+                    sparseIntLeft[i][tiledInner - 1] = 3;
+                }
+                final IntMatrix tiledIntL = IntMatrix.wrap(sparseIntLeft);
+                final IntMatrix tiledIntR = IntMatrix.wrap(intRightData);
+
+                IntMatrix tiledIntProd = under(ParallelMode.FORCE_ON, () -> tiledIntL.matrixMultiply(tiledIntR));
+                for (final int i : new int[] { 0, 31, 32, tiledRows / 2, tiledRows - 1 }) {
+                    for (final int j : new int[] { 0, 127, 128, tiledCols - 1 }) {
+                        final long expected = (long) sparseIntLeft[i][0] * intRightData[0][j] + (long) sparseIntLeft[i][100] * intRightData[100][j]
+                                + (long) sparseIntLeft[i][tiledInner - 1] * intRightData[tiledInner - 1][j];
+                        assertEquals((int) expected, tiledIntProd.get(i, j));
+                    }
+                }
+                tiledIntProd = null;
+
+                final LongMatrix tiledIntWideProd = under(ParallelMode.FORCE_ON, () -> tiledIntL.matrixMultiplyWidened(tiledIntR));
+                for (final int i : new int[] { 0, 31, 32, tiledRows / 2, tiledRows - 1 }) {
+                    for (final int j : new int[] { 0, 127, 128, tiledCols - 1 }) {
+                        final long expected = (long) sparseIntLeft[i][0] * intRightData[0][j] + (long) sparseIntLeft[i][100] * intRightData[100][j]
+                                + (long) sparseIntLeft[i][tiledInner - 1] * intRightData[tiledInner - 1][j];
+                        assertEquals(expected, tiledIntWideProd.get(i, j));
+                    }
+                }
+            }
         }
     }
 
@@ -5048,9 +3485,9 @@ class IntMatrixTest extends MatrixTestSupport {
             // Wraps past both ends and back: 2^63 after two terms, back near 2^62, below Long.MIN_VALUE after seven, back after eight.
             final IntMatrix left = IntMatrix.wrap(new int[][] { { min, min, min, -min - 1, -min - 1, -min - 1, -min - 1, min } });
             final IntMatrix right = IntMatrix.wrap(new int[][] { { min }, { min }, { max }, { min }, { min }, { min }, { min }, { min } });
-            final java.math.BigInteger expected = java.util.stream.IntStream.range(0, 8)
-                    .mapToObj(k -> java.math.BigInteger.valueOf((long) left.get(0, k) * right.get(k, 0)))
-                    .reduce(java.math.BigInteger.ZERO, java.math.BigInteger::add);
+            final BigInteger expected = java.util.stream.IntStream.range(0, 8)
+                    .mapToObj(k -> BigInteger.valueOf((long) left.get(0, k) * right.get(k, 0)))
+                    .reduce(BigInteger.ZERO, BigInteger::add);
             assertTrue(expected.bitLength() <= 63, expected::toString);
             assertEquals(expected.longValueExact(), left.matrixMultiplyWidenedExact(right).get(0, 0));
         }
@@ -5084,10 +3521,10 @@ class IntMatrixTest extends MatrixTestSupport {
 
                 for (int i = 0; i < rows; i++) {
                     for (int j = 0; j < columns; j++) {
-                        java.math.BigInteger sum = java.math.BigInteger.ZERO;
+                        BigInteger sum = BigInteger.ZERO;
 
                         for (int k = 0; k < inner; k++) {
-                            sum = sum.add(java.math.BigInteger.valueOf((long) leftCells[i][k] * rightCells[k][j]));
+                            sum = sum.add(BigInteger.valueOf((long) leftCells[i][k] * rightCells[k][j]));
                         }
 
                         if (sum.bitLength() > 63) {
@@ -5160,6 +3597,24 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
+        public void testExactIntMultiplicationNarrowsFinishedCellsAndResetsEveryScratchRow() {
+            final IntMatrix left = IntMatrix
+                    .wrap(new int[][] { { 2_000_000_000, 2_000_000_000, -2_000_000_000 }, { -2_000_000_000, -2_000_000_000, 2_000_000_000 }, { 1, 2, 3 } });
+            final IntMatrix right = IntMatrix.wrap(new int[][] { { 1, -1 }, { 1, -1 }, { 1, -1 } });
+            final IntMatrix leftBefore = left.copy();
+            final IntMatrix rightBefore = right.copy();
+
+            final IntMatrix product = left.matrixMultiplyExact(right);
+
+            assertEquals(IntMatrix.wrap(new int[][] { { 2_000_000_000, -2_000_000_000 }, { -2_000_000_000, 2_000_000_000 }, { 6, -6 } }), product);
+            assertEquals(leftBefore, left);
+            assertEquals(rightBefore, right);
+            assertNotSame(product.rowView(0), product.rowView(1));
+            assertEquals(0,
+                    IntMatrix.wrap(new int[] { 100_000, 100_000 }).matrixMultiplyExact(IntMatrix.wrap(new int[][] { { 100_000 }, { -100_000 } })).get(0, 0));
+        }
+
+        @Test
         public void testExactIntMultiplicationPreservesAllEmptyProductShapes() {
             final IntMatrix noInnerCells = IntMatrix.wrap(new int[][] { {}, {} }).matrixMultiplyExact(new IntMatrix(new int[0][], 3));
             assertShape(noInnerCells, 2, 3);
@@ -5189,6 +3644,341 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(2147483648L, left.matrixMultiplyWidenedExact(right).get(0, 0));
             assertThrows(ArithmeticException.class, () -> left.matrixMultiplyExact(right));
         }
+
+        @Test
+        public void testOneByOneMatrixMultiplyExact_KeepsMessageInHotCode() {
+            final IntMatrix left = IntMatrix.wrap(new int[][] { { Integer.MIN_VALUE } });
+            final IntMatrix right = IntMatrix.wrap(new int[][] { { -1 } });
+
+            assertMessageStaysWhenHot("integer overflow", () -> left.matrixMultiplyExact(right));
+            assertEquals(Integer.MIN_VALUE, left.matrixMultiplyExact(IntMatrix.wrap(new int[][] { { 1 } })).get(0, 0));
+        }
+
+        @Test
+        public void testExactMatrixVectorProduct_MatchesWidenedProduct() {
+            final Random random = new Random(31);
+            final int[][] shapes = { { 2, 2 }, { 300, 300 }, { 9_000, 3 }, { 5, VECTOR_CHUNK - 1 }, { 5, VECTOR_CHUNK }, { 5, VECTOR_CHUNK + 1 },
+                    { 3, 2 * VECTOR_CHUNK + 5 } };
+
+            for (final int[] shape : shapes) {
+                final IntMatrix[] operands = fitsInLongOperands(random, shape[0], shape[1]);
+                final IntMatrix left = operands[0];
+                final IntMatrix right = operands[1];
+                final LongMatrix expected = left.matrixMultiplyWidened(right);
+
+                for (final ParallelMode mode : EXPLICIT_MODES) {
+                    final IntMatrix product = under(mode, () -> left.matrixMultiplyExact(right));
+
+                    assertEquals(shape[0], product.rowCount());
+                    assertEquals(1, product.columnCount());
+
+                    for (int i = 0; i < shape[0]; i++) {
+                        assertEquals(expected.get(i, 0), product.get(i, 0), mode + " " + shape[0] + "x" + shape[1] + " row " + i);
+                    }
+
+                    // Every result row is its own array.
+                    if (shape[0] > 1) {
+                        assertTrue(product.rowView(0) != product.rowView(1));
+                    }
+                }
+            }
+        }
+
+        @Test
+        public void testExactMatrixVectorProduct_KeepsPartialSumsOutsideIntRangeThatCancelAcrossChunks() {
+            // Rows 0, 2, 3, 5 and 6 sum to +/-65536 * 2.5e9 in the first half and cancel exactly in the second.
+            // Rows 1 and 4 alternate, finishing at 50_000. Sequentially row 0 reads the column directly and
+            // the groups of 2 and 4 rows carry partial sums outside int from one packed chunk to the next.
+            final int rowCount = 7;
+            final int innerCount = 2 * VECTOR_CHUNK;
+            final int[][] left = new int[rowCount][innerCount];
+            final int[][] right = new int[innerCount][1];
+
+            for (int k = 0; k < innerCount; k++) {
+                right[k][0] = 50_000;
+
+                for (int i = 0; i < rowCount; i++) {
+                    left[i][k] = switch (i % 3) {
+                        case 0 -> k < VECTOR_CHUNK ? 50_000 : -50_000;
+                        case 1 -> k % 2 == 0 ? 50_000 : -50_000;
+                        default -> k < VECTOR_CHUNK ? -50_000 : 50_000;
+                    };
+                }
+            }
+
+            left[1][0] = 50_001; // rows 1 and 4 finish at 50_000, inside int
+            left[4][0] = 50_001;
+
+            final IntMatrix a = IntMatrix.wrap(left);
+            final IntMatrix b = IntMatrix.wrap(right);
+
+            for (final ParallelMode mode : EXPLICIT_MODES) {
+                final IntMatrix product = under(mode, () -> a.matrixMultiplyExact(b));
+
+                assertArrayEquals(new int[] { 0, 50_000, 0, 0, 50_000, 0, 0 }, product.columnCopy(0), mode.toString());
+            }
+        }
+
+        @Test
+        public void testExactMatrixVectorProduct_ChecksLastSingleRowAfterPackedGroup() {
+            // With one term beyond the first chunk, sequential groups have 1, 2 and 1 rows.
+            // The last row must read the whole column even though a packed buffer is available.
+            final int[][] left = new int[4][VECTOR_CHUNK + 1];
+            final int[][] right = new int[VECTOR_CHUNK + 1][1];
+            for (int i = 0; i < left.length; i++) {
+                left[i][0] = left[i][VECTOR_CHUNK] = 50_000;
+                left[i][1] = i;
+            }
+            right[0][0] = 50_000;
+            right[1][0] = 1;
+            right[VECTOR_CHUNK][0] = -50_000;
+
+            final IntMatrix a = IntMatrix.wrap(left);
+            final IntMatrix b = IntMatrix.wrap(right);
+            assertArrayEquals(new int[] { 0, 1, 2, 3 }, under(ParallelMode.FORCE_OFF, () -> a.matrixMultiplyExact(b)).columnCopy(0));
+
+            a.set(3, VECTOR_CHUNK, 0);
+            assertThrows(ArithmeticException.class, () -> under(ParallelMode.FORCE_OFF, () -> a.matrixMultiplyExact(b)));
+        }
+
+        @Test
+        public void testExactMatrixVectorProduct_PacksColumnInBoundedChunks() {
+            // Packing this entire column would require 4 MiB. Both rows share a direct pass
+            // over the column without allocating even one 256 KiB chunk.
+            final int innerCount = 1 << 20;
+            final int[][] left = new int[2][innerCount];
+            final int[][] right = new int[innerCount][1];
+            left[0][0] = 50_000;
+            left[1][1] = 2;
+            right[0][0] = 1;
+            right[1][0] = 1;
+            final IntMatrix a = IntMatrix.wrap(left);
+            final IntMatrix b = IntMatrix.wrap(right);
+            for (final ParallelMode mode : EXPLICIT_MODES) {
+                // Warm up so that class loading and compilation are not counted.
+                under(mode, () -> a.matrixMultiplyExact(b));
+
+                final IntMatrix[] product = new IntMatrix[1];
+                final long[] allocated = allocatedBy(() -> product[0] = under(mode, () -> a.matrixMultiplyExact(b)));
+
+                assertArrayEquals(new int[] { 50_000, 2 }, product[0].columnCopy(0), mode.toString());
+
+                if (allocated != null) {
+                    final long budget = (long) VECTOR_CHUNK * Integer.BYTES / 2;
+                    assertTrue(allocated[0] < budget, mode + ": allocated " + allocated[0] + " bytes, expected less than " + budget);
+                }
+            }
+        }
+
+        @Test
+        public void testExactMatrixVectorProduct_ReportsIntegerOverflowInAnyRow() {
+            final Random random = new Random(7);
+
+            for (final int innerCount : new int[] { 2, 300, VECTOR_CHUNK + 3 }) {
+                for (final boolean overflowInLastRow : new boolean[] { false, true }) {
+                    final IntMatrix[] operands = fitsInLongOperands(random, 50, innerCount);
+                    final IntMatrix left = operands[0];
+                    final IntMatrix right = operands[1];
+                    final int overflowingRow = overflowInLastRow ? 49 : 0;
+
+                    // -50_000 * right[0][0] = -50_000 * -50_000 = 2.5e9 does not fit in an int, and no other term remains.
+                    for (int k = 0; k < innerCount; k++) {
+                        left.set(overflowingRow, k, 0);
+                    }
+
+                    left.set(overflowingRow, 0, -50_000);
+
+                    assertEquals(2_500_000_000L, left.matrixMultiplyWidened(right).get(overflowingRow, 0));
+
+                    for (final ParallelMode mode : EXPLICIT_MODES) {
+                        final ArithmeticException e = assertThrows(ArithmeticException.class, () -> under(mode, () -> left.matrixMultiplyExact(right)),
+                                mode + " k=" + innerCount);
+                        assertEquals("integer overflow", e.getMessage());
+                    }
+                }
+            }
+        }
+
+        @Test
+        public void testExactMatrixVectorProduct_SeveralChunksMatchWidenedProductAndReportOverflowInAnyRow() {
+            // Sequentially the first row is direct, then groups of 2, 4 and 4 rows share four packed chunks per group.
+            final int rowCount = 11;
+            final int innerCount = 3 * VECTOR_CHUNK + 3;
+            final IntMatrix[] operands = fitsInLongOperands(new Random(3_131), rowCount, innerCount);
+            final IntMatrix left = operands[0];
+            final IntMatrix right = operands[1];
+            final LongMatrix expected = left.matrixMultiplyWidened(right);
+
+            for (final ParallelMode mode : EXPLICIT_MODES) {
+                final IntMatrix product = under(mode, () -> left.matrixMultiplyExact(right));
+
+                for (int i = 0; i < rowCount; i++) {
+                    assertEquals(expected.get(i, 0), product.get(i, 0), mode + " row " + i);
+                }
+            }
+
+            // The first row, the first row of the third sequential group, and the last row.
+            for (final int overflowingRow : new int[] { 0, 3, rowCount - 1 }) {
+                final int[] saved = left.rowCopy(overflowingRow);
+
+                for (int k = 0; k < innerCount; k++) {
+                    left.set(overflowingRow, k, 0);
+                }
+
+                left.set(overflowingRow, 0, -50_000);
+
+                for (final ParallelMode mode : EXPLICIT_MODES) {
+                    final ArithmeticException e = assertThrows(ArithmeticException.class, () -> under(mode, () -> left.matrixMultiplyExact(right)),
+                            mode + " row " + overflowingRow);
+                    assertEquals("integer overflow", e.getMessage());
+                }
+
+                for (int k = 0; k < innerCount; k++) {
+                    left.set(overflowingRow, k, saved[k]);
+                }
+            }
+        }
+
+        @ParameterizedTest
+        @EnumSource(value = ParallelMode.class, names = { "FORCE_OFF", "FORCE_ON" })
+        public void testExactMatrixVectorProduct_AtIntBoundariesMatchesWidenedProduct(final ParallelMode mode) {
+            // Cells finishing exactly at Integer.MAX_VALUE and Integer.MIN_VALUE fit; one past either does not.
+            // 32_767 * 65_536 + 65_535 * 1 == Integer.MAX_VALUE and -32_768 * 65_536 == Integer.MIN_VALUE.
+            final IntMatrix b = IntMatrix.wrap(new int[][] { { 65_536 }, { 1 } });
+            final IntMatrix fits = IntMatrix.wrap(new int[][] { { 32_767, 65_535 }, { -32_768, 0 }, { 1, -1 } });
+
+            assertArrayEquals(new int[] { Integer.MAX_VALUE, Integer.MIN_VALUE, 65_535 }, under(mode, () -> fits.matrixMultiplyExact(b)).columnCopy(0));
+
+            for (final int[] overflowingRow : new int[][] { { 32_767, 65_536 }, { -32_768, -1 } }) {
+                final IntMatrix overflows = IntMatrix.wrap(new int[][] { { 1, 1 }, overflowingRow });
+
+                assertEquals("integer overflow",
+                        assertThrows(ArithmeticException.class, () -> under(mode, () -> overflows.matrixMultiplyExact(b))).getMessage());
+            }
+        }
+
+        /**
+         * Compares both exact matrix-vector products with {@link BigInteger}, with operands at the ends of the int range so
+         * that partial sums leave the long range. Some rows cancel back into range and some do not.
+         */
+        @Test
+        public void testExactMatrixVectorProducts_MatchBigInteger() {
+            final Random random = new Random(32);
+            final int[] extremes = { Integer.MIN_VALUE, Integer.MIN_VALUE + 1, Integer.MAX_VALUE, -1, 0, 1 };
+            final int[] outcomes = new int[3];
+
+            for (int round = 0; round < 1500; round++) {
+                final int rowCount = 1 + random.nextInt(4);
+                final int innerCount = 2 + random.nextInt(9);
+                final int[][] left = new int[rowCount][innerCount];
+                final int[][] right = new int[innerCount][1];
+
+                for (final int[] row : right) {
+                    row[0] = extremes[random.nextInt(extremes.length)];
+                }
+
+                for (final int[] row : left) {
+                    for (int k = 0; k < innerCount; k++) {
+                        row[k] = extremes[random.nextInt(extremes.length)];
+                    }
+
+                    // Half of the rows repeat a term with the opposite sign, so that large terms cancel.
+                    if (random.nextBoolean()) {
+                        for (int k = 0; k + 1 < innerCount; k += 2) {
+                            right[k + 1][0] = right[k][0];
+                            row[k + 1] = row[k] == Integer.MIN_VALUE ? Integer.MAX_VALUE : -row[k];
+                        }
+                    }
+                }
+
+                outcomes[assertExactMatrixVectorProducts(left, right)]++;
+            }
+
+            for (final int count : outcomes) {
+                assertTrue(count > 50, "every outcome must be covered");
+            }
+        }
+
+        /** Covers a right-hand column copied as a whole and one that is too long for that. */
+        @ParameterizedTest
+        @ValueSource(ints = { VECTOR_CHUNK - 1, VECTOR_CHUNK, VECTOR_CHUNK + 1 })
+        public void testExactMatrixVectorProducts_CancelAroundVectorChunk(final int innerCount) {
+            final int[][] left = new int[3][innerCount];
+            final int[][] right = new int[innerCount][1];
+
+            for (int k = 0; k < innerCount; k++) {
+                right[k][0] = Integer.MIN_VALUE;
+            }
+
+            // The first half reaches 2^77 and the second half cancels it, up to the last few terms.
+            for (int k = 0; k < innerCount / 2; k++) {
+                left[0][k] = Integer.MIN_VALUE + 1;
+                left[0][innerCount / 2 + k] = Integer.MAX_VALUE;
+                left[2][k] = k % 2 == 0 ? 7 : -7;
+            }
+
+            left[1][innerCount - 1] = 1;
+            assertExactMatrixVectorProducts(left, right);
+
+            // Three terms of 2^62 leave the long range.
+            left[2][innerCount - 3] = Integer.MIN_VALUE;
+            left[2][innerCount - 2] = Integer.MIN_VALUE;
+            left[2][innerCount - 1] = Integer.MIN_VALUE;
+            assertEquals(2, assertExactMatrixVectorProducts(left, right));
+        }
+
+        /** A cell that exceeds {@code long} decides the message even if an earlier row only exceeds {@code int}. */
+        @Test
+        public void testExactMatrixVectorProducts_LongOverflowInLaterRowTakesPrecedence() {
+            final int[][] right = { { Integer.MIN_VALUE }, { Integer.MIN_VALUE } };
+            final int[][] left = { { 2, 0 }, { 0, 0 }, { 1, 0 }, { Integer.MIN_VALUE, Integer.MIN_VALUE } };
+
+            assertEquals(2, assertExactMatrixVectorProducts(left, right));
+
+            // The sum of the last row is 2^31, so it only exceeds int.
+            assertEquals(1, assertExactMatrixVectorProducts(new int[][] { { 1, 0 }, { Integer.MIN_VALUE, Integer.MAX_VALUE } }, right));
+        }
+
+        @Test
+        public void testMatrixMultiplyExact_OneByOneAndMultiRowLongOverflowPrecedence() {
+            // 1x1 matrixMultiplyExact: "long overflow" must take priority over "integer overflow".
+            final IntMatrix big1x5 = IntMatrix
+                    .wrap(new int[][] { { Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE } });
+            final IntMatrix big5x1 = IntMatrix
+                    .wrap(new int[][] { { Integer.MAX_VALUE }, { Integer.MAX_VALUE }, { Integer.MAX_VALUE }, { Integer.MAX_VALUE }, { Integer.MAX_VALUE } });
+            assertEquals("long overflow", assertThrows(ArithmeticException.class, () -> big1x5.matrixMultiplyExact(big5x1)).getMessage());
+            assertEquals("long overflow", assertThrows(ArithmeticException.class, () -> big1x5.matrixMultiplyWidenedExact(big5x1)).getMessage());
+
+            // 1x1 integer overflow (fits in long, overflows int).
+            assertEquals("integer overflow", assertThrows(ArithmeticException.class,
+                    () -> IntMatrix.wrap(new int[][] { { 100_000 } }).matrixMultiplyExact(IntMatrix.wrap(new int[][] { { 100_000 } }))).getMessage());
+
+            // Multi-row exact multiply where row 0 has integer overflow and row 1 has long overflow -> "long overflow" wins.
+            final IntMatrix mixedOverflowLeft = IntMatrix.wrap(
+                    new int[][] { { 100_000, 0, 0, 0, 0 }, { Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE } });
+            final IntMatrix mixedOverflowRight = IntMatrix.wrap(new int[][] { { Integer.MAX_VALUE, 100_000 }, { Integer.MAX_VALUE, 0 },
+                    { Integer.MAX_VALUE, 0 }, { Integer.MAX_VALUE, 0 }, { Integer.MAX_VALUE, 0 } });
+            assertEquals("long overflow",
+                    assertThrows(ArithmeticException.class, () -> mixedOverflowLeft.matrixMultiplyExact(mixedOverflowRight)).getMessage());
+        }
+
+        @Test
+        public void testMatrixMultiplyExact_VectorSingleRowSkipPackAndMultiRowPast4096() {
+            final int[][] vLeft = new int[5][5000];
+            final int[][] vRight = new int[5000][1];
+            for (int k = 0; k < 5000; k++) {
+                vLeft[0][k] = 1;
+                vLeft[1][k] = 0; // zero row
+                vLeft[2][k] = (k % 5) - 2;
+                vLeft[3][k] = 3;
+                vLeft[4][k] = -1;
+                vRight[k][0] = 2;
+            }
+            final IntMatrix ivLeft = IntMatrix.wrap(vLeft);
+            final IntMatrix ivRight = IntMatrix.wrap(vRight);
+            assertEquals(ivLeft.matrixMultiplyExact(ivRight), under(ParallelMode.FORCE_ON, () -> ivLeft.matrixMultiplyExact(ivRight)));
+            assertEquals(10_000, ivLeft.copyRows(0, 1).matrixMultiplyExact(ivRight).get(0, 0));
+        }
     }
 
     @Nested
@@ -5215,7 +4005,6 @@ class IntMatrixTest extends MatrixTestSupport {
 
         @Test
         public void testBoxed_WithMoreRowsThanCols() {
-            // Test the rows > columnCount branch in boxed()
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 }, { 5, 6 }, { 7, 8 } });
             Matrix<Integer> boxed = m.boxed();
             assertEquals(4, boxed.rowCount());
@@ -5224,19 +4013,8 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(Integer.valueOf(8), boxed.get(3, 1));
         }
 
-        // Test forEach on empty matrix
         @Test
-        public void testBoxed_WithEqualRowsAndCols() {
-            // Test the rows <= columnCount branch where rows == columnCount
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            Matrix<Integer> boxed = m.boxed();
-            assertEquals(3, boxed.rowCount());
-            assertEquals(3, boxed.columnCount());
-            assertEquals(Integer.valueOf(5), boxed.get(1, 1));
-        }
-
-        @Test
-        public void testBoxed_Shape2By2_DimensionsAndBoxedCornerValues() {
+        public void testBoxed_Shape2By2() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
             Matrix<Integer> boxed = m.boxed();
             assertEquals(2, boxed.rowCount());
@@ -5246,18 +4024,7 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testBoxed_AllFourCellValues() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            Matrix<Integer> boxed = m.boxed();
-            assertEquals(2, boxed.rowCount());
-            assertEquals(2, boxed.columnCount());
-            assertEquals(1, boxed.get(0, 0));
-            assertEquals(4, boxed.get(1, 1));
-        }
-
-        @Test
         public void testBoxed_Empty() {
-            // Test boxed() with empty matrix
             IntMatrix empty = IntMatrix.empty();
             Matrix<Integer> boxed = empty.boxed();
             assertEquals(0, boxed.rowCount());
@@ -5287,13 +4054,11 @@ class IntMatrixTest extends MatrixTestSupport {
 
         @Test
         public void testIntegerBoundaryValues() {
-            // Test with Integer.MAX_VALUE and Integer.MIN_VALUE
             IntMatrix m = IntMatrix.wrap(new int[][] { { Integer.MAX_VALUE, Integer.MIN_VALUE }, { 0, -1 } });
 
             assertEquals(Integer.MAX_VALUE, m.get(0, 0));
             assertEquals(Integer.MIN_VALUE, m.get(0, 1));
 
-            // Test conversion to long to avoid overflow
             LongMatrix longM = m.toLongMatrix();
             assertEquals(Integer.MAX_VALUE, longM.get(0, 0));
             assertEquals(Integer.MIN_VALUE, longM.get(0, 1));
@@ -5313,16 +4078,6 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testToFloatMatrix_Shape2By2() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            FloatMatrix floatMatrix = m.toFloatMatrix();
-            assertEquals(2, floatMatrix.rowCount());
-            assertEquals(2, floatMatrix.columnCount());
-            assertEquals(1.0f, floatMatrix.get(0, 0), 0.0001f);
-            assertEquals(4.0f, floatMatrix.get(1, 1), 0.0001f);
-        }
-
-        @Test
         public void testToFloatMatrix_AllValuesAndIndependentStorage() {
             final IntMatrix source = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
             final FloatMatrix converted = source.toFloatMatrix();
@@ -5331,16 +4086,6 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(2, converted.get(0, 1));
             converted.set(1, 0, 8);
             assertEquals(3, source.get(1, 0));
-        }
-
-        @Test
-        public void testToFloatMatrix_Shape2By2_DimensionsAndConvertedValues() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            FloatMatrix result = m.toFloatMatrix();
-            assertEquals(2, result.rowCount());
-            assertEquals(2, result.columnCount());
-            assertEquals(1.0f, result.get(0, 0), 0.0f);
-            assertEquals(4.0f, result.get(1, 1), 0.0f);
         }
     }
 
@@ -5353,83 +4098,42 @@ class IntMatrixTest extends MatrixTestSupport {
             DoubleMatrix doubleMatrix = m.toDoubleMatrix();
             assertEquals(2, doubleMatrix.rowCount());
             assertEquals(2, doubleMatrix.columnCount());
-            assertEquals(1.0, doubleMatrix.get(0, 0), 0.0001);
-            assertEquals(4.0, doubleMatrix.get(1, 1), 0.0001);
-        }
-
-        @Test
-        public void testToDoubleMatrix_Shape2By2() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            DoubleMatrix result = m.toDoubleMatrix();
-            assertEquals(1.0, result.get(0, 0), 0.001);
-            assertEquals(4.0, result.get(1, 1), 0.001);
-        }
-
-        @Test
-        public void testToDoubleMatrix_AllFourCellValues() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            DoubleMatrix result = m.toDoubleMatrix();
-            assertEquals(2, result.rowCount());
-            assertEquals(2, result.columnCount());
-            assertEquals(1.0, result.get(0, 0), 0.0);
-            assertEquals(4.0, result.get(1, 1), 0.0);
+            assertEquals(1.0, doubleMatrix.get(0, 0), 0.0);
+            assertEquals(4.0, doubleMatrix.get(1, 1), 0.0);
         }
     }
 
     @Nested
     class ZipWithTests {
 
-        // Test non-square
         @Test
         public void testZipWith() {
             IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
             IntMatrix m2 = IntMatrix.wrap(new int[][] { { 5, 6 }, { 7, 8 } });
             IntMatrix result = m1.zipWith(m2, (a, b) -> a * b);
 
-            assertEquals(5, result.get(0, 0)); // 1*5
-            assertEquals(12, result.get(0, 1)); // 2*6
-            assertEquals(21, result.get(1, 0)); // 3*7
-            assertEquals(32, result.get(1, 1)); // 4*8
-
-            // Test different shapes
-            IntMatrix m3 = IntMatrix.wrap(new int[][] { { 1, 2, 3 } });
-            assertThrows(IllegalArgumentException.class, () -> m1.zipWith(m3, (a, b) -> a + b));
+            assertEquals(5, result.get(0, 0));
+            assertEquals(12, result.get(0, 1));
+            assertEquals(21, result.get(1, 0));
+            assertEquals(32, result.get(1, 1));
         }
 
         @Test
         public void testElementWiseMultiplyWithZipWith() {
-            // Test element-wise multiplication using zipWith (since there's no multiply scalar method)
             IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
             IntMatrix m2 = IntMatrix.wrap(new int[][] { { 2, 3 }, { 4, 5 } });
 
-            // Element-wise multiplication
             IntMatrix elementWiseProduct = m1.zipWith(m2, (a, b) -> a * b);
-            assertEquals(2, elementWiseProduct.get(0, 0)); // 1*2
-            assertEquals(6, elementWiseProduct.get(0, 1)); // 2*3
-            assertEquals(12, elementWiseProduct.get(1, 0)); // 3*4
-            assertEquals(20, elementWiseProduct.get(1, 1)); // 4*5
+            assertEquals(2, elementWiseProduct.get(0, 0));
+            assertEquals(6, elementWiseProduct.get(0, 1));
+            assertEquals(12, elementWiseProduct.get(1, 0));
+            assertEquals(20, elementWiseProduct.get(1, 1));
 
-            // Element-wise division
             IntMatrix elementWiseDivision = m2.zipWith(m1, (a, b) -> a / b);
-            assertEquals(2, elementWiseDivision.get(0, 0)); // 2/1
-            assertEquals(1, elementWiseDivision.get(0, 1)); // 3/2 (integer division)
-            assertEquals(1, elementWiseDivision.get(1, 0)); // 4/3 (integer division)
-            assertEquals(1, elementWiseDivision.get(1, 1)); // 5/4 (integer division)
-        }
-
-        @Test
-        public void testZipWith_DifferentShapes() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 1, 2, 3 } });
-            assertThrows(IllegalArgumentException.class, () -> m1.zipWith(m2, (a, b) -> a + b));
-        }
-
-        @Test
-        public void testZipWith_ThreeMatrices_DifferentShapes() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 5, 6 }, { 7, 8 } });
-            IntMatrix m3 = IntMatrix.wrap(new int[][] { { 9, 10, 11 } });
-            assertThrows(IllegalArgumentException.class, () -> m1.zipWith(m2, m3, (a, b, c) -> a + b + c));
+            assertEquals(2, elementWiseDivision.get(0, 0));
+            assertEquals(1, elementWiseDivision.get(0, 1));
+            assertEquals(1, elementWiseDivision.get(1, 0));
+            assertEquals(1, elementWiseDivision.get(1, 1));
         }
 
         @Test
@@ -5444,10 +4148,11 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testZipWith_TwoMatrices_DifferentDimensions() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 3, 4 }, { 5, 6 } });
-            assertThrows(IllegalArgumentException.class, () -> m1.zipWith(m2, (a, b) -> a + b));
+        public void testZipWith_DifferentShapes() {
+            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
+            assertThrows(IllegalArgumentException.class, () -> m1.zipWith(IntMatrix.wrap(new int[][] { { 1, 2, 3 } }), (a, b) -> a + b));
+            assertThrows(IllegalArgumentException.class,
+                    () -> IntMatrix.wrap(new int[][] { { 1, 2 } }).zipWith(IntMatrix.wrap(new int[][] { { 3, 4 }, { 5, 6 } }), (a, b) -> a + b));
         }
 
         @Test
@@ -5456,30 +4161,10 @@ class IntMatrixTest extends MatrixTestSupport {
             IntMatrix m2 = IntMatrix.wrap(new int[][] { { 5, 6 }, { 7, 8 } });
             IntMatrix m3 = IntMatrix.wrap(new int[][] { { 9, 10 }, { 11, 12 } });
             IntMatrix result = m1.zipWith(m2, m3, (a, b, c) -> a + b + c);
-            assertEquals(15, result.get(0, 0)); // 1 + 5 + 9
-            assertEquals(18, result.get(0, 1)); // 2 + 6 + 10
-            assertEquals(21, result.get(1, 0)); // 3 + 7 + 11
-            assertEquals(24, result.get(1, 1)); // 4 + 8 + 12
-        }
-
-        // Note: averageByInt(), averageByLong(), averageByDouble() methods don't exist in IntMatrix
-        @Test
-        public void testZipWith_ThreeMatrices_DifferentDimensions() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 3, 4 } });
-            IntMatrix m3 = IntMatrix.wrap(new int[][] { { 5, 6 }, { 7, 8 } });
-            assertThrows(IllegalArgumentException.class, () -> m1.zipWith(m2, m3, (a, b, c) -> a + b + c));
-        }
-
-        @Test
-        public void testZipWith_TwoMatrices_Shape2By2() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 10, 20 }, { 30, 40 } });
-            IntMatrix result = m1.zipWith(m2, (a, b) -> a + b);
-            assertEquals(11, result.get(0, 0));
-            assertEquals(22, result.get(0, 1));
-            assertEquals(33, result.get(1, 0));
-            assertEquals(44, result.get(1, 1));
+            assertEquals(15, result.get(0, 0));
+            assertEquals(18, result.get(0, 1));
+            assertEquals(21, result.get(1, 0));
+            assertEquals(24, result.get(1, 1));
         }
 
         @Test
@@ -5493,13 +4178,13 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testZipWith_Ternary() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 3, 4 } });
-            IntMatrix m3 = IntMatrix.wrap(new int[][] { { 5, 6 } });
-            IntMatrix result = m1.zipWith(m2, m3, (a, b, c) -> a + b + c);
-            assertEquals(9, result.get(0, 0));
-            assertEquals(12, result.get(0, 1));
+        public void testZipWith_ThreeMatrices_DifferentShapes() {
+            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
+            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 5, 6 }, { 7, 8 } });
+            IntMatrix m3 = IntMatrix.wrap(new int[][] { { 9, 10, 11 } });
+            assertThrows(IllegalArgumentException.class, () -> m1.zipWith(m2, m3, (a, b, c) -> a + b + c));
+            assertThrows(IllegalArgumentException.class, () -> IntMatrix.wrap(new int[][] { { 1, 2 } })
+                    .zipWith(IntMatrix.wrap(new int[][] { { 3, 4 } }), IntMatrix.wrap(new int[][] { { 5, 6 }, { 7, 8 } }), (a, b, c) -> a + b + c));
         }
     }
 
@@ -5507,33 +4192,18 @@ class IntMatrixTest extends MatrixTestSupport {
     class MainDiagonalStreamTests {
 
         @Test
-        public void testStreamLU2RD() {
+        public void testMainDiagonalStream() {
             int[] diagonal = matrix.mainDiagonalStream().toArray();
             assertArrayEquals(new int[] { 1, 5, 9 }, diagonal);
 
-            // Test empty matrix
-            assertTrue(emptyMatrix.mainDiagonalStream().toArray().length == 0);
+            assertEquals(0, emptyMatrix.mainDiagonalStream().toArray().length);
 
-            // Test non-square
             IntMatrix nonSquare = IntMatrix.wrap(new int[][] { { 1, 2 } });
             assertArrayEquals(new int[] { 1 }, nonSquare.mainDiagonalStream().toArray());
         }
 
         @Test
-        public void testMainDiagonalStream_Shape3By3_ArrayValues() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            int[] diagonal = m.mainDiagonalStream().toArray();
-            assertArrayEquals(new int[] { 1, 5, 9 }, diagonal);
-        }
-
-        @Test
-        public void testMainDiagonalStream_NonSquare_Shape1By2_ArrayValues() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            assertArrayEquals(new int[] { 1 }, m.mainDiagonalStream().toArray());
-        }
-
-        @Test
-        public void testMainDiagonalStream() {
+        public void testMainDiagonalStream_Sum() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
             long sum = m.mainDiagonalStream().sum();
             assertEquals(5L, sum);
@@ -5547,27 +4217,19 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testMainDiagonalStreamValues() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            assertArrayEquals(new int[] { 1, 5, 9 }, m.mainDiagonalStream().toArray());
-        }
-
-        @Test
         public void testAllCustomIteratorCountsConsumeTheirIterators() {
             IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
 
-            com.landawn.abacus.util.stream.IntIteratorEx diagonal = (com.landawn.abacus.util.stream.IntIteratorEx) matrix.mainDiagonalStream().iterator();
+            IntIteratorEx diagonal = (IntIteratorEx) matrix.mainDiagonalStream().iterator();
             assertEquals(2L, diagonal.count());
             assertFalse(diagonal.hasNext());
 
-            com.landawn.abacus.util.stream.ObjIteratorEx<IntStream> rows = (com.landawn.abacus.util.stream.ObjIteratorEx<IntStream>) matrix.rowStreams()
-                    .iterator();
+            ObjIteratorEx<IntStream> rows = matrixIterator(matrix.rowStreams());
             assertEquals(2L, rows.count());
             assertFalse(rows.hasNext());
 
-            com.landawn.abacus.util.stream.ObjIteratorEx<IntStream> columns = (com.landawn.abacus.util.stream.ObjIteratorEx<IntStream>) matrix.columnStreams()
-                    .iterator();
-            com.landawn.abacus.util.stream.IntIteratorEx firstColumn = (com.landawn.abacus.util.stream.IntIteratorEx) columns.next().iterator();
+            ObjIteratorEx<IntStream> columns = matrixIterator(matrix.columnStreams());
+            IntIteratorEx firstColumn = (IntIteratorEx) columns.next().iterator();
             assertEquals(2L, firstColumn.count());
             assertFalse(firstColumn.hasNext());
             assertEquals(1L, columns.count());
@@ -5604,17 +4266,6 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testMainDiagonalStream_Empty() {
-            IntMatrix empty = IntMatrix.empty();
-            assertEquals(0, empty.mainDiagonalStream().toArray().length);
-        }
-
-        @Test
-        public void testMainDiagonalStreamEmptyMatrix() {
-            assertEquals(0, IntMatrix.empty().mainDiagonalStream().count());
-        }
-
-        @Test
         public void testDiagonalStream_Nx0MatrixIsEmpty() {
             IntMatrix m = IntMatrix.wrap(new int[3][0]);
             assertEquals(3, m.rowCount());
@@ -5631,35 +4282,19 @@ class IntMatrixTest extends MatrixTestSupport {
     @Nested
     class AntiDiagonalStreamTests {
 
-        // Test bounds
         @Test
-        public void testStreamRU2LD() {
+        public void testAntiDiagonalStream() {
             int[] antiDiagonal = matrix.antiDiagonalStream().toArray();
             assertArrayEquals(new int[] { 3, 5, 7 }, antiDiagonal);
 
-            // Test empty matrix
-            assertTrue(emptyMatrix.antiDiagonalStream().toArray().length == 0);
+            assertEquals(0, emptyMatrix.antiDiagonalStream().toArray().length);
 
-            // Test non-square
             IntMatrix nonSquare = IntMatrix.wrap(new int[][] { { 1, 2 } });
             assertArrayEquals(new int[] { 2 }, nonSquare.antiDiagonalStream().toArray());
         }
 
         @Test
-        public void testAntiDiagonalStream_Shape3By3_ArrayValues_AntiDiagonalArrayValues() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            int[] diagonal = m.antiDiagonalStream().toArray();
-            assertArrayEquals(new int[] { 3, 5, 7 }, diagonal);
-        }
-
-        @Test
-        public void testAntiDiagonalStream_NonSquare_Shape1By2_ArrayValues() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            assertArrayEquals(new int[] { 2 }, m.antiDiagonalStream().toArray());
-        }
-
-        @Test
-        public void testAntiDiagonalStream() {
+        public void testAntiDiagonalStream_Sum() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
             long sum = m.antiDiagonalStream().sum();
             assertEquals(5L, sum);
@@ -5670,12 +4305,6 @@ class IntMatrixTest extends MatrixTestSupport {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 11, 12, 13 }, { 21, 22, 23 }, { 31, 32, 33 } });
             int[] antiDiag = m.antiDiagonalStream().toArray();
             assertArrayEquals(new int[] { 13, 22, 31 }, antiDiag);
-        }
-
-        @Test
-        public void testAntiDiagonalStreamValues() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            assertArrayEquals(new int[] { 3, 5, 7 }, m.antiDiagonalStream().toArray());
         }
 
         @ParameterizedTest
@@ -5706,17 +4335,6 @@ class IntMatrixTest extends MatrixTestSupport {
                 assertThrows(NoSuchElementException.class, iterator::nextInt);
             }
         }
-
-        @Test
-        public void testAntiDiagonalStream_Empty() {
-            IntMatrix empty = IntMatrix.empty();
-            assertEquals(0, empty.antiDiagonalStream().toArray().length);
-        }
-
-        @Test
-        public void testAntiDiagonalStreamEmptyMatrix() {
-            assertEquals(0, IntMatrix.empty().antiDiagonalStream().count());
-        }
     }
 
     @Nested
@@ -5727,8 +4345,7 @@ class IntMatrixTest extends MatrixTestSupport {
             int[] all = matrix.rowMajorStream().toArray();
             assertArrayEquals(new int[] { 1, 2, 3, 4, 5, 6, 7, 8, 9 }, all);
 
-            // Test empty matrix
-            assertTrue(emptyMatrix.rowMajorStream().toArray().length == 0);
+            assertEquals(0, emptyMatrix.rowMajorStream().toArray().length);
         }
 
         @Test
@@ -5736,7 +4353,6 @@ class IntMatrixTest extends MatrixTestSupport {
             int[] rows = matrix.rowMajorStream(1, 3).toArray();
             assertArrayEquals(new int[] { 4, 5, 6, 7, 8, 9 }, rows);
 
-            // Test bounds
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.rowMajorStream(-1, 2));
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.rowMajorStream(0, 4));
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.rowMajorStream(2, 1));
@@ -5744,12 +4360,10 @@ class IntMatrixTest extends MatrixTestSupport {
 
         @Test
         public void testIteratorNoSuchElement() {
-            // Test rowMajorStream iterator
             IntStream stream = matrix.rowMajorStream(0, 1);
             stream.toArray(); // Consume all
             assertThrows(IllegalStateException.class, () -> stream.iterator().next());
 
-            // Test mainDiagonalStream iterator
             IntStream diagStream = matrix.mainDiagonalStream();
             diagStream.toArray(); // Consume all
             assertThrows(IllegalStateException.class, () -> diagStream.iterator().next());
@@ -5757,35 +4371,14 @@ class IntMatrixTest extends MatrixTestSupport {
 
         @Test
         public void testStatisticalOperations() {
-            // Test sum operation on streams
-            int totalSum = matrix.rowMajorStream().sum();
-            assertEquals(45, totalSum); // 1+2+3+4+5+6+7+8+9 = 45
-
-            // Test sum of specific row
-            int row1Sum = matrix.rowMajorStream(1, 2).sum();
-            assertEquals(15, row1Sum); // 4+5+6 = 15
-
-            // Test sum of specific column
-            int col0Sum = matrix.columnMajorStream(0, 1).sum();
-            assertEquals(12, col0Sum); // 1+4+7 = 12
-
-            // Test min/max on streams
-            int min = matrix.rowMajorStream().min().orElse(0);
-            assertEquals(1, min);
-
-            int max = matrix.rowMajorStream().max().orElse(0);
-            assertEquals(9, max);
-
-            // Test average
-            double avg = matrix.rowMajorStream().average().orElse(0.0);
-            assertEquals(5.0, avg, 0.0001);
-
-            // Test statistical operations on diagonal
-            int diagonalSum = matrix.mainDiagonalStream().sum();
-            assertEquals(15, diagonalSum); // 1+5+9 = 15
-
-            int antiDiagonalSum = matrix.antiDiagonalStream().sum();
-            assertEquals(15, antiDiagonalSum); // 3+5+7 = 15
+            assertEquals(45, matrix.rowMajorStream().sum());
+            assertEquals(15, matrix.rowMajorStream(1, 2).sum());
+            assertEquals(12, matrix.columnMajorStream(0, 1).sum());
+            assertEquals(1, matrix.rowMajorStream().min().orElse(0));
+            assertEquals(9, matrix.rowMajorStream().max().orElse(0));
+            assertEquals(5.0, matrix.rowMajorStream().average().orElse(0.0), 0.0001);
+            assertEquals(15, matrix.mainDiagonalStream().sum());
+            assertEquals(15, matrix.antiDiagonalStream().sum());
         }
 
         @Test
@@ -5796,69 +4389,17 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testStatisticalOperations_Shape3By3() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-
-            // Test sum
-            int totalSum = m.rowMajorStream().sum();
-            assertEquals(45, totalSum); // 1+2+3+4+5+6+7+8+9 = 45
-
-            // Test sum of specific row
-            int row1Sum = m.rowMajorStream(1, 2).sum();
-            assertEquals(15, row1Sum); // 4+5+6 = 15
-
-            // Test sum of specific column
-            int col0Sum = m.columnMajorStream(0, 1).sum();
-            assertEquals(12, col0Sum); // 1+4+7 = 12
-
-            // Test min/max
-            int min = m.rowMajorStream().min().orElse(0);
-            assertEquals(1, min);
-
-            int max = m.rowMajorStream().max().orElse(0);
-            assertEquals(9, max);
-
-            // Test average
-            double avg = m.rowMajorStream().average().orElse(0.0);
-            assertEquals(5.0, avg, 0.0001);
-
-            // Test diagonal operations
-            int diagonalSum = m.mainDiagonalStream().sum();
-            assertEquals(15, diagonalSum); // 1+5+9 = 15
-
-            int antiDiagonalSum = m.antiDiagonalStream().sum();
-            assertEquals(15, antiDiagonalSum); // 3+5+7 = 15
-        }
-
-        @Test
         public void testRowMajorStream_RowRange() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
-            int[] rows = m.rowMajorStream(1, 3).toArray();
-            assertArrayEquals(new int[] { 3, 4, 5, 6 }, rows);
-        }
-
-        // Resulting matrix:
-        @Test
-        public void testHorizontalStream() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            long sum = m.rowMajorStream().sum();
-            assertEquals(10L, sum);
-        }
-
-        @Test
-        public void testRowMajorStream_WithRange() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
-            long sum = m.rowMajorStream(1, 3).sum();
-            assertEquals(18L, sum);
+            assertArrayEquals(new int[] { 3, 4, 5, 6 }, m.rowMajorStream(1, 3).toArray());
+            assertEquals(18L, m.rowMajorStream(1, 3).sum());
         }
 
         @Test
         public void testHorizontalStreamSum() {
             IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            int sum = matrix.rowMajorStream().sum();
-            assertEquals(10, sum);
-            int[] array = matrix.rowMajorStream().toArray();
-            assertArrayEquals(new int[] { 1, 2, 3, 4 }, array);
+            assertEquals(10, matrix.rowMajorStream().sum());
+            assertArrayEquals(new int[] { 1, 2, 3, 4 }, matrix.rowMajorStream().toArray());
         }
 
         @Test
@@ -5869,28 +4410,24 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRowMajorStreamorizontalIteratorAdvanceAndExhaustion_EdgeCase() {
+        public void testRowMajorStream_IteratorAdvanceAndExhaustion() {
             IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
             var iterator = matrix.rowMajorStream(0, 2).iterator();
 
-            assertTrue(iterator instanceof com.landawn.abacus.util.stream.IntIteratorEx);
+            assertTrue(iterator instanceof IntIteratorEx);
 
-            com.landawn.abacus.util.stream.IntIteratorEx ex = (com.landawn.abacus.util.stream.IntIteratorEx) iterator;
+            IntIteratorEx ex = (IntIteratorEx) iterator;
             ex.advance(2);
             assertEquals(2L, ex.count());
             assertEquals(0L, ex.count());
-            assertThrows(java.util.NoSuchElementException.class, ex::nextInt);
+            assertThrows(NoSuchElementException.class, ex::nextInt);
         }
 
         @Test
         public void testHorizontalAndVerticalStream_TraverseAllElementsExactlyOnce() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            // Horizontal: row-major order; element count must equal elementCount.
-            int[] h = m.rowMajorStream().toArray();
-            assertArrayEquals(new int[] { 1, 2, 3, 4, 5, 6 }, h);
-            // Vertical: column-major order.
-            int[] v = m.columnMajorStream().toArray();
-            assertArrayEquals(new int[] { 1, 4, 2, 5, 3, 6 }, v);
+            assertArrayEquals(new int[] { 1, 2, 3, 4, 5, 6 }, m.rowMajorStream().toArray());
+            assertArrayEquals(new int[] { 1, 4, 2, 5, 3, 6 }, m.columnMajorStream().toArray());
         }
 
         @Test
@@ -5898,33 +4435,33 @@ class IntMatrixTest extends MatrixTestSupport {
             IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
 
             var rowMajorIterator = matrix.rowMajorStream(0, 2).iterator();
-            assertTrue(rowMajorIterator instanceof com.landawn.abacus.util.stream.IntIteratorEx);
-            com.landawn.abacus.util.stream.IntIteratorEx rowMajor = (com.landawn.abacus.util.stream.IntIteratorEx) rowMajorIterator;
+            assertTrue(rowMajorIterator instanceof IntIteratorEx);
+            IntIteratorEx rowMajor = (IntIteratorEx) rowMajorIterator;
             rowMajor.advance(1); // mid-row cursor: the chunked toArray must start at column 1
             assertArrayEquals(new int[] { 2, 3, 4, 5, 6 }, rowMajor.toArray());
 
-            com.landawn.abacus.util.stream.IntIteratorEx rowCount = (com.landawn.abacus.util.stream.IntIteratorEx) matrix.rowMajorStream(0, 2).iterator();
+            IntIteratorEx rowCount = (IntIteratorEx) matrix.rowMajorStream(0, 2).iterator();
             rowCount.advance(1);
             assertEquals(5L, rowCount.count());
             assertFalse(rowCount.hasNext());
 
             var columnMajorIterator = matrix.columnMajorStream(0, 3).iterator();
-            com.landawn.abacus.util.stream.IntIteratorEx columnMajor = (com.landawn.abacus.util.stream.IntIteratorEx) columnMajorIterator;
+            IntIteratorEx columnMajor = (IntIteratorEx) columnMajorIterator;
             columnMajor.advance(1); // mid-column cursor: row 1 of column 0
             assertArrayEquals(new int[] { 4, 2, 5, 3, 6 }, columnMajor.toArray());
 
-            com.landawn.abacus.util.stream.IntIteratorEx columnCount = (com.landawn.abacus.util.stream.IntIteratorEx) matrix.columnMajorStream(0, 3).iterator();
+            IntIteratorEx columnCount = (IntIteratorEx) matrix.columnMajorStream(0, 3).iterator();
             columnCount.advance(1);
             assertEquals(5L, columnCount.count());
             assertFalse(columnCount.hasNext());
 
             var crossingIterator = matrix.columnMajorStream(0, 3).iterator();
-            com.landawn.abacus.util.stream.IntIteratorEx crossing = (com.landawn.abacus.util.stream.IntIteratorEx) crossingIterator;
+            IntIteratorEx crossing = (IntIteratorEx) crossingIterator;
             crossing.advance(3); // crosses a column boundary: lands on row 1 of column 1
             assertEquals(5, crossing.nextInt());
             assertEquals(2L, crossing.count());
             assertEquals(0L, crossing.count());
-            assertThrows(java.util.NoSuchElementException.class, crossing::nextInt);
+            assertThrows(NoSuchElementException.class, crossing::nextInt);
         }
 
         @ParameterizedTest
@@ -5961,38 +4498,16 @@ class IntMatrixTest extends MatrixTestSupport {
             int[] row1 = matrix.rowMajorStream(1, 2).toArray();
             assertArrayEquals(new int[] { 4, 5, 6 }, row1);
 
-            // Test bounds
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.rowMajorStream(-1, 0));
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.rowMajorStream(3, 4));
         }
 
         @Test
-        public void testRowMajorStream_Empty() {
-            IntMatrix empty = IntMatrix.empty();
-            assertEquals(0, empty.rowMajorStream().toArray().length);
-        }
-
-        @Test
-        public void testRowMajorStream_SingleRowRange() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            int[] row1 = m.rowMajorStream(1, 2).toArray();
-            assertArrayEquals(new int[] { 4, 5, 6 }, row1);
-        }
-
-        @Test
-        public void testRowMajorStream_BySingleRowRange() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            long sum = m.rowMajorStream(0, 1).sum();
-            assertEquals(3L, sum);
-        }
-
-        @Test
         public void testHorizontalStreamSingleRowRange() {
             IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            int rowSum = matrix.rowMajorStream(1, 2).sum();
-            assertEquals(15, rowSum);
-            int[] firstRow = matrix.rowMajorStream(0, 1).toArray();
-            assertArrayEquals(new int[] { 1, 2, 3 }, firstRow);
+            assertEquals(15, matrix.rowMajorStream(1, 2).sum());
+            assertArrayEquals(new int[] { 1, 2, 3 }, matrix.rowMajorStream(0, 1).toArray());
+            assertArrayEquals(new int[] { 4, 5, 6 }, matrix.rowMajorStream(1, 2).toArray());
         }
 
         @Test
@@ -6000,28 +4515,6 @@ class IntMatrixTest extends MatrixTestSupport {
             final var matrix = IntMatrix.wrap(new int[3][0]);
             assertEquals(0, matrix.rowMajorStream(1, 3).count());
             assertEquals(2, matrix.rowStreams(1, 3).count());
-        }
-
-        @Test
-        public void testRowMajorStream_WithSingleRowRange_OutOfBounds() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.rowMajorStream(-1, 0));
-            assertThrows(IndexOutOfBoundsException.class, () -> m.rowMajorStream(2, 3));
-        }
-
-        @Test
-        public void testRowMajorStream_WithRange_OutOfBounds() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.rowMajorStream(-1, 2));
-            assertThrows(IndexOutOfBoundsException.class, () -> m.rowMajorStream(0, 3));
-            assertThrows(IndexOutOfBoundsException.class, () -> m.rowMajorStream(2, 1));
-        }
-
-        @Test
-        public void testRowMajorStream_OutOfBounds() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.rowMajorStream(-1, 1));
-            assertThrows(IndexOutOfBoundsException.class, () -> m.rowMajorStream(0, 2));
         }
     }
 
@@ -6033,8 +4526,7 @@ class IntMatrixTest extends MatrixTestSupport {
             int[] all = matrix.columnMajorStream().toArray();
             assertArrayEquals(new int[] { 1, 4, 7, 2, 5, 8, 3, 6, 9 }, all);
 
-            // Test empty matrix
-            assertTrue(emptyMatrix.columnMajorStream().toArray().length == 0);
+            assertEquals(0, emptyMatrix.columnMajorStream().toArray().length);
         }
 
         @Test
@@ -6042,7 +4534,6 @@ class IntMatrixTest extends MatrixTestSupport {
             int[] columnCount = matrix.columnMajorStream(1, 3).toArray();
             assertArrayEquals(new int[] { 2, 5, 8, 3, 6, 9 }, columnCount);
 
-            // Test bounds
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.columnMajorStream(-1, 2));
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.columnMajorStream(0, 4));
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.columnMajorStream(2, 1));
@@ -6051,49 +4542,16 @@ class IntMatrixTest extends MatrixTestSupport {
         @Test
         public void testColumnMajorStream_Shape2By3_ArrayValues() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            int[] all = m.columnMajorStream().toArray();
-            assertArrayEquals(new int[] { 1, 4, 2, 5, 3, 6 }, all);
-        }
-
-        @Test
-        public void testColumnMajorStream_WithRange() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            int[] columnCount = m.columnMajorStream(1, 3).toArray();
-            assertArrayEquals(new int[] { 2, 5, 8, 3, 6, 9 }, columnCount);
-        }
-
-        @Test
-        public void testColumnMajorStream_ColumnRange() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            int[] columnCount = m.columnMajorStream(0, 2).toArray();
-            assertArrayEquals(new int[] { 1, 4, 2, 5 }, columnCount);
-        }
-
-        @Test
-        public void testVerticalStream() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            long sum = m.columnMajorStream().sum();
-            assertEquals(10L, sum);
-        }
-
-        @Test
-        public void testColumnMajorStream_WithRange_Shape2By3() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            long sum = m.columnMajorStream(1, 3).sum();
-            assertEquals(16L, sum);
-        }
-
-        @Test
-        public void testColumnMajorStream_SquareColumnMajorArray() {
-            IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            int[] colMajor = matrix.columnMajorStream().toArray();
-            assertArrayEquals(new int[] { 1, 3, 2, 4 }, colMajor);
-        }
-
-        @Test
-        public void testVerticalStreamColumnMajor() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
             assertArrayEquals(new int[] { 1, 4, 2, 5, 3, 6 }, m.columnMajorStream().toArray());
+            assertArrayEquals(new int[] { 1, 4, 2, 5 }, m.columnMajorStream(0, 2).toArray());
+            assertEquals(16L, m.columnMajorStream(1, 3).sum());
+        }
+
+        @Test
+        public void testColumnMajorStream_Square() {
+            IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
+            assertArrayEquals(new int[] { 1, 3, 2, 4 }, matrix.columnMajorStream().toArray());
+            assertEquals(10L, matrix.columnMajorStream().sum());
         }
 
         @ParameterizedTest
@@ -6130,38 +4588,15 @@ class IntMatrixTest extends MatrixTestSupport {
             int[] col1 = matrix.columnMajorStream(1, 2).toArray();
             assertArrayEquals(new int[] { 2, 5, 8 }, col1);
 
-            // Test bounds
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.columnMajorStream(-1, 0));
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.columnMajorStream(3, 4));
         }
 
         @Test
-        public void testColumnMajorStream_Empty() {
-            IntMatrix empty = IntMatrix.empty();
-            assertEquals(0, empty.columnMajorStream().toArray().length);
-        }
-
-        @Test
-        public void testColumnMajorStream_SingleColumnRange() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            int[] col1 = m.columnMajorStream(1, 2).toArray();
-            assertArrayEquals(new int[] { 2, 5 }, col1);
-        }
-
-        @Test
-        public void testColumnMajorStream_BySingleColumnRange() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            long sum = m.columnMajorStream(0, 1).sum();
-            assertEquals(4L, sum);
-        }
-
-        @Test
         public void testVerticalStreamSingleColumnRange() {
             IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            int colSum = matrix.columnMajorStream(0, 1).sum();
-            assertEquals(5, colSum);
-            int[] secondCol = matrix.columnMajorStream(1, 2).toArray();
-            assertArrayEquals(new int[] { 2, 5 }, secondCol);
+            assertEquals(5, matrix.columnMajorStream(0, 1).sum());
+            assertArrayEquals(new int[] { 2, 5 }, matrix.columnMajorStream(1, 2).toArray());
         }
 
         @Test
@@ -6170,43 +4605,20 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(0, matrix.columnMajorStream(1, 3).count());
             assertEquals(2, matrix.columnStreams(1, 3).count());
         }
-
-        @Test
-        public void testColumnMajorStream_WithSingleColumnRange_OutOfBounds() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.columnMajorStream(-1, 0));
-            assertThrows(IndexOutOfBoundsException.class, () -> m.columnMajorStream(2, 3));
-        }
-
-        @Test
-        public void testColumnMajorStream_WithRange_OutOfBounds() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.columnMajorStream(-1, 2));
-            assertThrows(IndexOutOfBoundsException.class, () -> m.columnMajorStream(0, 3));
-            assertThrows(IndexOutOfBoundsException.class, () -> m.columnMajorStream(2, 1));
-        }
-
-        @Test
-        public void testColumnMajorStream_OutOfBounds() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.columnMajorStream(-1, 1));
-            assertThrows(IndexOutOfBoundsException.class, () -> m.columnMajorStream(0, 3));
-        }
     }
 
     @Nested
     class RowStreamsTests {
 
         @Test
-        public void testStreamR() {
+        public void testRowStreams() {
             List<int[]> rows = matrix.rowStreams().map(IntStream::toArray).toList();
             assertEquals(3, rows.size());
             assertArrayEquals(new int[] { 1, 2, 3 }, rows.get(0));
             assertArrayEquals(new int[] { 4, 5, 6 }, rows.get(1));
             assertArrayEquals(new int[] { 7, 8, 9 }, rows.get(2));
 
-            // Test empty matrix
-            assertTrue(emptyMatrix.rowStreams().count() == 0);
+            assertEquals(0, emptyMatrix.rowStreams().count());
         }
 
         @Test
@@ -6216,7 +4628,6 @@ class IntMatrixTest extends MatrixTestSupport {
             assertArrayEquals(new int[] { 4, 5, 6 }, rows.get(0));
             assertArrayEquals(new int[] { 7, 8, 9 }, rows.get(1));
 
-            // Test bounds
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.rowStreams(-1, 2));
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.rowStreams(0, 4));
         }
@@ -6231,42 +4642,18 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRowStreams_WithRange() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            List<int[]> rows = m.rowStreams(1, 3).map(IntStream::toArray).toList();
-            assertEquals(2, rows.size());
-            assertArrayEquals(new int[] { 4, 5, 6 }, rows.get(0));
-            assertArrayEquals(new int[] { 7, 8, 9 }, rows.get(1));
-        }
+        public void testRowStreams_RowSumsAndStatistics() {
+            List<Integer> rowSums = matrix.rowStreams().map(IntStream::sum).toList();
+            assertEquals(List.of(6, 15, 24), rowSums);
 
-        @Test
-        public void testRowStreams_Shape2By2_ArrayValues() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            List<int[]> rows = m.rowStreams().map(IntStream::toArray).toList();
-            assertEquals(2, rows.size());
-            assertArrayEquals(new int[] { 1, 2 }, rows.get(0));
-            assertArrayEquals(new int[] { 3, 4 }, rows.get(1));
-        }
+            List<Integer> colSums = matrix.columnStreams().map(IntStream::sum).toList();
+            assertEquals(List.of(12, 15, 18), colSums);
 
-        @Test
-        public void testRowStreams() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            long count = m.rowStreams().count();
-            assertEquals(2, count);
-        }
+            List<Integer> rowMins = matrix.rowStreams().map(row -> row.min().orElse(0)).toList();
+            assertEquals(List.of(1, 4, 7), rowMins);
 
-        @Test
-        public void testRowStreams_WithRange_Shape3By2() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
-            long count = m.rowStreams(1, 3).count();
-            assertEquals(2, count);
-        }
-
-        @Test
-        public void testRowStreamsowSums() {
-            IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            int[] rowSums = matrix.rowStreams().mapToInt(row -> row.sum()).toArray();
-            assertArrayEquals(new int[] { 6, 15, 24 }, rowSums);
+            List<Integer> rowMaxs = matrix.rowStreams().map(row -> row.max().orElse(0)).toList();
+            assertEquals(List.of(3, 6, 9), rowMaxs);
         }
 
         @Test
@@ -6306,7 +4693,7 @@ class IntMatrixTest extends MatrixTestSupport {
             final int[][] expected = { new int[] { 1, 2, 3 }, new int[] { 4, 5, 6 }, new int[] { 7, 8, 9 } };
             final int skipped = (int) Math.max(0, Math.min(amount, expected.length));
             try (var stream = matrix.rowStreams()) {
-                final var iterator = (ObjIteratorEx<IntStream>) stream.iterator();
+                final var iterator = matrixIterator(stream);
                 iterator.advance(amount);
                 if (skipped < expected.length) {
                     assertTrue(iterator.hasNext());
@@ -6319,6 +4706,48 @@ class IntMatrixTest extends MatrixTestSupport {
                 assertFalse(iterator.hasNext());
                 assertThrows(NoSuchElementException.class, iterator::next);
             }
+        }
+
+        @Test
+        public void testRowStreams_IteratorConsumesRowsAfterSkipAndAfterExhaustion() {
+            final IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
+
+            final List<IntStream> tail = m.rowStreams().skip(1).toList();
+            assertEquals(2, tail.size());
+            assertArrayEquals(new int[] { 3, 4 }, tail.get(0).toArray());
+            assertArrayEquals(new int[] { 5, 6 }, tail.get(1).toArray());
+
+            final IntStream[] array = m.rowStreams().skip(2).toArray(IntStream[]::new);
+            assertEquals(1, array.length);
+            assertArrayEquals(new int[] { 5, 6 }, array[0].toArray());
+
+            assertTrue(m.rowStreams().skip(3).toList().isEmpty());
+            assertEquals(0, m.rowStreams().skip(5).toArray(IntStream[]::new).length);
+            assertEquals(2, m.rowStreams(1, 3).count());
+
+            final ObjIteratorEx<IntStream> it = matrixIterator(m.rowStreams(1, 3));
+            assertArrayEquals(new int[] { 3, 4 }, it.next().toArray());
+            assertArrayEquals(new int[] { 5, 6 }, it.next().toArray());
+            assertFalse(it.hasNext());
+            assertThrows(NoSuchElementException.class, it::next);
+            assertTrue(it.toList().isEmpty());
+            assertEquals(0, it.toArray(new IntStream[0]).length);
+
+            final ObjIteratorEx<IntStream> partial = matrixIterator(m.rowStreams());
+            assertArrayEquals(new int[] { 1, 2 }, partial.next().toArray());
+            final IntStream[] rest = partial.toArray(new IntStream[3]);
+            assertArrayEquals(new int[] { 3, 4 }, rest[0].toArray());
+            assertArrayEquals(new int[] { 5, 6 }, rest[1].toArray());
+            assertNull(rest[2]);
+            assertFalse(partial.hasNext());
+            assertTrue(partial.toList().isEmpty());
+
+            final ObjIteratorEx<IntStream> listed = matrixIterator(m.rowStreams());
+            listed.advance(1);
+            final List<IntStream> listedRest = listed.toList();
+            assertEquals(2, listedRest.size());
+            assertArrayEquals(new int[] { 5, 6 }, listedRest.get(1).toArray());
+            assertThrows(NoSuchElementException.class, listed::next);
         }
 
         @Test
@@ -6335,44 +4764,29 @@ class IntMatrixTest extends MatrixTestSupport {
             assertArrayEquals(new int[0], rows.get(1));
             assertArrayEquals(new int[0], rows.get(2));
         }
-
-        @Test
-        public void testRowStreams_Empty() {
-            IntMatrix empty = IntMatrix.empty();
-            assertEquals(0, empty.rowStreams().count());
-        }
-
-        @Test
-        public void testRowStreams_WithRange_OutOfBounds() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.rowStreams(-1, 2));
-            assertThrows(IndexOutOfBoundsException.class, () -> m.rowStreams(0, 3));
-        }
     }
 
     @Nested
     class ColumnStreamsTests {
 
         @Test
-        public void testStreamC() {
-            List<int[]> columnCount = matrix.columnStreams().map(IntStream::toArray).toList();
-            assertEquals(3, columnCount.size());
-            assertArrayEquals(new int[] { 1, 4, 7 }, columnCount.get(0));
-            assertArrayEquals(new int[] { 2, 5, 8 }, columnCount.get(1));
-            assertArrayEquals(new int[] { 3, 6, 9 }, columnCount.get(2));
+        public void testColumnStreams() {
+            List<int[]> columns = matrix.columnStreams().map(IntStream::toArray).toList();
+            assertEquals(3, columns.size());
+            assertArrayEquals(new int[] { 1, 4, 7 }, columns.get(0));
+            assertArrayEquals(new int[] { 2, 5, 8 }, columns.get(1));
+            assertArrayEquals(new int[] { 3, 6, 9 }, columns.get(2));
 
-            // Test empty matrix
-            assertTrue(emptyMatrix.columnStreams().count() == 0);
+            assertEquals(0, emptyMatrix.columnStreams().count());
         }
 
         @Test
         public void testColumnStreamsRange() {
-            List<int[]> columnCount = matrix.columnStreams(1, 3).map(IntStream::toArray).toList();
-            assertEquals(2, columnCount.size());
-            assertArrayEquals(new int[] { 2, 5, 8 }, columnCount.get(0));
-            assertArrayEquals(new int[] { 3, 6, 9 }, columnCount.get(1));
+            List<int[]> columns = matrix.columnStreams(1, 3).map(IntStream::toArray).toList();
+            assertEquals(2, columns.size());
+            assertArrayEquals(new int[] { 2, 5, 8 }, columns.get(0));
+            assertArrayEquals(new int[] { 3, 6, 9 }, columns.get(1));
 
-            // Test bounds
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.columnStreams(-1, 2));
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.columnStreams(0, 4));
         }
@@ -6380,50 +4794,12 @@ class IntMatrixTest extends MatrixTestSupport {
         @Test
         public void testColumnStreams_Shape2By3_ArrayValues() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            List<int[]> columnCount = m.columnStreams().map(IntStream::toArray).toList();
-            assertEquals(3, columnCount.size());
-            assertArrayEquals(new int[] { 1, 4 }, columnCount.get(0));
-            assertArrayEquals(new int[] { 2, 5 }, columnCount.get(1));
-            assertArrayEquals(new int[] { 3, 6 }, columnCount.get(2));
-        }
-
-        @Test
-        public void testColumnStreams_WithRange() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            List<int[]> columnCount = m.columnStreams(1, 3).map(IntStream::toArray).toList();
-            assertEquals(2, columnCount.size());
-            assertArrayEquals(new int[] { 2, 5, 8 }, columnCount.get(0));
-            assertArrayEquals(new int[] { 3, 6, 9 }, columnCount.get(1));
-        }
-
-        @Test
-        public void testColumnStreams_Shape2By2_ArrayValues() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            List<int[]> columnCount = m.columnStreams().map(IntStream::toArray).toList();
-            assertEquals(2, columnCount.size());
-            assertArrayEquals(new int[] { 1, 3 }, columnCount.get(0));
-            assertArrayEquals(new int[] { 2, 4 }, columnCount.get(1));
-        }
-
-        @Test
-        public void testColumnStreams() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            long count = m.columnStreams().count();
-            assertEquals(2, count);
-        }
-
-        @Test
-        public void testColumnStreams_WithRange_Shape1By3() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 } });
-            long count = m.columnStreams(1, 3).count();
-            assertEquals(2, count);
-        }
-
-        @Test
-        public void testColumnStreamsolumnSums() {
-            IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            int[] colSums = matrix.columnStreams().mapToInt(col -> col.sum()).toArray();
-            assertArrayEquals(new int[] { 5, 7, 9 }, colSums);
+            List<int[]> columns = m.columnStreams().map(IntStream::toArray).toList();
+            assertEquals(3, columns.size());
+            assertArrayEquals(new int[] { 1, 4 }, columns.get(0));
+            assertArrayEquals(new int[] { 2, 5 }, columns.get(1));
+            assertArrayEquals(new int[] { 3, 6 }, columns.get(2));
+            assertArrayEquals(new int[] { 5, 7, 9 }, m.columnStreams().mapToInt(IntStream::sum).toArray());
         }
 
         @ParameterizedTest
@@ -6433,7 +4809,7 @@ class IntMatrixTest extends MatrixTestSupport {
             final int[][] expected = { new int[] { 1, 4, 7 }, new int[] { 2, 5, 8 }, new int[] { 3, 6, 9 } };
             final int skipped = (int) Math.max(0, Math.min(amount, expected.length));
             try (var stream = matrix.columnStreams()) {
-                final var iterator = (ObjIteratorEx<IntStream>) stream.iterator();
+                final var iterator = matrixIterator(stream);
                 iterator.advance(amount);
                 if (skipped < expected.length) {
                     assertTrue(iterator.hasNext());
@@ -6480,14 +4856,53 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testColumnStreams_Empty() {
-            IntMatrix empty = IntMatrix.empty();
-            assertEquals(0, empty.columnStreams().count());
+        public void testColumnStreams_IteratorConsumesColumnsAfterSkipAndAfterExhaustion() {
+            final IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
+
+            final List<IntStream> tail = m.columnStreams().skip(1).toList();
+            assertEquals(2, tail.size());
+            assertArrayEquals(new int[] { 2, 5 }, tail.get(0).toArray());
+            assertArrayEquals(new int[] { 3, 6 }, tail.get(1).toArray());
+
+            final IntStream[] array = m.columnStreams().skip(2).toArray(IntStream[]::new);
+            assertEquals(1, array.length);
+            assertArrayEquals(new int[] { 3, 6 }, array[0].toArray());
+
+            assertTrue(m.columnStreams().skip(3).toList().isEmpty());
+            assertEquals(0, m.columnStreams().skip(5).toArray(IntStream[]::new).length);
+            assertEquals(2, m.columnStreams(0, 2).count());
+
+            final ObjIteratorEx<IntStream> it = matrixIterator(m.columnStreams(1, 3));
+            assertArrayEquals(new int[] { 2, 5 }, it.next().toArray());
+            assertArrayEquals(new int[] { 3, 6 }, it.next().toArray());
+            assertFalse(it.hasNext());
+            assertThrows(NoSuchElementException.class, it::next);
+            assertTrue(it.toList().isEmpty());
+            assertEquals(0, it.toArray(new IntStream[0]).length);
+
+            final ObjIteratorEx<IntStream> partial = matrixIterator(m.columnStreams());
+            assertArrayEquals(new int[] { 1, 4 }, partial.next().toArray());
+            final IntStream[] rest = partial.toArray(new IntStream[3]);
+            assertArrayEquals(new int[] { 2, 5 }, rest[0].toArray());
+            assertArrayEquals(new int[] { 3, 6 }, rest[1].toArray());
+            assertNull(rest[2]);
+            assertFalse(partial.hasNext());
+
+            final ObjIteratorEx<IntStream> listed = matrixIterator(m.columnStreams());
+            listed.advance(1);
+            final List<IntStream> listedRest = listed.toList();
+            assertEquals(2, listedRest.size());
+            assertArrayEquals(new int[] { 3, 6 }, listedRest.get(1).toArray());
+            assertThrows(NoSuchElementException.class, listed::next);
+
+            // Rowless and columnless shapes still produce one empty inner stream per column or row.
+            assertEquals(3, IntMatrix.empty().resize(0, 3).columnStreams().toList().size());
+            assertEquals(2, IntMatrix.wrap(new int[2][0]).rowStreams().toList().size());
         }
 
         @Test
         public void testZeroByNShapeFlowsThroughResultsAndColumnStreams() {
-            IntMatrix zeroByThree = IntMatrix.random(0, 3, new java.util.Random(1L));
+            IntMatrix zeroByThree = IntMatrix.random(0, 3, new Random(1L));
             assertEquals(3, zeroByThree.copy().columnCount());
             assertEquals(3, zeroByThree.copyRows(0, 0).columnCount());
             assertEquals(2, zeroByThree.copyRegion(0, 0, 1, 3).columnCount());
@@ -6498,7 +4913,7 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(3, zeroByThree.toLongMatrix().columnCount());
             assertEquals(6, zeroByThree.repeatElements(2, 2).columnCount());
 
-            java.util.List<IntStream> columns = zeroByThree.columnStreams().toList();
+            List<IntStream> columns = zeroByThree.columnStreams().toList();
             assertEquals(3, columns.size());
             columns.forEach(column -> assertEquals(0L, column.count()));
 
@@ -6506,13 +4921,6 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(0, zeroProduct.rowCount());
             assertEquals(3, zeroProduct.columnCount());
             assertEquals(3, IntMatrix.random(0, 2).matrixMultiplyWidened(IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } })).columnCount());
-        }
-
-        @Test
-        public void testColumnStreams_WithRange_OutOfBounds() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.columnStreams(-1, 2));
-            assertThrows(IndexOutOfBoundsException.class, () -> m.columnStreams(0, 3));
         }
     }
 
@@ -6522,7 +4930,7 @@ class IntMatrixTest extends MatrixTestSupport {
         @Test
         public void testForEach() {
             List<Integer> values = new ArrayList<>();
-            matrix.forEach(it -> values.add(it));
+            matrix.forEach(values::add);
             assertEquals(9, values.size());
             for (int i = 0; i < 9; i++) {
                 assertEquals(i + 1, values.get(i).intValue());
@@ -6532,14 +4940,9 @@ class IntMatrixTest extends MatrixTestSupport {
         @Test
         public void testForEachWithBounds() {
             List<Integer> values = new ArrayList<>();
-            matrix.forEach(1, 3, 1, 3, it -> values.add(it));
-            assertEquals(4, values.size());
-            assertEquals(5, values.get(0).intValue());
-            assertEquals(6, values.get(1).intValue());
-            assertEquals(8, values.get(2).intValue());
-            assertEquals(9, values.get(3).intValue());
+            matrix.forEach(1, 3, 1, 3, values::add);
+            assertEquals(List.of(5, 6, 8, 9), values);
 
-            // Test bounds
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.forEach(-1, 2, 0, 2, v -> {
             }));
             assertThrows(IndexOutOfBoundsException.class, () -> matrix.forEach(0, 4, 0, 2, v -> {
@@ -6547,68 +4950,16 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testForEach_Shape3By3() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            List<Integer> values = new ArrayList<>();
-            m.forEach(v -> values.add(v));
-            assertEquals(9, values.size());
-            for (int i = 0; i < 9; i++) {
-                assertEquals(i + 1, values.get(i).intValue());
-            }
-        }
-
-        @Test
-        public void testForEach_WithBounds() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            List<Integer> values = new ArrayList<>();
-            m.forEach(1, 3, 1, 3, v -> values.add(v));
-            assertEquals(4, values.size());
-            assertEquals(5, values.get(0).intValue());
-            assertEquals(6, values.get(1).intValue());
-            assertEquals(8, values.get(2).intValue());
-            assertEquals(9, values.get(3).intValue());
-        }
-
-        @Test
-        public void testForEach_Shape2By2() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            AtomicInteger count = new AtomicInteger(0);
-            m.forEach(x -> count.incrementAndGet());
-            assertEquals(4, count.get());
-        }
-
-        @Test
-        public void testForEach_WithRange() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            AtomicInteger count = new AtomicInteger(0);
-            m.forEach(1, 3, 1, 3, x -> count.incrementAndGet());
-            assertEquals(4, count.get());
-        }
-
-        @Test
-        public void testIntMatrixForEach() {
-            IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            List<Integer> values = new ArrayList<>();
-            matrix.forEach(value -> values.add(value));
-            assertEquals(4, values.size());
-            assertEquals(1, values.get(0));
-            assertEquals(2, values.get(1));
-            assertEquals(3, values.get(2));
-            assertEquals(4, values.get(3));
-        }
-
-        @Test
         public void testForEachRange_SequentialRowMajor_AndParallelCompleteness() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
-            final ParallelMode prev = Matrices.getParallelMode();
-            try {
-                Matrices.setParallelMode(ParallelMode.FORCE_OFF);
+            Matrices.runWithParallelMode(ParallelMode.FORCE_OFF, () -> {
                 final List<Integer> seq = new ArrayList<>();
-                m.forEach(0, 3, 0, 2, v -> seq.add(v));
+                m.forEach(0, 3, 0, 2, seq::add);
                 assertEquals(List.of(1, 2, 3, 4, 5, 6), seq);
+            });
 
-                // Parallel: order is unspecified, but every element is visited exactly once.
-                Matrices.setParallelMode(ParallelMode.FORCE_ON);
+            // Parallel: order is unspecified, but every element is visited exactly once.
+            Matrices.runWithParallelMode(ParallelMode.FORCE_ON, () -> {
                 final AtomicInteger count = new AtomicInteger();
                 final java.util.concurrent.atomic.AtomicLong sum = new java.util.concurrent.atomic.AtomicLong();
                 m.forEach(0, 3, 0, 2, v -> {
@@ -6617,9 +4968,7 @@ class IntMatrixTest extends MatrixTestSupport {
                 });
                 assertEquals(6, count.get());
                 assertEquals(21L, sum.get());
-            } finally {
-                Matrices.setParallelMode(prev);
-            }
+            });
         }
 
         @Test
@@ -6628,7 +4977,7 @@ class IntMatrixTest extends MatrixTestSupport {
             final IllegalStateException failure = new IllegalStateException("stop at the second element");
             Matrices.runWithParallelMode(ParallelMode.FORCE_OFF, () -> {
                 for (final boolean selectedRegion : new boolean[] { false, true }) {
-                    final List<Integer> visited = new java.util.ArrayList<>();
+                    final List<Integer> visited = new ArrayList<>();
                     final Throwables.IntConsumer<RuntimeException> action = value -> {
                         visited.add(value);
                         if (visited.size() == 2) {
@@ -6650,17 +4999,13 @@ class IntMatrixTest extends MatrixTestSupport {
         @ParameterizedTest
         @EnumSource(value = ParallelMode.class, names = { "FORCE_OFF", "FORCE_ON" })
         public void testForEach_ExplicitModesVisitSelectedRegionExactlyOnce(final ParallelMode mode) {
-            final ParallelMode previous = Matrices.getParallelMode();
-            Matrices.setParallelMode(mode);
-            try {
+            Matrices.runWithParallelMode(mode, () -> {
                 final var matrix = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
                 final var values = new ConcurrentLinkedQueue<Integer>();
                 matrix.forEach(0, 2, 1, 3, values::add);
-                assertEquals(List.of(2, 3, 5, 6).stream().sorted().toList(), values.stream().sorted().toList());
+                assertEquals(List.of(2, 3, 5, 6), values.stream().sorted().toList());
                 assertEquals(IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } }), matrix);
-            } finally {
-                Matrices.setParallelMode(previous);
-            }
+            });
         }
 
         @Test
@@ -6672,43 +5017,23 @@ class IntMatrixTest extends MatrixTestSupport {
 
         @Test
         public void testForEachWithEmptyMatrix() {
-            // Test forEach on empty matrix
             IntMatrix empty = IntMatrix.empty();
             List<Integer> values = new ArrayList<>();
-            empty.forEach(v -> values.add(v));
+            empty.forEach(values::add);
             assertTrue(values.isEmpty());
         }
 
         @Test
         public void testForEachWithSingleElement() {
-            // Test forEach with single element matrix
             IntMatrix single = IntMatrix.wrap(new int[][] { { 42 } });
             List<Integer> values = new ArrayList<>();
-            single.forEach(v -> values.add(v));
-            assertEquals(1, values.size());
-            assertEquals(42, values.get(0).intValue());
-        }
-
-        @Test
-        public void testForEach_WithBounds_OutOfBounds() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            assertThrows(IndexOutOfBoundsException.class, () -> m.forEach(-1, 2, 0, 2, v -> {
-            }));
-            assertThrows(IndexOutOfBoundsException.class, () -> m.forEach(0, 3, 0, 2, v -> {
-            }));
+            single.forEach(values::add);
+            assertEquals(List.of(42), values);
         }
     }
 
     @Nested
     class ToMultilineStringTests {
-
-        @Test
-        public void testToMultilineString_Shape2By2() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            String result = m.toMultilineString();
-            assertNotNull(result);
-            assertTrue(result.length() > 0);
-        }
 
         @Test
         public void testToMultilineStringWithExtremeIntValues() {
@@ -6740,7 +5065,6 @@ class IntMatrixTest extends MatrixTestSupport {
     @Nested
     class HashCodeTests {
 
-        // Test diagonal operations
         @Test
         public void testHashCode() {
             IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
@@ -6748,15 +5072,7 @@ class IntMatrixTest extends MatrixTestSupport {
             IntMatrix m3 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 4, 3 } });
 
             assertEquals(m1.hashCode(), m2.hashCode());
-            assertNotEquals(m1.hashCode(), m3.hashCode()); // Usually different
-        }
-
-        @Test
-        public void testHashCode_Equal() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-
-            assertEquals(m1.hashCode(), m2.hashCode());
+            assertNotEquals(m1.hashCode(), m3.hashCode());
         }
     }
 
@@ -6770,47 +5086,13 @@ class IntMatrixTest extends MatrixTestSupport {
             IntMatrix m3 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 4, 3 } });
             IntMatrix m4 = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
 
-            assertTrue(m1.equals(m1)); // Same object
-            assertTrue(m1.equals(m2)); // Same values
-            assertFalse(m1.equals(m3)); // Different values
-            assertFalse(m1.equals(m4)); // Different dimensions
+            assertTrue(m1.equals(m1));
+            assertEquals(m1, m2);
+            assertEquals(m1.hashCode(), m2.hashCode());
+            assertNotEquals(m1, m3);
+            assertNotEquals(m1, m4);
             assertFalse(m1.equals(null));
             assertFalse(m1.equals("not a matrix"));
-        }
-
-        @Test
-        public void testEquals_Same() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            assertEquals(m1, m2);
-        }
-
-        @Test
-        public void testEquals_Different() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 5 } });
-            assertNotEquals(m1, m2);
-        }
-
-        // Mutating the original must NOT change the region.
-        @Test
-        public void testEqualsHashCode_ConsistencyAndShape() {
-            IntMatrix a1 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix a2 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix b = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-
-            assertEquals(a1, a2);
-            assertEquals(a1.hashCode(), a2.hashCode());
-            assertNotEquals(a1, b);
-
-            // Different content yields not-equal.
-            IntMatrix differentValue = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 99 } });
-            assertNotEquals(a1, differentValue);
-
-            // Self-equality, null, other type.
-            assertTrue(a1.equals(a1));
-            assertNotEquals(a1, null);
-            assertNotEquals(a1, "not a matrix");
         }
 
         @Test
@@ -6819,24 +5101,6 @@ class IntMatrixTest extends MatrixTestSupport {
             final var shorter = IntMatrix.wrap(new int[][] { { 1, 2 } });
             assertFalse(longer.equals(shorter));
             assertFalse(shorter.equals(longer));
-        }
-
-        @Test
-        public void testEquals_Shape2By2_NullInput() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix m2 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            IntMatrix m3 = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 5 } });
-
-            assertEquals(m1, m2);
-            assertNotEquals(m1, m3);
-            assertNotEquals(m1, null);
-            assertNotEquals(m1, "not a matrix");
-        }
-
-        @Test
-        public void testEquals_Null() {
-            IntMatrix m1 = IntMatrix.wrap(new int[][] { { 1, 2 } });
-            assertNotEquals(m1, null);
         }
     }
 
@@ -6859,14 +5123,6 @@ class IntMatrixTest extends MatrixTestSupport {
             IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
             assertEquals("[[1, 2, 3], [4, 5, 6]]", matrix.toString());
         }
-
-        @Test
-        public void testToString_Shape2By2_NonemptyRendering() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            String str = m.toString();
-            assertNotNull(str);
-            assertTrue(str.length() > 0);
-        }
     }
 
     @Nested
@@ -6875,12 +5131,6 @@ class IntMatrixTest extends MatrixTestSupport {
         @Test
         public void testElementType() {
             assertEquals(int.class, matrix.elementType());
-        }
-
-        @Test
-        public void testElementType_Shape1By1() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1 } });
-            assertEquals(int.class, m.elementType());
         }
     }
 
@@ -6895,6 +5145,21 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(2, arr[0].length);
             assertArrayEquals(new int[] { 1, 2 }, arr[0]);
             assertArrayEquals(new int[] { 3, 4 }, arr[1]);
+        }
+
+        @Test
+        public void testUnsafeBackingArray_RowsAreLiveOuterArrayIsNew() {
+            final IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
+
+            final int[][] outer = matrix.unsafeBackingArray();
+            assertNotSame(outer, matrix.unsafeBackingArray());
+            assertSame(matrix.rowView(0), outer[0]);
+
+            outer[0][0] = 10;
+            assertEquals(10, matrix.get(0, 0));
+
+            outer[1] = new int[] { 99, 99 };
+            assertEquals(3, matrix.get(1, 0));
         }
     }
 
@@ -6963,48 +5228,15 @@ class IntMatrixTest extends MatrixTestSupport {
                 assertEquals(i + 1, reshaped.get(0, i));
             }
 
-            // Test reshape back
             IntMatrix reshaped2 = reshaped.reshape(3, 3);
             assertEquals(matrix, reshaped2);
 
-            // Test empty matrix
             IntMatrix emptyReshaped = emptyMatrix.reshapeAndPad(2, 3);
             assertEquals(2, emptyReshaped.rowCount());
             assertEquals(3, emptyReshaped.columnCount());
 
-            // Test reshape with too-small dimensions throws exception
             assertThrows(IllegalArgumentException.class, () -> matrix.reshape(1, 4));
             assertThrows(IllegalArgumentException.class, () -> matrix.reshape(2, 2));
-        }
-
-        @Test
-        public void testReshape_Shape3By3() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            IntMatrix reshaped = m.reshape(1, 9);
-            assertEquals(1, reshaped.rowCount());
-            assertEquals(9, reshaped.columnCount());
-            for (int i = 0; i < 9; i++) {
-                assertEquals(i + 1, reshaped.get(0, i));
-            }
-        }
-
-        @Test
-        public void testReshape_Back() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } });
-            IntMatrix reshaped = m.reshape(1, 9);
-            IntMatrix reshapedBack = reshaped.reshape(3, 3);
-            assertEquals(m, reshapedBack);
-        }
-
-        @Test
-        public void testReshape_Shape2By3() {
-            IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-            IntMatrix reshaped = m.reshape(3, 2);
-            assertEquals(3, reshaped.rowCount());
-            assertEquals(2, reshaped.columnCount());
-            assertEquals(1, reshaped.get(0, 0));
-            assertEquals(2, reshaped.get(0, 1));
-            assertEquals(6, reshaped.get(2, 1));
         }
 
         @Test
@@ -7017,6 +5249,7 @@ class IntMatrixTest extends MatrixTestSupport {
             assertEquals(2, reshaped.get(0, 1));
             assertEquals(3, reshaped.get(1, 0));
             assertEquals(4, reshaped.get(1, 1));
+            assertEquals(6, reshaped.get(2, 1));
         }
 
         @Test
@@ -7029,11 +5262,20 @@ class IntMatrixTest extends MatrixTestSupport {
         @Test
         public void testRejectUnrepresentableZeroRowNonZeroColumnShape() {
             IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-
-            // assertThrows(IllegalArgumentException.class, () -> matrix.copyRows(0, 0));
-            // assertThrows(IllegalArgumentException.class, () -> matrix.copyRegion(0, 0, 0, 1));
-            // assertThrows(IllegalArgumentException.class, () -> matrix.pad(0, 1));
             assertThrows(IllegalArgumentException.class, () -> matrix.reshape(0, 1));
+        }
+    }
+
+    @Nested
+    class FlipVerticallyInPlaceTests {
+
+        @Test
+        public void testFlipVerticallyInPlace() {
+            IntMatrix matrix = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
+            matrix.flipVerticallyInPlace();
+            assertArrayEquals(new int[] { 5, 6 }, matrix.rowView(0));
+            assertArrayEquals(new int[] { 3, 4 }, matrix.rowView(1));
+            assertArrayEquals(new int[] { 1, 2 }, matrix.rowView(2));
         }
     }
 
@@ -7055,14 +5297,13 @@ class IntMatrixTest extends MatrixTestSupport {
         @Test
         public void testForEachIndices_SequentialRowMajor_AndParallelCompleteness() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
-            final ParallelMode prev = Matrices.getParallelMode();
-            try {
-                Matrices.setParallelMode(ParallelMode.FORCE_OFF);
+            Matrices.runWithParallelMode(ParallelMode.FORCE_OFF, () -> {
                 final List<String> seq = new ArrayList<>();
                 m.forEachIndices((i, j) -> seq.add(i + "," + j));
                 assertEquals(List.of("0,0", "0,1", "1,0", "1,1", "2,0", "2,1"), seq);
+            });
 
-                Matrices.setParallelMode(ParallelMode.FORCE_ON);
+            Matrices.runWithParallelMode(ParallelMode.FORCE_ON, () -> {
                 final AtomicInteger count = new AtomicInteger();
                 final java.util.Set<String> visited = java.util.Collections.synchronizedSet(new java.util.HashSet<>());
                 m.forEachIndices((i, j) -> {
@@ -7071,9 +5312,7 @@ class IntMatrixTest extends MatrixTestSupport {
                 });
                 assertEquals(6, count.get());
                 assertEquals(6, visited.size());
-            } finally {
-                Matrices.setParallelMode(prev);
-            }
+            });
         }
     }
 
@@ -7129,7 +5368,7 @@ class IntMatrixTest extends MatrixTestSupport {
     class RowMajorPointsTests {
 
         @Test
-        public void testRowMajorPointsorizontal() {
+        public void testRowMajorPoints() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
             List<Sheet.Point> points = m.rowMajorPoints().toList();
             assertEquals(4, points.size());
@@ -7140,7 +5379,7 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRowMajorPointsorizontal_Range() {
+        public void testRowMajorPoints_Range() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
             List<Sheet.Point> points = m.rowMajorPoints(1, 3).toList();
             assertEquals(4, points.size());
@@ -7148,9 +5387,9 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRowMajorPointsorizontal_SingleRow() {
+        public void testRowMajorPoints_SingleRow() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            List<Sheet.Point> points = m.rowMajorPoints(0, 0 + 1).toList();
+            List<Sheet.Point> points = m.rowMajorPoints(0, 1).toList();
             assertEquals(2, points.size());
             assertEquals(0, points.get(0).rowIndex());
             assertEquals(0, points.get(0).columnIndex());
@@ -7161,7 +5400,7 @@ class IntMatrixTest extends MatrixTestSupport {
     class ColumnMajorPointsTests {
 
         @Test
-        public void testColumnMajorPointsertical() {
+        public void testColumnMajorPoints() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
             List<Sheet.Point> points = m.columnMajorPoints().toList();
             assertEquals(4, points.size());
@@ -7170,16 +5409,16 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testColumnMajorPointsertical_Range() {
+        public void testColumnMajorPoints_Range() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
             List<Sheet.Point> points = m.columnMajorPoints(0, 2).toList();
             assertEquals(4, points.size());
         }
 
         @Test
-        public void testColumnMajorPointsertical_SingleColumn() {
+        public void testColumnMajorPoints_SingleColumn() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
-            List<Sheet.Point> points = m.columnMajorPoints(1, 1 + 1).toList();
+            List<Sheet.Point> points = m.columnMajorPoints(1, 2).toList();
             assertEquals(2, points.size());
             assertEquals(1, points.get(0).columnIndex());
         }
@@ -7189,7 +5428,7 @@ class IntMatrixTest extends MatrixTestSupport {
     class RowPointsTests {
 
         @Test
-        public void testRowPointsows() {
+        public void testRowPoints() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
             List<List<Sheet.Point>> rows = m.rowPoints().map(s -> s.toList()).toList();
             assertEquals(3, rows.size());
@@ -7199,7 +5438,7 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testRowPointsows_Range() {
+        public void testRowPoints_Range() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
             List<List<Sheet.Point>> rows = m.rowPoints(1, 3).map(s -> s.toList()).toList();
             assertEquals(2, rows.size());
@@ -7211,7 +5450,7 @@ class IntMatrixTest extends MatrixTestSupport {
     class ColumnPointsTests {
 
         @Test
-        public void testColumnPointsolumns() {
+        public void testColumnPoints() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
             List<List<Sheet.Point>> cols = m.columnPoints().map(s -> s.toList()).toList();
             assertEquals(3, cols.size());
@@ -7220,7 +5459,7 @@ class IntMatrixTest extends MatrixTestSupport {
         }
 
         @Test
-        public void testColumnPointsolumns_Range() {
+        public void testColumnPoints_Range() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2, 3 }, { 4, 5, 6 } });
             List<List<Sheet.Point>> cols = m.columnPoints(1, 3).map(s -> s.toList()).toList();
             assertEquals(2, cols.size());
@@ -7275,11 +5514,11 @@ class IntMatrixTest extends MatrixTestSupport {
         public void testPrintln() {
             IntMatrix m = IntMatrix.wrap(new int[][] { { 1, 2 }, { 3, 4 } });
             assertFalse(m.isEmpty());
-            org.junit.jupiter.api.Assertions.assertDoesNotThrow(() -> m.println());
+            assertDoesNotThrow(() -> m.println());
 
             IntMatrix empty = IntMatrix.empty();
             assertTrue(empty.isEmpty());
-            org.junit.jupiter.api.Assertions.assertDoesNotThrow(() -> empty.println());
+            assertDoesNotThrow(() -> empty.println());
         }
     }
 }

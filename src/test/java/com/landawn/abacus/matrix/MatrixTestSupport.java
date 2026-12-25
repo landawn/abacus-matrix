@@ -1,5 +1,23 @@
 package com.landawn.abacus.matrix;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.fail;
+
+import java.io.File;
+import java.io.IOException;
+import java.net.URISyntaxException;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 
@@ -144,5 +162,65 @@ abstract class MatrixTestSupport extends TestBase {
         }
 
         return allocated;
+    }
+
+    /**
+     * Returns the class path {@code mainClass} was loaded from: {@code java.class.path}, plus the URLs of any class
+     * loader that loaded it instead (a test launcher may load test classes through its own, leaving
+     * {@code java.class.path} with the launcher alone).
+     */
+    private static String classPathOf(final Class<?> mainClass) {
+        final Set<String> entries = new LinkedHashSet<>(Arrays.asList(System.getProperty("java.class.path").split(File.pathSeparator)));
+
+        for (ClassLoader loader = mainClass.getClassLoader(); loader != null; loader = loader.getParent()) {
+            if (loader instanceof URLClassLoader urlLoader) {
+                for (final URL url : urlLoader.getURLs()) {
+                    try {
+                        entries.add(Path.of(url.toURI()).toString());
+                    } catch (final URISyntaxException | IllegalArgumentException e) {
+                        // Not a file: the child JVM could not use it either.
+                    }
+                }
+            }
+        }
+
+        return String.join(File.pathSeparator, entries);
+    }
+
+    /**
+     * Runs {@code mainClass} in a child JVM on the class path it was loaded from, and returns its standard output lines
+     * once it has exited normally. Its standard error (logging, for one) goes to a file, quoted only on failure.
+     */
+    static List<String> runInChildJvm(final Class<?> mainClass, final List<String> jvmOptions, final String... arguments)
+            throws IOException, InterruptedException {
+        // The class path goes in an argument file, which a long one does not overflow as a Windows command line can.
+        // Inside its quotes a backslash escapes the next character, so a Windows path's backslashes are doubled.
+        final Path argumentFile = Files.createTempFile("abacus-matrix-child-jvm", ".args");
+        final Path errorFile = Files.createTempFile("abacus-matrix-child-jvm", ".err");
+
+        try {
+            Files.writeString(argumentFile, "-cp \"" + classPathOf(mainClass).replace("\\", "\\\\") + "\"", StandardCharsets.UTF_8);
+            final List<String> command = new ArrayList<>();
+            command.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
+            command.addAll(jvmOptions);
+            command.add("@" + argumentFile);
+            command.add(mainClass.getName());
+            command.addAll(Arrays.asList(arguments));
+            final Process process = new ProcessBuilder(command).redirectError(errorFile.toFile()).start();
+
+            // The output is a few short lines, far below what fills the pipe, so the child cannot block on it meanwhile.
+            if (!process.waitFor(3, TimeUnit.MINUTES)) {
+                process.destroyForcibly();
+                fail(mainClass.getSimpleName() + " did not finish within 3 minutes");
+            }
+
+            final String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            final String errors = Files.readString(errorFile, StandardCharsets.UTF_8);
+            assertEquals(0, process.exitValue(), output + errors);
+            return output.lines().toList();
+        } finally {
+            Files.deleteIfExists(argumentFile);
+            Files.deleteIfExists(errorFile);
+        }
     }
 }

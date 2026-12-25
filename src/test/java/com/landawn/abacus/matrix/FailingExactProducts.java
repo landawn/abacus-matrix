@@ -8,7 +8,7 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * Makes one worker of a parallel exact product fail, first while making its scratch (which can run out of memory) and
  * then in the kernel, and prints whether the failure reached the caller and how many workers were left running.
- * {@code ExactProductAndRenderingFixesTest} runs it in a child JVM: the workers are counted by the threads running
+ * {@code MatrixExactArithmeticContractTest} runs it in a child JVM: the workers are counted by the threads running
  * {@code Matrices.ExactBandScheduler} code, which is exact only when no other product runs in the same JVM.
  *
  * <p>A block that never finishes keeps the window of rows from moving, so the other workers must stop too. The result
