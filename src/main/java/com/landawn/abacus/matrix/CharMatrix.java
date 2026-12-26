@@ -3711,7 +3711,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
 
     /**
      * Returns the dot product of a left-hand row and a packed right-hand column of the same length.
-     * Call it only for at least {@link #LONG_DOT_PRODUCT_LENGTH} cells: C2 compiles the loop for the lengths it has seen,
+     * Keep rows shorter than {@link #LONG_DOT_PRODUCT_LENGTH} on the separate small-vector path.
+     * C2 compiles this loop for the lengths it has seen,
      * and after many short rows it can run slower on long ones. The {@code char} loop does not vectorize, so unlike the
      * signed types it skips runs of zeros. Checking only between short chunks costs a row without zeros next to nothing.
      */
@@ -3731,12 +3732,8 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         return sum;
     }
 
-    /** Returns a shared copy of the column, or {@code null} for direct reads when the copy would exceed the scratch budget. */
+    /** Packs a single column after the caller has checked its size against the scratch budget. */
     private static char[] packColumn(final char[][] rows) {
-        if (rows.length > Matrices.MAX_EXACT_VECTOR_PACK_BYTES / Character.BYTES) {
-            return null;
-        }
-
         final char[] column = new char[rows.length];
         for (int k = 0; k < column.length; k++) {
             column[k] = rows[k][0];
@@ -4243,10 +4240,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         result[0] = new char[] { first };
 
         if (rowCount > 3 && innerCount <= MATRIX_VECTOR_PACK_CHUNK) {
-            final char[] rhs = new char[innerCount];
-            for (int k = 0; k < innerCount; k++) {
-                rhs[k] = right[k][0];
-            }
+            final char[] rhs = packColumn(right);
 
             for (int i = 1; i < rowCount; i++) {
                 final char[] leftRow = left[i];
@@ -4272,7 +4266,7 @@ public final class CharMatrix extends AbstractMatrix<char[], CharList, CharStrea
         final char first = toCharExact(dotProduct(left[0], right));
         final char[][] result = new char[rowCount][];
         result[0] = new char[] { first };
-        final char[] column = packColumn(right);
+        final char[] column = right.length <= Matrices.MAX_EXACT_VECTOR_PACK_BYTES / Character.BYTES ? packColumn(right) : null;
 
         if (!inParallel) {
             for (int i = 1; i < rowCount; i++) {

@@ -1,3 +1,8 @@
+## 3.9.3
+* Improvements and bug fixes
+* Behavior change: `println()` and `appendTo(Appendable)` now expand a collection nested inside an array cell of a `Matrix<T>` element by element, so an array inside that collection prints its values instead of a reference such as `[I@1b28cdfa`. A collection that contains itself there now prints `[...]` instead of failing with `StackOverflowError`. `toString()` is unchanged.
+* Behavior change: `Matrices.stackVertically(Collection, Class)` and `Matrices.stackHorizontally(Collection, Class)` now throw `IllegalArgumentException` instead of `ClassCastException` when a raw collection contains a primitive matrix such as `IntMatrix`.
+
 ## 3.9.2
 * Improvements and bug fixes
 * Behavior change: `ByteMatrix.random(int, int, RandomGenerator)` and `ByteMatrix.randomRow(int, RandomGenerator)` now fill each row with `RandomGenerator.nextBytes`, so a given seed produces a different matrix than in 3.9.1. Values remain uniformly distributed over the full `byte` range; code that depends on reproducing seeded output across versions must regenerate its expected matrices.

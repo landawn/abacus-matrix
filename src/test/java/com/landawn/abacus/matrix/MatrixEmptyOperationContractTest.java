@@ -17,6 +17,43 @@ import org.junit.jupiter.params.provider.EnumSource;
 
 class MatrixEmptyOperationContractTest extends MatrixTestSupport {
 
+    @Test
+    void primitiveRowCopiesKeepEmptyDimensionsAndIndependentStorage() {
+        checkEmptyRowCopies(BooleanMatrix.empty());
+        checkEmptyRowCopies(ByteMatrix.empty());
+        checkEmptyRowCopies(CharMatrix.empty());
+        checkEmptyRowCopies(ShortMatrix.empty());
+        checkEmptyRowCopies(IntMatrix.empty());
+        checkEmptyRowCopies(LongMatrix.empty());
+        checkEmptyRowCopies(FloatMatrix.empty());
+        checkEmptyRowCopies(DoubleMatrix.empty());
+    }
+
+    private static <M extends AbstractMatrix<?, ?, ?, ?, M>> void checkEmptyRowCopies(final M empty) {
+        final M tall = empty.resize(2, 0);
+        assertSame(empty, tall.copyRows(1, 1));
+        assertSame(empty, empty.flipVertically());
+        assertSame(empty, empty.stackVertically(empty));
+        for (final M output : java.util.List.of(tall.copyRows(1, 2), tall.flipVertically(), tall.stackVertically(tall))) {
+            assertEquals(0, output.columnCount());
+            for (int i = 0; i < output.rowCount(); i++) {
+                assertNotSame(tall.rowView(0), output.rowView(i));
+                assertNotSame(tall.rowView(1), output.rowView(i));
+                for (int j = 0; j < i; j++) {
+                    assertNotSame(output.rowView(j), output.rowView(i));
+                }
+            }
+        }
+        assertEquals(1, tall.copyRows(1, 2).rowCount());
+        assertEquals(2, tall.flipVertically().rowCount());
+        assertEquals(4, tall.stackVertically(tall).rowCount());
+
+        final M wide = empty.resize(0, Integer.MAX_VALUE);
+        assertEquals(wide, wide.copyRows(0, 0));
+        assertEquals(wide, wide.flipVertically());
+        assertEquals(wide, wide.stackVertically(wide));
+    }
+
     @Nested
     class InPlaceAndVisitorOperationsOnEmptyShapes {
 

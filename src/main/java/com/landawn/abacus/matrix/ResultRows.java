@@ -41,6 +41,17 @@ final class ResultRows {
         return type == Object.class ? (T[][]) new Object[rowCount][] : (T[][]) java.lang.reflect.Array.newInstance(type.arrayType(), rowCount);
     }
 
+    /** Allocates a rectangular table for a validated shape and normalized reference type. Even empty rows have distinct identities. */
+    static <T> T[][] newRectangular(final Class<T> type, final int rowCount, final int columnCount) {
+        // Allocate each dimension separately to avoid a temporary int[] of dimensions and keep the Object fast path.
+        final T[][] rows = newTable(type, rowCount);
+        for (int i = 0; i < rowCount; i++) {
+            rows[i] = Matrix.newIndependentRow(type, columnCount);
+        }
+
+        return rows;
+    }
+
     /** Rejects an incompatible value before allocating a potentially large result array. */
     static void checkElementType(final Class<?> type, final Object value) {
         if (value != null && !type.isInstance(value)) {

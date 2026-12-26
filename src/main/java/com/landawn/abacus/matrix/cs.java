@@ -56,6 +56,12 @@ final class cs { // NOSONAR
     /** Parameter name for the input element type of a zip operation. */
     static final String inputElementType = "inputElementType";
 
+    /** Parameter name for the nonzero-row predicate of an integral outer product. */
+    static final String isNonZeroLeft = "isNonZeroLeft";
+
+    /** Parameter name for the operation that computes a product block. */
+    static final String kernel = "kernel";
+
     /** Parameter name for a matrix whose parallelization policy is evaluated. */
     static final String m = "m";
 
@@ -73,6 +79,9 @@ final class cs { // NOSONAR
 
     /** Parameter name for the requested number of rows. */
     static final String newRowCount = "newRowCount";
+
+    /** Parameter name for the per-worker scratch buffer factory. */
+    static final String newScratch = "newScratch";
 
     /** Parameter name for an operator callback. */
     static final String operator = "operator";

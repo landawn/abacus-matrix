@@ -94,8 +94,9 @@ public enum ParallelMode {
      * it and the operation-specific work count meets the threshold checked by
      * {@link Matrices#shouldRunInParallel(AbstractMatrix, long)}.
      *
-     * <p>The threshold is 8192 work units. The work count
-     * can differ from the number of output cells. A collection fold may count
+     * <p>The threshold is 8192 work units. The work count can differ from the number of
+     * output cells. For example, an element-wise callback can count each cell as one
+     * work unit, while a primitive addition counts groups of 16 cells. A collection fold may count
      * every input cell. An integral outer product can skip entire rows for zero left factors,
      * so it may estimate work from a sample of the left column. These estimates affect scheduling
      * only. Every thread starts at {@link #FORCE_OFF}.</p>

@@ -48,7 +48,7 @@ abstract class IndexedStreamIterator<R, S> extends ObjIteratorEx<S> {
     private int cursor;
     private final int end;
 
-    private IndexedStreamIterator(final R source, final int from, final int to) {
+    IndexedStreamIterator(final R source, final int from, final int to) {
         this.source = source;
         cursor = from;
         end = to;

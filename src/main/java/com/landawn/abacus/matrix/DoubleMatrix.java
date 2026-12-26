@@ -312,8 +312,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * Every {@code int} value is exactly representable with the 53 bits of significand precision
      * of a {@code double}.
      *
-     * <p>Each input row is copied into an independent result row, and the conversion may run in
-     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
+     * <p>Repeated input rows are allowed. Each occurrence becomes an independent result row.
+     * Later changes to the source array leave the matrix unchanged.
+     * The conversion may run in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -349,12 +350,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
         }
 
         if (a.length == 1) {
-            final int[] firstRow = a[0];
-
-            if (firstRow == null) {
-                throw new IllegalArgumentException("Row 0 cannot be null");
-            }
-
+            final int[] firstRow = requireRow(a[0], 0);
             return fromRows(new int[][] { firstRow }, firstRow.length);
         }
 
@@ -414,8 +410,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * {@code Long.MAX_VALUE} rounds to 2<sup>63</sup>. All {@code long} values are within the finite
      * range of {@code double}.
      *
-     * <p>Each input row is copied into an independent result row, and the conversion may run in
-     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
+     * <p>Repeated input rows are allowed. Each occurrence becomes an independent result row.
+     * Later changes to the source array leave the matrix unchanged.
+     * The conversion may run in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -450,12 +447,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
         }
 
         if (a.length == 1) {
-            final long[] firstRow = a[0];
-
-            if (firstRow == null) {
-                throw new IllegalArgumentException("Row 0 cannot be null");
-            }
-
+            final long[] firstRow = requireRow(a[0], 0);
             return fromRows(new long[][] { firstRow }, firstRow.length);
         }
 
@@ -513,8 +505,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * Finite values convert exactly, including the sign of zero. Infinities retain their signs.
      * A NaN remains a NaN, although its raw bits can change.
      *
-     * <p>Each input row is copied into an independent result row, and the conversion may run in
-     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
+     * <p>Repeated input rows are allowed. Each occurrence becomes an independent result row.
+     * Later changes to the source array leave the matrix unchanged.
+     * The conversion may run in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -550,12 +543,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
         }
 
         if (a.length == 1) {
-            final float[] firstRow = a[0];
-
-            if (firstRow == null) {
-                throw new IllegalArgumentException("Row 0 cannot be null");
-            }
-
+            final float[] firstRow = requireRow(a[0], 0);
             return fromRows(new float[][] { firstRow }, firstRow.length);
         }
 
@@ -613,8 +601,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * Every {@code byte} value is exactly representable with the 53 bits of significand precision
      * of a {@code double}.
      *
-     * <p>Each input row is copied into an independent result row, and the conversion may run in
-     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
+     * <p>Repeated input rows are allowed. Each occurrence becomes an independent result row.
+     * Later changes to the source array leave the matrix unchanged.
+     * The conversion may run in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -645,12 +634,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
         }
 
         if (a.length == 1) {
-            final byte[] firstRow = a[0];
-
-            if (firstRow == null) {
-                throw new IllegalArgumentException("Row 0 cannot be null");
-            }
-
+            final byte[] firstRow = requireRow(a[0], 0);
             return fromRows(new byte[][] { firstRow }, firstRow.length);
         }
 
@@ -708,8 +692,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * Every {@code short} value is exactly representable with the 53 bits of significand precision
      * of a {@code double}.
      *
-     * <p>Each input row is copied into an independent result row, and the conversion may run in
-     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
+     * <p>Repeated input rows are allowed. Each occurrence becomes an independent result row.
+     * Later changes to the source array leave the matrix unchanged.
+     * The conversion may run in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -740,12 +725,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
         }
 
         if (a.length == 1) {
-            final short[] firstRow = a[0];
-
-            if (firstRow == null) {
-                throw new IllegalArgumentException("Row 0 cannot be null");
-            }
-
+            final short[] firstRow = requireRow(a[0], 0);
             return fromRows(new short[][] { firstRow }, firstRow.length);
         }
 
@@ -803,8 +783,9 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
      * Each UTF-16 code unit becomes its unsigned numeric value in {@code [0, 65535]}.
      * For example, {@code 'A'} has the value {@code 65}. The conversion is exact.
      *
-     * <p>Each input row is copied into an independent result row, and the conversion may run in
-     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
+     * <p>Repeated input rows are allowed. Each occurrence becomes an independent result row.
+     * Later changes to the source array leave the matrix unchanged.
+     * The conversion may run in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -835,12 +816,7 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
         }
 
         if (a.length == 1) {
-            final char[] firstRow = a[0];
-
-            if (firstRow == null) {
-                throw new IllegalArgumentException("Row 0 cannot be null");
-            }
-
+            final char[] firstRow = requireRow(a[0], 0);
             return fromRows(new char[][] { firstRow }, firstRow.length);
         }
 
@@ -3498,40 +3474,40 @@ public final class DoubleMatrix extends AbstractMatrix<double[], DoubleList, Dou
         final double[][] c = new double[newRowCount][];
 
         for (int i = 0; i < rowCount; i++) {
-            final double[] aa = a[i];
-            final int destRowBase = i * rowRepeats;
-            final double[] fr;
+            final double[] sourceRow = a[i];
+            final int baseRow = i * rowRepeats;
+            final double[] firstRepeatedRow;
 
             if (columnRepeats == 1) {
-                fr = aa.clone();
+                firstRepeatedRow = sourceRow.clone();
             } else {
-                fr = new double[newColumnCount];
+                firstRepeatedRow = new double[newColumnCount];
 
                 if (columnRepeats <= 8) {
                     // Inline short fills to avoid per-element Arrays.fill call overhead.
                     for (int j = 0, offset = 0; j < columnCount; j++) {
-                        final double v = aa[j];
+                        final double value = sourceRow[j];
 
                         for (int r = 0; r < columnRepeats; r++) {
-                            fr[offset++] = v;
+                            firstRepeatedRow[offset++] = value;
                         }
                     }
                 } else {
                     for (int j = 0, offset = 0; j < columnCount; j++, offset += columnRepeats) {
-                        final double value = aa[j];
+                        final double value = sourceRow[j];
 
                         // Skip +0.0d on freshly zero-filled rows, but keep -0.0d whose raw sign bit is non-zero.
                         if (Double.doubleToRawLongBits(value) != 0L) {
-                            java.util.Arrays.fill(fr, offset, offset + columnRepeats, value);
+                            java.util.Arrays.fill(firstRepeatedRow, offset, offset + columnRepeats, value);
                         }
                     }
                 }
             }
 
-            c[destRowBase] = fr;
+            c[baseRow] = firstRepeatedRow;
 
             for (int k = 1; k < rowRepeats; k++) {
-                c[destRowBase + k] = fr.clone();
+                c[baseRow + k] = firstRepeatedRow.clone();
             }
         }
 

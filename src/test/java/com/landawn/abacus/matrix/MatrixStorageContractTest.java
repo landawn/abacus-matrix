@@ -1150,6 +1150,90 @@ class MatrixStorageContractTest extends MatrixTestSupport {
     }
 
     @Nested
+    class RepeatedSourceRows {
+
+        @ParameterizedTest
+        @ValueSource(ints = { 1, 2, 3, 4 })
+        void shiftedRowRemainsReadableAtEveryPosition(final int position) {
+            final int[][] rows = new int[5][7];
+            final int[] repeated = rows[position];
+            Arrays.setAll(repeated, i -> i + 1);
+            final IntMatrix matrix = IntMatrix.wrap(rows);
+            matrix.copyFrom(1, 2, new int[][] { repeated, repeated, repeated, repeated, null });
+
+            assertArrayEquals(new int[7], rows[0]);
+            for (int i = 1; i < rows.length; i++) {
+                assertArrayEquals(i == position ? new int[] { 1, 2, 1, 2, 3, 4, 5 } : new int[] { 0, 0, 1, 2, 3, 4, 5 }, rows[i]);
+            }
+        }
+
+        @Test
+        @SuppressWarnings("deprecation") // The inferred-type constructor permits the narrower Integer[].
+        void shiftedSourceStillRejectsInvalidStoresInRowOrder() {
+            final Number[] repeated = { 1, 2.5, 3, 4 };
+            final Number[][] rows = { new Number[4], repeated, new Integer[4], new Number[4] };
+            final Matrix<Number> matrix = new Matrix<>(rows);
+            final Number[][] source = { repeated, repeated, repeated, repeated };
+
+            assertThrows(ArrayStoreException.class, () -> matrix.copyFrom(0, 1, source));
+            assertArrayEquals(new Number[] { null, 1, 2.5, 3 }, rows[0]);
+            assertArrayEquals(new Number[] { 1, 1, 2.5, 3 }, repeated);
+            assertArrayEquals(new Integer[] { null, 1, null, null }, rows[2]);
+            assertArrayEquals(new Number[4], rows[3]);
+        }
+
+        @ParameterizedTest
+        @ValueSource(ints = { 0, 1, 3, 4, 5, 6, 8 })
+        void repeatedForeignRowCopiesOnlyTheColumnsItHasThatFit(final int length) {
+            // Four columns fit at column 2. Only a row as wide as the matrix may use the repeated-row
+            // copy, which always reads all four. A shorter row must copy just the cells it has.
+            final int[] repeated = new int[length];
+            Arrays.setAll(repeated, i -> i + 1);
+            final int[][] rows = new int[4][6];
+            for (final int[] row : rows) {
+                Arrays.fill(row, -1);
+            }
+            IntMatrix.wrap(rows).copyFrom(1, 2, new int[][] { repeated, repeated, repeated });
+
+            final Integer[] repeatedObjects = Arrays.stream(repeated).boxed().toArray(Integer[]::new);
+            final Integer[][] objectRows = new Integer[4][6];
+            Matrix.wrap(Integer.class, objectRows).copyFrom(1, 2, new Integer[][] { repeatedObjects, repeatedObjects, repeatedObjects });
+
+            for (int i = 0; i < rows.length; i++) {
+                for (int j = 0; j < 6; j++) {
+                    final boolean copied = i > 0 && j >= 2 && j - 2 < length;
+                    assertEquals(copied ? j - 1 : -1, rows[i][j], "row=" + i + ", column=" + j);
+                    assertEquals(copied ? Integer.valueOf(j - 1) : null, objectRows[i][j], "row=" + i + ", column=" + j);
+                }
+            }
+        }
+
+        @Test
+        void repeatedNullRowLeavesTheDestinationUnchanged() {
+            final int[][] rows = { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } };
+            IntMatrix.wrap(rows).copyFrom(0, 1, new int[3][]);
+            assertArrayEquals(new int[][] { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } }, rows);
+        }
+
+        @Test
+        void repeatingOneLiveRowDoesNotRequireAnIndexOrRowTable() {
+            final byte[][] rows = new byte[65_536][4];
+            final ByteMatrix matrix = ByteMatrix.wrap(rows);
+            final byte[][] source = new byte[rows.length][];
+            Arrays.fill(source, rows[0]);
+            rows[0][0] = 1;
+            rows[0][1] = 2;
+            rows[0][2] = 3;
+
+            final long[] allocated = allocatedBy(() -> matrix.copyFrom(0, 1, source));
+            assertArrayEquals(new byte[] { 0, 1, 2, 3 }, rows[rows.length - 1]);
+            if (allocated != null) {
+                assertTrue(allocated[0] - allocated[1] < 131_072, "Unexpected per-row allocation");
+            }
+        }
+    }
+
+    @Nested
     class RowSnapshotsAndOverlap {
 
         @Test

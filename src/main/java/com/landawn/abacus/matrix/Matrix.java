@@ -17,7 +17,7 @@ package com.landawn.abacus.matrix;
 import static com.landawn.abacus.matrix.Matrices.normalizeElementType;
 
 import java.io.IOException;
-import java.util.ArrayDeque;
+import java.io.StringWriter;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.IdentityHashMap;
@@ -57,9 +57,11 @@ import com.landawn.abacus.util.stream.Stream;
  * <p>{@link #resize(int, int)} and {@link #reshapeAndPad(int, int)} fill new cells with
  * {@code null}. {@link #reshape(int, int)} preserves the cell count.</p>
  *
- * <p>Maps and conversions allocate independent rows and preserve both dimensions, including
+ * <p>Mapping to an object or primitive matrix preserves both dimensions, including
  * {@code 0 x N} and {@code N x 0}. Use {@link #empty(Class, int)} to specify the width
- * of a matrix with no rows.</p>
+ * of a matrix with no rows. A dataset cannot represent a positive number of records
+ * with zero columns. See {@link #toDataset(Collection)} and {@link #toTransposedDataset(Collection)}
+ * for the corresponding shape restrictions.</p>
  *
  * <h2>Element types and nulls</h2>
  *
@@ -343,10 +345,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             int expectedColumns = 0;
 
             for (int i = 0; i < len; i++) {
-                final T[] row = rehome ? rows[i] : result[i];
-                if (row == null) {
-                    throw new IllegalArgumentException("Row " + i + " cannot be null");
-                }
+                final T[] row = requireRow(rehome ? rows[i] : result[i], i);
 
                 if (row.getClass() != expectedRowType) {
                     throw new IllegalArgumentException(
@@ -360,17 +359,12 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
 
                 if (i == 0) {
                     expectedColumns = row.length;
-
-                    if (len > SMALL_ROW_IDENTITY_SCAN_LIMIT) {
-                        seenRows = new RowIdentityIndex(result, len);
-                        seenRows.add(0);
-                    }
                 } else {
                     if (row.length != expectedColumns) {
                         throw new IllegalArgumentException(formatMsg(MSG_NOT_RECTANGULAR, expectedColumns, i, row.length));
                     }
 
-                    checkRowIdentity(result, i, seenRows);
+                    seenRows = checkRowIdentity(result, i, seenRows);
                 }
             }
         }
@@ -424,24 +418,13 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     private Matrix<T> newBlankResult(final int rows, final int columns) {
-        return wrapResult(newRows(rows, columns), columns);
+        return newBlankResult(storageType(), rows, columns);
     }
 
     /** Allocates an outer row table using the cached {@link #arrayType}, fast-pathing {@code Object.class}. */
     @SuppressWarnings("unchecked")
     private T[][] newTable(final int rowCount) {
         return elementType == Object.class ? (T[][]) new Object[rowCount][] : (T[][]) java.lang.reflect.Array.newInstance(arrayType, rowCount);
-    }
-
-    /** Allocate rows separately to avoid the cost of a reflective multi-dimensional allocation on tall matrices. */
-    private T[][] newRows(final int rowCount, final int columnCount) {
-        final T[][] rows = newTable(rowCount);
-
-        for (int i = 0; i < rowCount; i++) {
-            rows[i] = newRow(columnCount);
-        }
-
-        return rows;
     }
 
     /**
@@ -3062,7 +3045,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     /**
      * Returns a matrix of the requested shape, keeping overlapping cells at their original coordinates.
      * Rows and columns can grow or shrink independently. Excess rows are removed from the bottom
-     * and excess columns from the right. New cells are filled with {@code defaultValue}.
+     * and excess columns from the right. All new cells share the same {@code defaultValue} reference.
      *
      * <p>Use {@link #pad(int, int, int, int, Object)} to add a border without discarding any cells.</p>
      *
@@ -3152,7 +3135,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     /**
      * Returns a copy of this matrix with padding on the four edges.
      * The original cell at {@code (i, j)} appears at {@code (padTop + i, padLeft + j)}.
-     * All original cells are preserved. New cells are filled with {@code defaultValue}.
+     * All original cells are preserved. All new cells share the same {@code defaultValue} reference.
      *
      * <p>Use {@link #resize(int, int, Object)} to specify the dimensions of the result directly.</p>
      *
@@ -3513,7 +3496,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             return wrapResult(result, 1);
         }
 
-        final T[][] result = newRows(columnCount, rowCount);
+        final T[][] result = ResultRows.newRectangular(storageType(), columnCount, rowCount);
         final boolean tiled = shouldTileTranspose(rowCount, columnCount);
         if (!tiled && rowCount <= columnCount) {
             // Keep the long axis in the inner loop for wide vectors and small rectangles.
@@ -3625,7 +3608,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             return resize(newRowCount, newColumnCount);
         }
 
-        final T[][] c = newRows(newRowCount, newColumnCount);
+        final T[][] c = ResultRows.newRectangular(storageType(), newRowCount, newColumnCount);
         final int rowLen = (int) Math.ceilDiv(elementCount, newColumnCount);
 
         // A column vector on either side leaves only one reference per copy.
@@ -3686,6 +3669,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
 
     /**
      * Returns a matrix in which each element expands into a {@code rowRepeats x columnRepeats} block.
+     * The cells of a block share the original element reference.
      * Each dimension scales independently, even when the other dimension is zero.
      *
      * <p><b>Usage Examples:</b></p>
@@ -3774,6 +3758,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     /**
      * Returns a matrix formed by tiling this entire matrix {@code rowRepeats} times vertically
      * and {@code columnRepeats} times horizontally.
+     * Each tile shares the original element references.
      * Each dimension scales independently, even when the other dimension is zero.
      *
      * <p><b>Usage Examples:</b></p>
@@ -3840,7 +3825,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     }
 
     /**
-     * Returns a list of all elements in row-major order.
+     * Returns a modifiable list of all elements in row-major order.
      * The list has independent storage. Replacing an entry in the list leaves the matrix unchanged.
      * The list and the matrix share the referenced objects.
      *
@@ -4079,13 +4064,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
 
     /** Allocates independent rows for an already validated shape and normalized element type. */
     static <R> Matrix<R> newBlankResult(final Class<R> resultElementType, final int rows, final int cols) {
-        final R[][] table = ResultRows.newTable(resultElementType, rows);
-
-        for (int i = 0; i < rows; i++) {
-            table[i] = newIndependentRow(resultElementType, cols);
-        }
-
-        return newResult(table, null, cols);
+        return newResult(ResultRows.newRectangular(resultElementType, rows, cols), null, cols);
     }
 
     /**
@@ -5874,15 +5853,15 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                 }
 
                 final T value = row[j];
-                if (mayContainArrays && value instanceof Object[] array) {
+                if ((mayContainArrays && value instanceof Object[]) || (multiline && isCollectionContainer(value))) {
                     // In single-line output the matrix and its current row are also ancestors.
-                    if (!multiline && (array == row || array == a)) {
+                    if (!multiline && (value == row || value == a)) {
                         sb.append("[...]");
                     } else {
                         if (renderer == null) {
                             renderer = new CellRenderer(stageCells ? null : sb);
                         }
-                        final StringBuilder cell = renderer.renderArray(array, multiline ? null : a, multiline ? null : row);
+                        final StringBuilder cell = renderer.render(value, multiline ? null : a, multiline ? null : row);
                         if (stageCells) {
                             sb.append(cell);
                         }
@@ -5890,16 +5869,8 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                 } else if (mayContainArrays && value != null && value.getClass().isArray()) {
                     // A primitive array has no user callbacks, so it can be written directly.
                     appendPrimitiveArray(sb, value);
-                } else if (multiline && value instanceof Collection<?> collection && !(value instanceof CharSequence)) {
-                    if (renderer == null) {
-                        renderer = new CellRenderer(stageCells ? null : sb);
-                    }
-                    final StringBuilder cell = renderer.renderCollection(collection);
-                    if (stageCells) {
-                        sb.append(cell);
-                    }
                 } else {
-                    appendScalar(sb, value, multiline);
+                    appendScalar(sb, value);
                 }
 
                 if (j == 0 && i == 0) {
@@ -5927,8 +5898,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
         }
 
         final boolean mayContainArrays = canHoldArrayElement(elementType);
+        // Only an exact StringWriter has no custom append behavior. Its StringBuffer copies a
+        // staged cell immediately, so it does not need an intermediate immutable String.
+        final Appendable sink = output.getClass() == StringWriter.class ? ((StringWriter) output).getBuffer() : output;
         CellRenderer renderer = null;
-        StringBuilder primitiveBuffer = null;
 
         for (int i = 0; i < rowCount; i++) {
             if (i > 0) {
@@ -5944,28 +5917,11 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
                 }
 
                 final T value = row[j];
-                if (mayContainArrays && value instanceof Object[] array) {
+                if ((mayContainArrays && value != null && value.getClass().isArray()) || isCollectionContainer(value)) {
                     if (renderer == null) {
                         renderer = new CellRenderer(null);
                     }
-                    // An Appendable can retain the sequence, so expose only an immutable copy.
-                    output.append(renderer.renderArray(array, null, null).toString());
-                } else if (mayContainArrays && value != null && value.getClass().isArray()) {
-                    if (primitiveBuffer == null) {
-                        primitiveBuffer = new StringBuilder();
-                    } else {
-                        primitiveBuffer.setLength(0);
-                    }
-                    appendPrimitiveArray(primitiveBuffer, value);
-                    output.append(primitiveBuffer.toString());
-                    if (primitiveBuffer.length() > MAX_REUSABLE_CELL_CHARS) {
-                        primitiveBuffer = null;
-                    }
-                } else if (value instanceof Collection<?> collection && !(value instanceof CharSequence)) {
-                    if (renderer == null) {
-                        renderer = new CellRenderer(null);
-                    }
-                    output.append(renderer.renderCollection(collection).toString());
+                    renderer.appendCell(sink, value);
                 } else {
                     output.append(N.toString(value));
                 }
@@ -5975,6 +5931,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
         }
     }
 
+    private static boolean isCollectionContainer(final Object value) {
+        return value instanceof Collection<?> && !(value instanceof CharSequence);
+    }
+
     /**
      * Reuses traversal state across cells of one matrix. An internal builder can be written
      * directly. Caller-owned output gets a complete cell only after every nested value rendered.
@@ -5982,10 +5942,8 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
     private static final class CellRenderer {
         private final StringBuilder direct;
         private StringBuilder buffer;
-        private ArrayFrame root;
-        private IdentityHashMap<Object[], ArrayFrame> path;
-        private ArrayDeque<Object> containers;
-        private IdentityHashMap<Object, Iterator<?>> parents;
+        private RenderFrame root;
+        private IdentityHashMap<Object, RenderFrame> parents;
 
         CellRenderer(final StringBuilder direct) {
             this.direct = direct;
@@ -6009,71 +5967,113 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             // deep traversal stack before rendering subsequent cells or growing the output.
             if (result.length() - start > MAX_REUSABLE_CELL_CHARS) {
                 root = null;
-                path = null;
-                containers = null;
                 parents = null;
                 buffer = null;
             }
             return result;
         }
 
-        StringBuilder renderArray(final Object[] array, final Object[] outer, final Object[] row) {
-            if (root == null) {
-                root = new ArrayFrame(null);
-                path = new IdentityHashMap<>(4);
+        void appendCell(final Appendable output, final Object value) throws IOException {
+            final StringBuilder cell;
+            if (value instanceof Object[] || value instanceof Collection<?>) {
+                cell = render(value, null, null);
+            } else {
+                cell = begin();
+                appendPrimitiveArray(cell, value);
+                finish(cell, 0);
             }
-            final StringBuilder result = begin();
-            final int start = result.length();
-            appendArray(result, array, root, path, outer, row);
-            return finish(result, start);
+
+            // An arbitrary Appendable may retain the sequence after this call.
+            if (output instanceof StringBuffer destination) {
+                destination.append(cell);
+            } else {
+                output.append(cell.toString());
+            }
         }
 
-        // Collections can contain arrays and other collections. Keep the current iterator
-        // in a local variable so a flat cell needs no traversal stack or identity map.
-        StringBuilder renderCollection(final Collection<?> collection) {
+        // Both arrays and collections must use the same path. Delegating a collection within an
+        // array to its toString() would lose mixed cycles and recurse on deep collection chains.
+        // Only single-line output has enclosing arrays and delegates collections to toString().
+        StringBuilder render(final Object container, final Object[] outer, final Object[] row) {
+            if (root == null) {
+                root = new RenderFrame(null);
+            }
+            final boolean multiline = outer == null;
             final StringBuilder result = begin();
             final int start = result.length();
+            RenderFrame frame = root;
+            frame.reset(container);
             result.append('[');
-            Object current = collection;
-            Iterator<?> elements = collection.iterator();
-            boolean first = true;
 
             while (true) {
-                if (!elements.hasNext()) {
+                if (!frame.hasNext()) {
                     result.append(']');
-                    if (current == collection) {
+                    frame.container = null;
+                    frame.iterator = null;
+                    if (frame == root) {
                         return finish(result, start);
                     }
-                    current = containers.pop();
-                    elements = parents.remove(current);
-                    first = false;
+                    frame = frame.parent;
+                    parents.remove(frame.container);
                     continue;
                 }
 
-                if (!first) {
+                if (frame.index > 0) {
                     result.append(", ");
                 }
-                first = false;
-                final Object element = elements.next();
-                if (element instanceof Object[] || (element instanceof Collection<?> && !(element instanceof CharSequence))) {
-                    if (element == current || (parents != null && parents.containsKey(element))) {
+                final Object element = frame.next();
+                if (element instanceof Object[] || (multiline && isCollectionContainer(element))) {
+                    if (element == outer || element == row || element == frame.container || (parents != null && parents.containsKey(element))) {
                         result.append("[...]");
                     } else {
+                        // Only suspended containers belong in the map. Flat cells need no map,
+                        // and a completed sibling must render in full if it appears again.
                         if (parents == null) {
-                            containers = new ArrayDeque<>(4);
                             parents = new IdentityHashMap<>(4);
                         }
-                        containers.push(current);
-                        parents.put(current, elements);
+                        parents.put(frame.container, frame);
+                        if (frame.child == null) {
+                            frame.child = new RenderFrame(frame);
+                        }
+                        frame = frame.child;
+                        frame.reset(element);
                         result.append('[');
-                        current = element;
-                        elements = element instanceof Object[] array ? java.util.Arrays.asList(array).iterator() : ((Collection<?>) element).iterator();
-                        first = true;
                     }
+                } else if (element != null && element.getClass().isArray()) {
+                    appendPrimitiveArray(result, element);
                 } else {
-                    appendScalar(result, element, true);
+                    appendScalar(result, element);
                 }
             }
+        }
+    }
+
+    /** One reusable cursor per active depth. Array elements need no list view or iterator. */
+    private static final class RenderFrame {
+        final RenderFrame parent;
+        RenderFrame child;
+        Object container;
+        Iterator<?> iterator;
+        int index;
+
+        RenderFrame(final RenderFrame parent) {
+            this.parent = parent;
+        }
+
+        void reset(final Object container) {
+            this.container = container;
+            iterator = container instanceof Collection<?> collection ? collection.iterator() : null;
+            index = 0;
+        }
+
+        boolean hasNext() {
+            return container instanceof Object[] array ? index < array.length : iterator.hasNext();
+        }
+
+        Object next() {
+            final Object value = container instanceof Object[] array ? array[index] : iterator.next();
+            index++;
+            return value;
         }
     }
 
@@ -6783,10 +6783,10 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
      * renders as {@code [...]}, and a repeated array outside the current path renders in full.
      *
      * <p>Any other value, including a collection, is formatted by its own {@code toString()}.
-     * In {@link #println()} and {@link #appendTo(Appendable)}, a collection stored directly
-     * in a cell expands in iteration order, including any nested collections and arrays.
-     * A reference back to an enclosing collection or array renders as {@code [...]}. A
-     * value that also implements {@link CharSequence} renders as text.</p>
+     * In {@link #println()} and {@link #appendTo(Appendable)}, collections expand in
+     * iteration order at every depth, including inside an array. An array or collection
+     * that refers back to an enclosing container contributes {@code [...]}. A value
+     * that also implements {@link CharSequence} renders as text.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6827,44 +6827,8 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
         }
     }
 
-    private static void appendArray(final StringBuilder sb, final Object[] array, ArrayFrame frame, final IdentityHashMap<Object[], ArrayFrame> path,
-            final Object[] outer, final Object[] row) {
-        frame.reset(array, null);
-        path.put(array, frame);
-        sb.append('[');
-
-        while (frame != null) {
-            if (frame.index == frame.left.length) {
-                sb.append(']');
-                // Forget completed siblings. Only references to active ancestors form cycles.
-                path.remove(frame.left);
-                frame = frame.parent;
-                continue;
-            }
-
-            if (frame.index > 0) {
-                sb.append(", ");
-            }
-
-            final Object value = frame.left[frame.index++];
-            if (value instanceof Object[] child) {
-                if (child == outer || child == row || path.containsKey(child)) {
-                    sb.append("[...]");
-                } else {
-                    sb.append('[');
-                    frame = frame.descend(child, null);
-                    path.put(child, frame);
-                }
-            } else if (value != null && value.getClass().isArray()) {
-                appendPrimitiveArray(sb, value);
-            } else {
-                appendScalar(sb, value, false);
-            }
-        }
-    }
-
     // Write boxed primitives directly to avoid allocating one temporary string per cell.
-    private static void appendScalar(final StringBuilder sb, final Object value, final boolean multilineCell) {
+    private static void appendScalar(final StringBuilder sb, final Object value) {
         switch (value) {
             case null -> sb.append("null");
             case String s -> sb.append(s);
@@ -6876,7 +6840,7 @@ public final class Matrix<T> extends AbstractMatrix<T[], List<T>, Stream<T>, Str
             case Boolean b -> sb.append(b.booleanValue());
             case Float n -> appendFloat(sb, n);
             case Double n -> appendDouble(sb, n);
-            default -> sb.append(multilineCell ? N.toString(value) : String.valueOf(value));
+            default -> sb.append(value);
         }
     }
 

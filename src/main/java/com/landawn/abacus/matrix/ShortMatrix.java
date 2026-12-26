@@ -2084,8 +2084,8 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
 
         final int newRowCount = toRowIndex - fromRowIndex;
 
-        if (newRowCount == 0 && columnCount == 0) {
-            return EMPTY_SHORT_MATRIX;
+        if (newRowCount == 0 || columnCount == 0) {
+            return newBlankResult(newRowCount, columnCount);
         }
 
         final short[][] c = new short[newRowCount][];
@@ -2455,8 +2455,8 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
      */
     @Override
     public ShortMatrix flipVertically() {
-        if (rowCount == 0 && columnCount == 0) {
-            return EMPTY_SHORT_MATRIX;
+        if (isEmpty()) {
+            return newBlankResult(rowCount, columnCount);
         }
 
         final short[][] c = new short[rowCount][];
@@ -3123,8 +3123,8 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
     public ShortMatrix stackVertically(final ShortMatrix other) throws IllegalArgumentException {
         final int newRowCount = checkVerticalStackShape(other);
 
-        if (newRowCount == 0 && columnCount == 0) {
-            return EMPTY_SHORT_MATRIX;
+        if (newRowCount == 0 || columnCount == 0) {
+            return newBlankResult(newRowCount, columnCount);
         }
 
         final short[][] c = new short[newRowCount][];
@@ -3653,7 +3653,8 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
 
     /**
      * Returns the dot product of a left-hand row and a packed right-hand column of the same length.
-     * Call it only for at least {@link #LONG_DOT_PRODUCT_LENGTH} cells: C2 compiles the loop for the lengths it has seen,
+     * Keep rows shorter than {@link #LONG_DOT_PRODUCT_LENGTH} on the separate small-vector path.
+     * C2 compiles this loop for the lengths it has seen,
      * and after many short rows it runs several times slower on long ones. The {@code long} sum lets it vectorize.
      */
     private static long longDotProduct(final short[] row, final short[] column) {
@@ -3664,12 +3665,8 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
         return sum;
     }
 
-    /** Returns a shared copy of the column, or {@code null} for direct reads when the copy would exceed the scratch budget. */
+    /** Packs a single column after the caller has checked its size against the scratch budget. */
     private static short[] packColumn(final short[][] rows) {
-        if (rows.length > Matrices.MAX_EXACT_VECTOR_PACK_BYTES / Short.BYTES) {
-            return null;
-        }
-
         final short[] column = new short[rows.length];
         for (int k = 0; k < column.length; k++) {
             column[k] = rows[k][0];
@@ -4175,10 +4172,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
         result[0] = new short[] { first };
 
         if (rowCount > 3 && innerCount <= MATRIX_VECTOR_PACK_CHUNK) {
-            final short[] rhs = new short[innerCount];
-            for (int k = 0; k < innerCount; k++) {
-                rhs[k] = right[k][0];
-            }
+            final short[] rhs = packColumn(right);
 
             for (int i = 1; i < rowCount; i++) {
                 final short[] leftRow = left[i];
@@ -4204,7 +4198,7 @@ public final class ShortMatrix extends AbstractMatrix<short[], ShortList, ShortS
         final short first = toShortExact(dotProduct(left[0], right));
         final short[][] result = new short[rowCount][];
         result[0] = new short[] { first };
-        final short[] column = packColumn(right);
+        final short[] column = right.length <= Matrices.MAX_EXACT_VECTOR_PACK_BYTES / Short.BYTES ? packColumn(right) : null;
 
         if (!inParallel) {
             for (int i = 1; i < rowCount; i++) {

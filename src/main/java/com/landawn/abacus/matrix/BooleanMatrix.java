@@ -2001,8 +2001,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
 
         final int newRowCount = toRowIndex - fromRowIndex;
 
-        if (columnCount == 0) {
-            return newBlankResult(newRowCount, 0);
+        if (newRowCount == 0 || columnCount == 0) {
+            return newBlankResult(newRowCount, columnCount);
         }
 
         final boolean[][] c = new boolean[newRowCount][];
@@ -3676,8 +3676,8 @@ public final class BooleanMatrix extends AbstractMatrix<boolean[], BooleanList, 
     public BooleanMatrix stackVertically(final BooleanMatrix other) throws IllegalArgumentException {
         final int newRowCount = checkVerticalStackShape(other);
 
-        if (columnCount == 0) {
-            return newBlankResult(newRowCount, 0);
+        if (newRowCount == 0 || columnCount == 0) {
+            return newBlankResult(newRowCount, columnCount);
         }
 
         final boolean[][] c = new boolean[newRowCount][];

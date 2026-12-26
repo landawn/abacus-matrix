@@ -462,45 +462,21 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             if (len == 0) {
                 resolvedColumnCount = inferColumns ? 0 : explicitColumnCount;
             } else {
-                // Validate row 0 before allocating RowIdentityIndex so a null or mismatched first
-                // row fails fast without allocating a potentially multi-megabyte hash table.
-                final A firstRow = validatedRows[0];
-                if (firstRow == null) {
-                    throw new IllegalArgumentException("Row 0 cannot be null");
+                final int firstRowLength = length(requireRow(validatedRows[0], 0));
+                resolvedColumnCount = inferColumns ? firstRowLength : explicitColumnCount;
+                if (firstRowLength != resolvedColumnCount) {
+                    throw new IllegalArgumentException(formatMsg(MSG_NOT_RECTANGULAR, resolvedColumnCount, 0, firstRowLength));
                 }
 
-                final int firstRowLength = length(firstRow);
-                if (inferColumns) {
-                    resolvedColumnCount = firstRowLength;
-                } else {
-                    resolvedColumnCount = explicitColumnCount;
-                    if (firstRowLength != resolvedColumnCount) {
-                        throw new IllegalArgumentException(formatMsg(MSG_NOT_RECTANGULAR, resolvedColumnCount, 0, firstRowLength));
-                    }
-                }
-
-                if (len > 1) {
-                    final RowIdentityIndex seenRows = len > SMALL_ROW_IDENTITY_SCAN_LIMIT ? new RowIdentityIndex(validatedRows, len) : null;
-                    if (seenRows != null) {
-                        seenRows.add(0);
+                // Validate the private snapshot, since the caller can replace entries in its own array.
+                RowIdentityIndex seenRows = null;
+                for (int i = 1; i < len; i++) {
+                    final int rowLength = length(requireRow(validatedRows[i], i));
+                    if (rowLength != resolvedColumnCount) {
+                        throw new IllegalArgumentException(formatMsg(MSG_NOT_RECTANGULAR, resolvedColumnCount, i, rowLength));
                     }
 
-                    // Validate the snapshot, not the caller's array: a concurrent write to `a` between the
-                    // clone above and this loop would otherwise let an invalid row reach `this.a` unchecked.
-                    for (int i = 1; i < len; i++) {
-                        final A row = validatedRows[i];
-                        if (row == null) {
-                            throw new IllegalArgumentException("Row " + i + " cannot be null");
-                        }
-
-                        final int rowLength = length(row);
-
-                        if (rowLength != resolvedColumnCount) {
-                            throw new IllegalArgumentException(formatMsg(MSG_NOT_RECTANGULAR, resolvedColumnCount, i, rowLength));
-                        }
-
-                        checkRowIdentity(validatedRows, i, seenRows);
-                    }
+                    seenRows = checkRowIdentity(validatedRows, i, seenRows);
                 }
             }
         }
@@ -512,13 +488,34 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
         elementCount = (long) resolvedColumnCount * rowCount;
     }
 
-    /** Each physical row can represent only one independently writable logical row. */
-    static void checkRowIdentity(final Object[] rows, final int index, final RowIdentityIndex seenRows) {
-        // The preceding rows are already distinct. A short scan avoids a table and identity hashes for small inputs.
+    /**
+     * Checks one row of a private snapshot, in index order starting at row 1.
+     * Returns the identity index to pass to the next check, or null during the initial scan.
+     */
+    static RowIdentityIndex checkRowIdentity(final Object[] rows, final int index, RowIdentityIndex seenRows) {
+        // Delay the full-size table until a small prefix has passed validation. A malformed
+        // second row should not require hashing or allocating space for millions of rows.
+        if (index == SMALL_ROW_IDENTITY_SCAN_LIMIT) {
+            seenRows = new RowIdentityIndex(rows, rows.length);
+            for (int i = 0; i < index; i++) {
+                seenRows.add(i);
+            }
+        }
+
         final int firstIndex = seenRows == null ? lastIndexOfRow(rows, rows[index], 0, index) : seenRows.add(index);
         if (firstIndex >= 0) {
             throw new IllegalArgumentException(formatMsg(MSG_DUPLICATE_ROW, index, firstIndex));
         }
+
+        return seenRows;
+    }
+
+    /** Validates the row reference already read by a constructor or converting factory. */
+    static <R> R requireRow(final R row, final int index) {
+        if (row == null) {
+            throw new IllegalArgumentException("Row " + index + " cannot be null");
+        }
+        return row;
     }
 
     /**
@@ -532,18 +529,9 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     static <R> R[] snapshotRectangularRows(final R[] source) {
         // Validate the same row references the factory will read, even if the caller replaces a row.
         final R[] rows = source.clone();
-        if (rows[0] == null) {
-            throw new IllegalArgumentException("Row 0 cannot be null");
-        }
-
-        final int columns = java.lang.reflect.Array.getLength(rows[0]);
+        final int columns = java.lang.reflect.Array.getLength(requireRow(rows[0], 0));
         for (int i = 1; i < rows.length; i++) {
-            final R row = rows[i];
-            if (row == null) {
-                throw new IllegalArgumentException("Row " + i + " cannot be null");
-            }
-
-            final int length = java.lang.reflect.Array.getLength(row);
+            final int length = java.lang.reflect.Array.getLength(requireRow(rows[i], i));
             if (length != columns) {
                 throw new IllegalArgumentException(formatMsg(MSG_NOT_RECTANGULAR, columns, i, length));
             }
@@ -1014,19 +1002,16 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
             }
         }
 
-        if (destColumnIndex == 0 && source[0] == source[copiedRows - 1]) {
-            // Repeating a single row cannot change that row when its copy starts at column zero.
-            int i = 1;
-            while (i < copiedRows && source[i] == source[0]) {
-                i++;
-            }
-            if (i == copiedRows) {
-                if (copy) {
-                    copyRowsForward(source, destRowIndex, destColumnIndex, copiedRows, copiedColumns);
-                    return null;
-                }
+        if ((copy || destColumnIndex == 0) && repeatsOneRow(source, copiedRows)) {
+            if (!copy) {
                 return source;
             }
+            if (destColumnIndex == 0 || length(source[0]) != columnCount) {
+                copyRowsForward(source, destRowIndex, destColumnIndex, copiedRows, copiedColumns);
+            } else {
+                copyRepeatedRow(source[0], destRowIndex, destColumnIndex, copiedRows, copiedColumns);
+            }
+            return null;
         }
 
         int firstWrite = -1;
@@ -1054,6 +1039,28 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
         }
 
         return snapshotRowReads(source, destRowIndex, destColumnIndex, firstWrite, lastCandidate, candidates, allowShortPrefixes, copy);
+    }
+
+    private static boolean repeatsOneRow(final Object[] source, final int rows) {
+        final Object first = source[0];
+        for (int i = rows - 1; i > 0; i--) {
+            if (source[i] != first) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void copyRepeatedRow(final A row, final int start, final int column, final int rows, final int columns) {
+        // A self-copy moves the original prefix intact to the right. Read it there for
+        // the remaining destinations, keeping row order in case a narrower row rejects a value.
+        int from = 0;
+        for (int i = start; i < start + rows; i++) {
+            System.arraycopy(row, from, a[i], column, columns);
+            if (a[i] == row) {
+                from = column;
+            }
+        }
     }
 
     /**
@@ -2751,9 +2758,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
     }
 
     /**
-     * Returns a stream of points directly above, below, to the left of, and to the right of the
-     * specified position (the four cardinal directions). Only includes points that are within
-     * matrix bounds; positions at the edges will have fewer than 4 adjacent points.
+     * Returns a lazy stream of the horizontal and vertical neighbors of a cell.
+     * Counting the neighbors does not construct any points.
      *
      * <p>Points appear clockwise starting above the cell, then to the right, below and to the
      * left. Out-of-bounds neighbors are skipped. A {@code 1 x 1} matrix has no neighbors.</p>
@@ -2782,33 +2788,12 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @see #adjacent8Points(int, int)
      */
     public Stream<Point> adjacent4Points(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
-        checkRowColumnIndex(rowIndex, columnIndex);
-
-        if (elementCount == 1) {
-            return Stream.empty();
-        }
-
-        final Point[] points = new Point[4];
-        int count = 0;
-
-        if (rowIndex > 0) {
-            points[count++] = Point.of(rowIndex - 1, columnIndex); // up
-        }
-        if (columnIndex < columnCount - 1) {
-            points[count++] = Point.of(rowIndex, columnIndex + 1); // right
-        }
-        if (rowIndex < rowCount - 1) {
-            points[count++] = Point.of(rowIndex + 1, columnIndex); // down
-        }
-        if (columnIndex > 0) {
-            points[count++] = Point.of(rowIndex, columnIndex - 1); // left
-        }
-
-        return Stream.of(points, 0, count);
+        return adjacentPoints(rowIndex, columnIndex, false);
     }
 
     /**
-     * Returns the horizontal, vertical and diagonal neighbors of the specified cell.
+     * Returns a lazy stream of the horizontal, vertical and diagonal neighbors of a cell.
+     * Counting the neighbors does not construct any points.
      *
      * <p>Points appear clockwise starting at the upper left. Out-of-bounds neighbors
      * are skipped. For a single row or column this gives the same points in the same
@@ -2836,53 +2821,54 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * @see #adjacent4Points(int, int)
      */
     public Stream<Point> adjacent8Points(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
-        checkRowColumnIndex(rowIndex, columnIndex);
+        return adjacentPoints(rowIndex, columnIndex, true);
+    }
 
-        if (elementCount == 1) {
+    // Bits 0 through 7 run clockwise from the upper left. The odd bits are the cardinal directions.
+    private static final int ALL_DIRECTIONS = 0b1111_1111;
+    private static final int CARDINAL_DIRECTIONS = 0b1010_1010;
+    private static final int[] NEIGHBOR_ROWS = { -1, -1, -1, 0, 1, 1, 1, 0 };
+    private static final int[] NEIGHBOR_COLUMNS = { -1, 0, 1, 1, 1, 0, -1, -1 };
+
+    private Stream<Point> adjacentPoints(final int row, final int column, final boolean includeDiagonals) {
+        checkRowColumnIndex(row, column);
+
+        int directions = includeDiagonals ? ALL_DIRECTIONS : CARDINAL_DIRECTIONS;
+        if (row == 0) {
+            directions &= ~0b0000_0111;
+        }
+        if (column == columnCount - 1) {
+            directions &= ~0b0001_1100;
+        }
+        if (row == rowCount - 1) {
+            directions &= ~0b0111_0000;
+        }
+        if (column == 0) {
+            directions &= ~0b1100_0001;
+        }
+
+        if (directions == 0) {
             return Stream.empty();
         }
 
-        final boolean hasUp = rowIndex > 0;
-        final boolean hasDown = rowIndex < rowCount - 1;
-        final boolean hasLeft = columnIndex > 0;
-        final boolean hasRight = columnIndex < columnCount - 1;
+        return neighborStream(row, column, directions);
+    }
 
-        final Point[] points = new Point[8];
-        int count = 0;
-
-        if (hasUp && hasLeft) {
-            points[count++] = Point.of(rowIndex - 1, columnIndex - 1); // leftUp
-        }
-
-        if (hasUp) {
-            points[count++] = Point.of(rowIndex - 1, columnIndex); // up
-        }
-
-        if (hasUp && hasRight) {
-            points[count++] = Point.of(rowIndex - 1, columnIndex + 1); // rightUp
-        }
-
-        if (hasRight) {
-            points[count++] = Point.of(rowIndex, columnIndex + 1); // right
-        }
-
-        if (hasDown && hasRight) {
-            points[count++] = Point.of(rowIndex + 1, columnIndex + 1); // rightDown
-        }
-
-        if (hasDown) {
-            points[count++] = Point.of(rowIndex + 1, columnIndex); // down
-        }
-
-        if (hasDown && hasLeft) {
-            points[count++] = Point.of(rowIndex + 1, columnIndex - 1); // leftDown
-        }
-
-        if (hasLeft) {
-            points[count++] = Point.of(rowIndex, columnIndex - 1); // left
-        }
-
-        return Stream.of(points, 0, count);
+    private static Stream<Point> neighborStream(final int row, final int column, final int mask) {
+        // Keep only the coordinates and mask. Counting or skipping neighbors does
+        // not need an array of points or a reference to the matrix.
+        return Stream.of(new IndexedStreamIterator<Void, Point>(null, 0, Integer.bitCount(mask)) {
+            @Override
+            Point valueAt(final Void ignored, final int index) {
+                // On an edge, expand places the bit at the requested valid direction.
+                final int direction = switch (mask) {
+                    case ALL_DIRECTIONS -> index;
+                    case CARDINAL_DIRECTIONS -> 2 * index + 1;
+                    default -> Integer.numberOfTrailingZeros(Integer.expand(1 << index, mask));
+                };
+                return Point.of(row + NEIGHBOR_ROWS[direction], column + NEIGHBOR_COLUMNS[direction]);
+            }
+        });
     }
 
     /**
@@ -3879,8 +3865,8 @@ public abstract sealed class AbstractMatrix<A, PL, ES, RS, M extends AbstractMat
      * elements use their standard string representation except {@link CharMatrix}, which quotes and
      * Java-escapes each code unit (for example {@code ['a', '\n']}).</p>
      *
-     * <p>In a reference matrix, arrays are rendered by content. A collection stored directly
-     * in a cell expands in iteration order, including nested collections and arrays.
+     * <p>In a reference matrix, arrays are rendered by content and collections in iteration
+     * order. The same rules apply at every level of nesting, including collections inside arrays.
      * A reference to an enclosing container appears as {@code [...]}. Repeated siblings
      * are rendered in full. Character sequences are treated as text even when they also
      * implement {@link java.util.Collection}.</p>

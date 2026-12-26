@@ -2148,8 +2148,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
         final int newRowCount = toRowIndex - fromRowIndex;
 
-        if (newRowCount == 0 && columnCount == 0) {
-            return EMPTY_BYTE_MATRIX;
+        if (newRowCount == 0 || columnCount == 0) {
+            return newBlankResult(newRowCount, columnCount);
         }
 
         final byte[][] c = new byte[newRowCount][];
@@ -2519,8 +2519,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
      */
     @Override
     public ByteMatrix flipVertically() {
-        if (rowCount == 0 && columnCount == 0) {
-            return EMPTY_BYTE_MATRIX;
+        if (isEmpty()) {
+            return newBlankResult(rowCount, columnCount);
         }
 
         final byte[][] c = new byte[rowCount][];
@@ -3185,8 +3185,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
     public ByteMatrix stackVertically(final ByteMatrix other) throws IllegalArgumentException {
         final int newRowCount = checkVerticalStackShape(other);
 
-        if (newRowCount == 0 && columnCount == 0) {
-            return EMPTY_BYTE_MATRIX;
+        if (newRowCount == 0 || columnCount == 0) {
+            return newBlankResult(newRowCount, columnCount);
         }
 
         final byte[][] c = new byte[newRowCount][];
@@ -3730,7 +3730,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
 
     /**
      * Returns the dot product of a left-hand row and a packed right-hand column of the same length.
-     * Call it only for at least {@link #LONG_DOT_PRODUCT_LENGTH} cells: C2 compiles the loop for the lengths it has seen,
+     * Keep rows shorter than {@link #LONG_DOT_PRODUCT_LENGTH} on the separate small-vector path.
+     * C2 compiles this loop for the lengths it has seen,
      * and after many short rows it runs several times slower on long ones. The {@code long} sum lets it vectorize.
      */
     private static long longDotProduct(final byte[] row, final byte[] column) {
@@ -3741,12 +3742,8 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
         return sum;
     }
 
-    /** Returns a shared copy of the column, or {@code null} for direct reads when the copy would exceed the scratch budget. */
+    /** Packs a single column after the caller has checked its size against the scratch budget. */
     private static byte[] packColumn(final byte[][] rows) {
-        if (rows.length > Matrices.MAX_EXACT_VECTOR_PACK_BYTES / Byte.BYTES) {
-            return null;
-        }
-
         final byte[] column = new byte[rows.length];
         for (int k = 0; k < column.length; k++) {
             column[k] = rows[k][0];
@@ -4260,10 +4257,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
         result[0] = new byte[] { first };
 
         if (rowCount > 3 && innerCount <= MATRIX_VECTOR_PACK_CHUNK) {
-            final byte[] rhs = new byte[innerCount];
-            for (int k = 0; k < innerCount; k++) {
-                rhs[k] = right[k][0];
-            }
+            final byte[] rhs = packColumn(right);
 
             for (int i = 1; i < rowCount; i++) {
                 final byte[] leftRow = left[i];
@@ -4289,7 +4283,7 @@ public final class ByteMatrix extends AbstractMatrix<byte[], ByteList, ByteStrea
         final byte first = toByteExact(dotProduct(left[0], right));
         final byte[][] result = new byte[rowCount][];
         result[0] = new byte[] { first };
-        final byte[] column = packColumn(right);
+        final byte[] column = right.length <= Matrices.MAX_EXACT_VECTOR_PACK_BYTES / Byte.BYTES ? packColumn(right) : null;
 
         if (!inParallel) {
             for (int i = 1; i < rowCount; i++) {

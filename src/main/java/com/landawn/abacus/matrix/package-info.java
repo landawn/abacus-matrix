@@ -85,7 +85,7 @@
  * </tbody>
  * </table>
  *
- * <p>Conversions and element-wise maps preserve both dimensions. An empty row slice keeps the original
+ * <p>Conversions between matrix types and element-wise maps preserve both dimensions. An empty row slice keeps the original
  * width. Primitive operations returning a {@code 0 x 0} result use the result type's shared empty instance.
  * Copies and shape transformations of a reference matrix preserve its runtime element type.
  * Explicitly typed maps and conversions use their requested result type even when empty.
@@ -135,9 +135,10 @@
  * <p>For multi-line text, {@link com.landawn.abacus.matrix.AbstractMatrix#appendTo(Appendable)}
  * separates rows with line feeds and leaves the last row unterminated.
  * {@link com.landawn.abacus.matrix.AbstractMatrix#println()} also writes a final platform line
- * separator. Both expand collection cells in iteration order and mark cycles through nested
- * collections and arrays with {@code [...]}. The single-line {@link com.landawn.abacus.matrix.Matrix#toString()}
- * uses the collection's own string representation.</p>
+ * separator. Both expand collections in iteration order, including those inside arrays,
+ * and mark cycles through nested collections and arrays with {@code [...]}. The single-line
+ * {@link com.landawn.abacus.matrix.Matrix#toString()} uses each collection's own string
+ * representation. For deeply nested or cyclic collections, prefer the multi-line methods.</p>
  *
  * <p>Rows must be rectangular <i>and</i> identity-distinct: no two logical rows may be the same array
  * object, because one physical row cannot represent two independently addressable logical rows. Construction
@@ -150,7 +151,8 @@
  * For example, {@code m.setColumn(0, m.rowView(1))} on a square matrix with at least two rows copies
  * the original values of row 1. The same holds for {@code copyFrom} when source and destination rows
  * overlap or a source row appears more than once. A contiguous move can copy in the safe direction,
- * and a row permutation can use a bounded buffer. When a copy must proceed in row order, it may
+ * and a row permutation can use a bounded buffer. If every source entry refers to the same live
+ * row, later reads can use its shifted values after a self-copy. Other ordered copies may
  * save a prefix of each row at risk of being overwritten. Later reads of the same row share that copy.
  * A reference row with a narrower runtime type can reject a value with {@code ArrayStoreException}.
  * Earlier writes in row-major order remain visible. These guarantees assume that the

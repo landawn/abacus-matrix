@@ -315,8 +315,9 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * {@code Integer.MAX_VALUE} rounds to 2<sup>31</sup>. All {@code int} values are within the finite
      * range of {@code float}.
      *
-     * <p>Each input row is copied into an independent result row, and the conversion may run in
-     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
+     * <p>Repeated input rows are allowed. Each occurrence becomes an independent result row.
+     * Later changes to the source array leave the matrix unchanged.
+     * The conversion may run in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -348,12 +349,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
         }
 
         if (a.length == 1) {
-            final int[] firstRow = a[0];
-
-            if (firstRow == null) {
-                throw new IllegalArgumentException("Row 0 cannot be null");
-            }
-
+            final int[] firstRow = requireRow(a[0], 0);
             return fromRows(new int[][] { firstRow }, firstRow.length);
         }
 
@@ -413,8 +409,9 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * {@code Long.MAX_VALUE} rounds to 2<sup>63</sup>. All {@code long} values are within the finite
      * range of {@code float}.
      *
-     * <p>Each input row is copied into an independent result row, and the conversion may run in
-     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
+     * <p>Repeated input rows are allowed. Each occurrence becomes an independent result row.
+     * Later changes to the source array leave the matrix unchanged.
+     * The conversion may run in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -446,12 +443,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
         }
 
         if (a.length == 1) {
-            final long[] firstRow = a[0];
-
-            if (firstRow == null) {
-                throw new IllegalArgumentException("Row 0 cannot be null");
-            }
-
+            final long[] firstRow = requireRow(a[0], 0);
             return fromRows(new long[][] { firstRow }, firstRow.length);
         }
 
@@ -509,8 +501,9 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * Every {@code byte} value is exactly representable with the 24 bits of significand precision
      * of a {@code float}.
      *
-     * <p>Each input row is copied into an independent result row, and the conversion may run in
-     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
+     * <p>Repeated input rows are allowed. Each occurrence becomes an independent result row.
+     * Later changes to the source array leave the matrix unchanged.
+     * The conversion may run in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -540,12 +533,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
         }
 
         if (a.length == 1) {
-            final byte[] firstRow = a[0];
-
-            if (firstRow == null) {
-                throw new IllegalArgumentException("Row 0 cannot be null");
-            }
-
+            final byte[] firstRow = requireRow(a[0], 0);
             return fromRows(new byte[][] { firstRow }, firstRow.length);
         }
 
@@ -603,8 +591,9 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * Every {@code short} value is exactly representable with the 24 bits of significand precision
      * of a {@code float}.
      *
-     * <p>Each input row is copied into an independent result row, and the conversion may run in
-     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
+     * <p>Repeated input rows are allowed. Each occurrence becomes an independent result row.
+     * Later changes to the source array leave the matrix unchanged.
+     * The conversion may run in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -634,12 +623,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
         }
 
         if (a.length == 1) {
-            final short[] firstRow = a[0];
-
-            if (firstRow == null) {
-                throw new IllegalArgumentException("Row 0 cannot be null");
-            }
-
+            final short[] firstRow = requireRow(a[0], 0);
             return fromRows(new short[][] { firstRow }, firstRow.length);
         }
 
@@ -697,8 +681,9 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
      * Each UTF-16 code unit becomes its unsigned numeric value in {@code [0, 65535]}.
      * For example, {@code 'A'} has the value {@code 65}. The conversion is exact.
      *
-     * <p>Each input row is copied into an independent result row, and the conversion may run in
-     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
+     * <p>Repeated input rows are allowed. Each occurrence becomes an independent result row.
+     * Later changes to the source array leave the matrix unchanged.
+     * The conversion may run in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -728,12 +713,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
         }
 
         if (a.length == 1) {
-            final char[] firstRow = a[0];
-
-            if (firstRow == null) {
-                throw new IllegalArgumentException("Row 0 cannot be null");
-            }
-
+            final char[] firstRow = requireRow(a[0], 0);
             return fromRows(new char[][] { firstRow }, firstRow.length);
         }
 
@@ -4441,6 +4421,28 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
             return;
         }
 
+        // As in multiplyBlock, group four consecutive terms to reduce result traffic for wide rows.
+        // Only the result is widened. The right-hand block still contains floats.
+        final int groupedCount = colCount < MATRIX_MULTIPLY_ROW_KERNEL_MIN_COLUMNS ? 0 : commonCount & -4;
+
+        if (groupedCount > 0) {
+            final int innerBlock = Math.max(8, (MATRIX_MULTIPLY_BLOCK_CELLS / colCount) & -4);
+
+            for (int k0 = 0; k0 < groupedCount;) {
+                final int end = Matrices.nextChunkEnd(k0, groupedCount, innerBlock);
+
+                for (int i = fromRowIndex; i < toRowIndex; i++) {
+                    multiplyWidenedRow(left[i], right, result[i], k0, end, fromColumnIndex, toColumnIndex);
+                }
+
+                k0 = end;
+            }
+
+            if (groupedCount == commonCount) {
+                return;
+            }
+        }
+
         int i = fromRowIndex;
 
         if (colCount <= 4096) {
@@ -4456,7 +4458,7 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
                 final double[] res2 = result[i + 2];
                 final double[] res3 = result[i + 3];
 
-                for (int k = 0; k < commonCount; k++) {
+                for (int k = groupedCount; k < commonCount; k++) {
                     final double a0 = row0[k];
                     final double a1 = row1[k];
                     final double a2 = row2[k];
@@ -4478,13 +4480,33 @@ public final class FloatMatrix extends AbstractMatrix<float[], FloatList, FloatS
             final float[] row = left[i];
             final double[] resultRow = result[i];
 
-            for (int k = 0; k < commonCount; k++) {
+            for (int k = groupedCount; k < commonCount; k++) {
                 final double aik = row[k];
                 final float[] otherRow = right[k];
 
                 for (int j = fromColumnIndex; j < toColumnIndex; j++) {
                     resultRow[j] += aik * otherRow[j];
                 }
+            }
+        }
+    }
+
+    // Widen each left factor before multiplication and keep the additions left-associative.
+    // Grouping products before adding them to the running sum could change rounding after cancellation.
+    private static void multiplyWidenedRow(final float[] row, final float[][] right, final double[] resultRow, final int fromInnerIndex, final int toInnerIndex,
+            final int fromColumnIndex, final int toColumnIndex) {
+        for (int k = fromInnerIndex; k < toInnerIndex; k += 4) {
+            final double a0 = row[k];
+            final double a1 = row[k + 1];
+            final double a2 = row[k + 2];
+            final double a3 = row[k + 3];
+            final float[] otherRow0 = right[k];
+            final float[] otherRow1 = right[k + 1];
+            final float[] otherRow2 = right[k + 2];
+            final float[] otherRow3 = right[k + 3];
+
+            for (int j = fromColumnIndex; j < toColumnIndex; j++) {
+                resultRow[j] = resultRow[j] + a0 * otherRow0[j] + a1 * otherRow1[j] + a2 * otherRow2[j] + a3 * otherRow3[j];
             }
         }
     }

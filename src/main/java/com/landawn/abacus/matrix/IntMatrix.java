@@ -303,8 +303,9 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      * Each UTF-16 code unit becomes its unsigned numeric value in {@code [0, 65535]}.
      * For example, {@code 'A'} has the value {@code 65}. The conversion is exact.
      *
-     * <p>Each input row is copied into an independent result row, and the conversion may run in
-     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
+     * <p>Repeated input rows are allowed. Each occurrence becomes an independent result row.
+     * Later changes to the source array leave the matrix unchanged.
+     * The conversion may run in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -331,12 +332,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
         }
 
         if (a.length == 1) {
-            final char[] firstRow = a[0];
-
-            if (firstRow == null) {
-                throw new IllegalArgumentException("Row 0 cannot be null");
-            }
-
+            final char[] firstRow = requireRow(a[0], 0);
             return fromRows(new char[][] { firstRow }, firstRow.length);
         }
 
@@ -393,8 +389,9 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      * Creates a matrix by converting the supplied {@code byte} values to {@code int}.
      * Java's widening conversion preserves the value and sign of every {@code byte}.
      *
-     * <p>Each input row is copied into an independent result row, and the conversion may run in
-     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
+     * <p>Repeated input rows are allowed. Each occurrence becomes an independent result row.
+     * Later changes to the source array leave the matrix unchanged.
+     * The conversion may run in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -424,12 +421,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
         }
 
         if (a.length == 1) {
-            final byte[] firstRow = a[0];
-
-            if (firstRow == null) {
-                throw new IllegalArgumentException("Row 0 cannot be null");
-            }
-
+            final byte[] firstRow = requireRow(a[0], 0);
             return fromRows(new byte[][] { firstRow }, firstRow.length);
         }
 
@@ -486,8 +478,9 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      * Creates a matrix by converting the supplied {@code short} values to {@code int}.
      * Java's widening conversion preserves the value and sign of every {@code short}.
      *
-     * <p>Each input row is copied into an independent result row, and the conversion may run in
-     * parallel for large matrices. Changes to the source array leave the matrix unchanged.</p>
+     * <p>Repeated input rows are allowed. Each occurrence becomes an independent result row.
+     * Later changes to the source array leave the matrix unchanged.
+     * The conversion may run in parallel for large matrices.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -516,12 +509,7 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
         }
 
         if (a.length == 1) {
-            final short[] firstRow = a[0];
-
-            if (firstRow == null) {
-                throw new IllegalArgumentException("Row 0 cannot be null");
-            }
-
+            final short[] firstRow = requireRow(a[0], 0);
             return fromRows(new short[][] { firstRow }, firstRow.length);
         }
 
@@ -2478,8 +2466,8 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
 
         final int newRowCount = toRowIndex - fromRowIndex;
 
-        if (newRowCount == 0 && columnCount == 0) {
-            return EMPTY_INT_MATRIX;
+        if (newRowCount == 0 || columnCount == 0) {
+            return newBlankResult(newRowCount, columnCount);
         }
 
         final int[][] c = new int[newRowCount][];
@@ -2848,8 +2836,8 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
      */
     @Override
     public IntMatrix flipVertically() {
-        if (rowCount == 0 && columnCount == 0) {
-            return EMPTY_INT_MATRIX;
+        if (isEmpty()) {
+            return newBlankResult(rowCount, columnCount);
         }
 
         final int[][] c = new int[rowCount][];
@@ -3514,8 +3502,8 @@ public final class IntMatrix extends AbstractMatrix<int[], IntList, IntStream, S
     public IntMatrix stackVertically(final IntMatrix other) throws IllegalArgumentException {
         final int newRowCount = checkVerticalStackShape(other);
 
-        if (newRowCount == 0 && columnCount == 0) {
-            return EMPTY_INT_MATRIX;
+        if (newRowCount == 0 || columnCount == 0) {
+            return newBlankResult(newRowCount, columnCount);
         }
 
         final int[][] c = new int[newRowCount][];

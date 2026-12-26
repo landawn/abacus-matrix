@@ -375,6 +375,34 @@ class AbstractMatrixTest extends MatrixTestSupport {
         }
 
         @Test
+        void wrappingIndexesAlreadyCheckedRowsAndStopsAtFirstDuplicate() {
+            final int limit = AbstractMatrix.SMALL_ROW_IDENTITY_SCAN_LIMIT;
+            for (final int duplicate : new int[] { limit - 1, limit, limit + 1 }) {
+                final char[][] chars = new char[limit + 3][1];
+                final String[][] strings = new String[limit + 3][1];
+                chars[duplicate] = chars[2];
+                strings[duplicate] = strings[2];
+                chars[duplicate + 1] = null;
+                strings[duplicate + 1] = null;
+                final String expected = "Rows must have independent storage: row " + duplicate + " is the same array as row 2";
+                assertEquals(expected, assertThrows(IllegalArgumentException.class, () -> CharMatrix.wrap(chars)).getMessage());
+                assertEquals(expected, assertThrows(IllegalArgumentException.class, () -> Matrix.wrap(String.class, strings)).getMessage());
+            }
+        }
+
+        @Test
+        void earlyInvalidRowNeedsOnlyTheOuterSnapshot() {
+            final int[][] rows = new int[200_000][];
+            rows[0] = rows[1] = new int[1];
+            assertThrows(IllegalArgumentException.class, () -> IntMatrix.wrap(rows[0], rows[1]));
+            final long[] allocated = allocatedBy(() -> assertThrows(IllegalArgumentException.class, () -> IntMatrix.wrap(rows)));
+            if (allocated != null) {
+                // Allow either compressed or uncompressed references and incidental exception costs.
+                assertTrue(allocated[0] - allocated[1] < 8L * rows.length + 131_072);
+            }
+        }
+
+        @Test
         public void constructorValidatesNullRowZeroImmediatelyOnTallInputs() {
             // Row 0 null is validated immediately before allocating RowIdentityIndex even on tall inputs.
             final int[][] tallNullRow0 = new int[10_000][];
@@ -1757,6 +1785,36 @@ class AbstractMatrixTest extends MatrixTestSupport {
             assertEquals(List.of(Point.of(0, 1), Point.of(1, 1), Point.of(1, 0)), threeByThree.adjacent8Points(0, 0).toList());
             assertEquals(List.of(Point.of(0, 1), Point.of(1, 2), Point.of(2, 1), Point.of(1, 0)), threeByThree.adjacent4Points(1, 1).toList());
             assertEquals(8, threeByThree.adjacent8Points(1, 1).count());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "1, 1", "1, 3", "3, 1", "2, 2", "4, 5" })
+    void neighborStreamsSkipMissingDirectionsAndResumeAtTheCorrectPoint(final int height, final int width) {
+        final IntMatrix matrix = IntMatrix.wrap(new int[height][width]);
+        final int[][] clockwise = { { -1, -1 }, { -1, 0 }, { -1, 1 }, { 0, 1 }, { 1, 1 }, { 1, 0 }, { 1, -1 }, { 0, -1 } };
+        for (int row = 0; row < height; row++) {
+            for (int col = 0; col < width; col++) {
+                for (final boolean diagonals : new boolean[] { false, true }) {
+                    final List<Point> expected = new ArrayList<>();
+                    for (final int[] offset : clockwise) {
+                        final int r = row + offset[0];
+                        final int c = col + offset[1];
+                        if ((diagonals || r == row || c == col) && r >= 0 && r < height && c >= 0 && c < width) {
+                            expected.add(Point.of(r, c));
+                        }
+                    }
+
+                    for (int skip = 0; skip <= expected.size(); skip++) {
+                        try (Stream<Point> points = diagonals ? matrix.adjacent8Points(row, col) : matrix.adjacent4Points(row, col)) {
+                            final ObjIteratorEx<Point> it = matrixIterator(points);
+                            it.advance(skip);
+                            assertEquals(expected.subList(skip, expected.size()), it.toList());
+                            assertFalse(it.hasNext());
+                        }
+                    }
+                }
+            }
         }
     }
 
