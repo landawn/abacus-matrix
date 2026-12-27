@@ -57,8 +57,7 @@ class MatricesUtilityContractTest extends MatrixTestSupport {
         final int count = (1 << 20) + 1;
         final var narrow = Collections.nCopies(count, IntMatrix.wrap(new int[][] { { 1 } }));
         final var wide = Collections.nCopies(count, IntMatrix.wrap(new int[][] { { 1, 2, 3, 4 } }));
-        final Runnable check = () -> assertArrayEquals(new int[] { count, count * 2, count * 3, count * 4 },
-                Matrices.zip(wide, Integer::sum).rowView(0));
+        final Runnable check = () -> assertArrayEquals(new int[] { count, count * 2, count * 3, count * 4 }, Matrices.zip(wide, Integer::sum).rowView(0));
         check.run();
         // Compare with a single column so this also works when object references occupy eight bytes.
         final long[] baseline = allocatedBy(() -> assertEquals(count, Matrices.zip(narrow, Integer::sum).get(0, 0)));
